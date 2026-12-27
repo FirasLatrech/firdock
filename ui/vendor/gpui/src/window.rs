@@ -1473,7 +1473,8 @@ impl Window {
         self.focus_visible
     }
 
-    fn set_focus_visible(&mut self, visible: bool) {
+    /// Firdock patch: a dialog that opens starts without, until Tab is pressed in it.
+    pub fn set_focus_visible(&mut self, visible: bool) {
         if self.focus_visible != visible {
             self.focus_visible = visible;
             self.refresh();

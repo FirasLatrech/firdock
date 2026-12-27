@@ -144,13 +144,18 @@ impl Root {
         let active = window.is_window_active();
         if !std::mem::replace(&mut self.actions.active, active) && active {
             self.load_details(cx);
+            if self.unmeasured && self.section == Section::Volumes {
+                self.refresh.unbounded_send(()).ok();
+            }
         }
         [self.render_work(cx), self.render_pull_sheet(window, cx), self.render_run_sheet(window, cx), self.render_rename(window, cx), self.render_new_volume(window, cx), self.render_ask(window, cx)].into_iter().flatten().collect()
     }
 
-    /// Called when the lists have changed.
-    pub(super) fn lists_changed(&mut self, cx: &mut Context<Self>) {
-        self.clean_up_changed(cx);
+    /// Called when the lists have changed. Without news that's only how long ago something was.
+    pub(super) fn lists_changed(&mut self, news: bool, cx: &mut Context<Self>) {
+        if news {
+            self.clean_up_changed(cx);
+        }
         self.show_expected(cx);
     }
 

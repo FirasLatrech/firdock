@@ -178,6 +178,8 @@ pub fn docker(method: &str, path: &str) -> Result<Vec<u8>, String> {
 
 /// A request with JSON in it.
 pub fn docker_send(method: &str, path: &str, body: &str) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "drive")]
+    crate::drive::ASKED.lock().unwrap().push(format!("{method} {path}"));
     let mut s = UnixStream::connect(docker_socket()).map_err(|_| "Firdock isn't running".to_string())?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
     let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };

@@ -100,7 +100,12 @@ impl Root {
     /// Something in Docker changed. What's on screen is measured again, unless we're the ones changing it.
     pub(super) fn clean_up_changed(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::CleanUp && self.cleaning(cx).is_none_or(|s| s != State::Running) {
-            self.measure_space(false, cx);
+            // Measuring keeps the VM awake, so it waits until someone looks.
+            if self.actions.active {
+                self.measure_space(false, cx);
+            } else {
+                self.actions.clean.shown = false;
+            }
         }
     }
 
@@ -160,7 +165,7 @@ impl Root {
     }
 
     pub(super) fn render_clean_up(&mut self, _: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if !std::mem::replace(&mut self.actions.clean.shown, true) {
+        if self.actions.active && !std::mem::replace(&mut self.actions.clean.shown, true) {
             self.measure_space(false, cx);
         }
         let bar_top = top_bar().child(pane_title("Clean up".into())).child(icon_button("clean-again", "refresh", 14., "Measure again").on_click(cx.listener(|t, _, _, cx| t.measure_space(false, cx))));

@@ -3,6 +3,11 @@
 use super::*;
 use crate::commands::*;
 
+/// Whether the keyboard is in a text field or a terminal.
+fn types(window: &Window) -> bool {
+    window.context_stack().iter().any(|c| c.contains("TextInput") || c.contains("Terminal"))
+}
+
 impl Root {
     /// Whether something lies over the window that has to be answered or closed first.
     pub(super) fn dialog(&self) -> bool {
@@ -18,7 +23,11 @@ impl Root {
         }
         self.dialog_open = open;
         if open {
-            self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus);
+            self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus).map(|f| (f, window.is_focus_visible()));
+            // In a question, a ring says which button Tab has chosen. None is yet.
+            if self.confirm.is_some() || self.actions.ask.is_some() {
+                window.set_focus_visible(false);
+            }
             // The other ones have a field that takes it.
             if self.confirm.is_some() || self.import.is_some() || self.networks.picks() || self.welcome.is_some() || self.setup.question.is_some() || self.actions.ask.is_some() {
                 window.focus(&self.dialog_focus);
@@ -27,8 +36,25 @@ impl Root {
                 window.focus(&field);
             }
         } else {
-            window.focus(self.before_dialog.take().as_ref().unwrap_or(&self.list_focus));
+            let (focus, ring) = self.before_dialog.take().unwrap_or_else(|| (self.list_focus.clone(), false));
+            window.focus(&focus);
+            window.set_focus_visible(ring || window.is_focus_visible());
         }
+    }
+
+    /// The keys of a question before something that can't be undone. The keyboard starts on Cancel. Until Tab has
+    /// chosen a button, Return says yes and a stray space does nothing. After that, both press what has the ring.
+    pub(super) fn question(card: Stateful<Div>, yes: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
+        card.capture_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| {
+            let key = e.keystroke.key.as_str();
+            if window.is_focus_visible() || e.keystroke.modifiers.modified() || !matches!(key, "enter" | "space") {
+                return;
+            }
+            cx.stop_propagation();
+            if key == "enter" && !e.is_held {
+                yes(t, window, cx);
+            }
+        }))
     }
 
     /// Closes what lies on top. Escape does this, and on the bare window it goes back to the list.
@@ -59,8 +85,9 @@ impl Root {
             "tab" if m.shift && !m.control => window.focus_prev(),
             "tab" if !m.modified() => window.focus_next(),
             "escape" => self.escape(window, cx),
-            // With the keyboard nowhere in particular, the arrows mean the list. A folder may be on its way, though.
-            "up" | "down" if !m.modified() && !self.dialog() && !self.tabs_focus.is_focused(window) && !self.files_focus.is_focused(window) => {
+            // With the keyboard nowhere in particular, the arrows mean the list. A folder may be on its way, though,
+            // and whoever is typing doesn't want to open something else.
+            "up" | "down" if !m.modified() && !self.dialog() && !types(window) && !self.tabs_focus.is_focused(window) && !self.files_focus.is_focused(window) => {
                 window.focus(&self.list_focus);
                 return self.list_key(e, window, cx);
             }

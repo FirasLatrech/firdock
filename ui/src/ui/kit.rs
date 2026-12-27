@@ -185,19 +185,21 @@ impl Root {
         }));
         let go = if on { ask.go_extra.as_ref().unwrap_or(&ask.go) } else { &ask.go }.clone();
         let act = ask.act.clone();
+        let yes = std::rc::Rc::new(move |t: &mut Root, window: &mut Window, cx: &mut Context<Root>| {
+            t.actions.ask = None;
+            act(t, on, window, cx);
+            cx.notify();
+        });
         let foot = sheet_foot(None)
-            .child(button("ask-cancel", "Cancel", false).cursor_pointer().on_click(cx.listener(|t, _, _, cx| {
+            .child(button("ask-cancel", "Cancel", false).track_focus(&self.dialog_focus).cursor_pointer().on_click(cx.listener(|t, _, _, cx| {
                 t.actions.ask = None;
                 cx.notify();
             })))
-            // It has the keyboard, so Return does it and Escape doesn't.
-            .child(red_button("ask-go", &go).track_focus(&self.dialog_focus).on_click(cx.listener(move |t, _, window, cx| {
-                t.actions.ask = None;
-                act(t, on, window, cx);
-                cx.notify();
-            })));
-        Some(
-            sheet(420., &ask.title, body, foot, window).into_any_element(),
-        )
+            .child(red_button("ask-go", &go).on_click({
+                let yes = yes.clone();
+                cx.listener(move |t, _, window, cx| yes(t, window, cx))
+            }));
+        let card = sheet(420., &ask.title, body, foot, window);
+        Some(Self::question(card, move |t, window, cx| yes(t, window, cx), cx).into_any_element())
     }
 }
