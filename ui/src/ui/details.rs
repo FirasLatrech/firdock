@@ -157,7 +157,7 @@ impl Root {
             .border_color(border())
             .text_xs()
             .child(icon("search", 12.).text_color(faint()))
-            .child(div().flex_1().min_w_0().child(d.search.clone()))
+            .child(div().flex().flex_1().min_w_0().h(px(24.)).child(d.search.clone()))
             .children(count.map(|c| div().flex_none().text_color(muted()).child(c)))
             .child(segments("details-kind", &[(false, "Details"), (true, "JSON")], raw, move |v, _, cx| {
                 root.update(cx, |t, cx| {

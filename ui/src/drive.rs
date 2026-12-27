@@ -6,7 +6,8 @@
 //!   cmd-click X Y   shift-click X Y   drop X Y /path|/other   key cmd-k   type some text
 //!   pick /path|/other   opened   clipboard   size W H   shot /path.png   text   quit
 //!
-//! `text` lists what's written on the screen, each with its box, as JSON. No file panel, browser or Finder
+//! `text` lists what's written on the screen, each with its box, as JSON. An icon is there as `[Delete]`, by the
+//! words that show when the pointer rests on it. No file panel, browser or Finder
 //! window opens and the Mac's clipboard isn't touched: `pick` answers the next file panel (without a path:
 //! cancels it), `opened` lists what would have been opened since the last time, and `clipboard` is what was copied.
 use futures::channel::{mpsc, oneshot};

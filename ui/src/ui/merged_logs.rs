@@ -207,7 +207,7 @@ impl Render for MergedLogs {
             .border_color(border())
             .text_xs()
             .child(icon("search", 12.).text_color(faint()))
-            .child(div().flex_1().min_w(px(60.)).child(self.filter.clone()))
+            .child(div().flex().flex_1().min_w(px(60.)).h(px(24.)).child(self.filter.clone()))
             .on_click(move |_, window, _| window.focus(&focus))
             .child(chip("merged-wrap".into(), self.wrap).child("Wrap").on_click(cx.listener(|t, _, _, cx| {
                 cx.stop_propagation();

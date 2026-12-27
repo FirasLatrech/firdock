@@ -222,7 +222,8 @@ fn chain(diffs: &Value, history: &Value) -> Vec<(String, u64)> {
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            below = format!("{below}/{}", d.trim_start_matches("sha256:").get(..16).unwrap_or(d));
+            let d = d.trim_start_matches("sha256:");
+            below = format!("{below}/{}", d.get(..16).unwrap_or(d));
             (below.clone(), sizes.get(i).copied().unwrap_or(0))
         })
         .collect()

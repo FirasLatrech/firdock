@@ -42,7 +42,7 @@ impl Origin {
 
     /// The words between the program and what it should do.
     fn args(&self) -> Vec<String> {
-        let mut args = vec!["-p".to_string(), self.name.clone()];
+        let mut args = if self.name.is_empty() { Vec::new() } else { vec!["-p".to_string(), self.name.clone()] };
         // Without its files Compose still finds a project's containers by its name.
         if self.missing().is_none() {
             args.extend(["--project-directory".to_string(), self.dir.clone()]);
@@ -258,22 +258,35 @@ fn by_hand(name: &str, act: Act, report: &Report) -> Outcome {
     Ok(act.done(name).into())
 }
 
-/// Whether a file is one Compose can use, and what's wrong with it if not. Prints the project's real name.
+/// Whether a file is one Compose can use, and what's wrong with it if not. Knows the project's real name.
 pub fn check(file: &Path) -> Result<Origin, Problem> {
-    let Some(program) = find() else { return Err(no_compose()) };
     let origin = Origin::from_file(file);
+    let config = config(&Origin { name: String::new(), ..origin.clone() })?;
+    let name = config["name"].as_str().map(String::from);
+    Ok(Origin { name: name.unwrap_or(origin.name.clone()), ..origin })
+}
+
+/// The services in a project's files, each with its image, or "built here".
+pub fn services(project: &Origin) -> Vec<(String, String)> {
+    let config = config(project).unwrap_or_default();
+    config["services"].as_object().into_iter().flatten().map(|(name, s)| (name.clone(), s["image"].as_str().unwrap_or("Built here").to_string())).collect()
+}
+
+/// A project's files as Compose understands them.
+fn config(project: &Origin) -> Result<Value, Problem> {
+    let Some(program) = find() else { return Err(no_compose()) };
     let mut c = command(&program);
-    c.arg("--project-directory").arg(&origin.dir).arg("-f").arg(file).args(["config", "--format", "json", "--no-interpolate"]);
+    c.args(project.args()).args(["config", "--format", "json"]);
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| Problem::new("Couldn't start Docker Compose", sentence(&e.to_string())))?;
     let mut out = Vec::new();
     let _ = child.stdout.take().map(|mut o| o.read_to_end(&mut out));
     let mut err = String::new();
     let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut err));
     if !child.wait().is_ok_and(|s| s.success()) {
-        return Err(Problem::new(format!("{} isn't a Compose file that works", file.file_name().unwrap_or_default().to_string_lossy()), sentence(&words(&err))));
+        let file = project.files.first().and_then(|f| f.rsplit('/').next()).unwrap_or("This");
+        return Err(Problem::new(format!("{file} isn't a Compose file that works"), sentence(&words(&err))));
     }
-    let name = serde_json::from_slice::<Value>(&out).ok().and_then(|v| v["name"].as_str().map(String::from));
-    Ok(Origin { name: name.unwrap_or(origin.name.clone()), ..origin })
+    Ok(serde_json::from_slice(&out).unwrap_or_default())
 }
 
 pub fn no_compose() -> Problem {

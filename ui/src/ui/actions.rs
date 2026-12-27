@@ -17,6 +17,8 @@ pub(super) struct Actions {
     pub project: Option<String>,
     pub page: Option<project::ProjectPage>,
     pub known: project::Known,
+    /// The services in the files of the project on screen, while it's down.
+    pub services: Option<(String, Vec<(String, String)>)>,
     /// Whether there's a Docker Compose on this Mac, once it was looked for.
     pub compose: Option<bool>,
     pub looking: bool,
@@ -38,7 +40,7 @@ impl Actions {
         let work = Work::shared(cx);
         cx.observe(&work, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&work, |t, _, ended: &Ended, cx| t.job_ended(ended.0, cx)).detach();
-        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, project: None, page: None, known: project::Known::load(), compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
+        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, project: None, page: None, known: project::Known::load(), services: None, compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
     }
 }
 
@@ -48,6 +50,9 @@ impl Root {
         if self.section != Section::Containers || self.selected.is_some() || self.tab != Tab::Logs {
             // Nobody sees the project's logs, so nobody needs to stream them.
             self.actions.page = None;
+        }
+        if self.section != Section::Containers || self.selected.is_some() {
+            self.actions.services = None;
         }
         self.actions.clean.shown &= self.section == Section::CleanUp;
         let active = window.is_window_active();

@@ -83,12 +83,13 @@ pub(super) fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut A
 
 /// Square icon button with a tooltip. SVGs don't inherit colour, so hover is wired through a group.
 pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, label: impl Into<SharedString>) -> Stateful<Div> {
-    let id: SharedString = id.into();
+    let (id, label): (SharedString, SharedString) = (id.into(), label.into());
     let group = SharedString::from(format!("ib-{id}"));
     ringed(div().id(id))
         .focusable()
         .tab_stop(tab_everywhere())
         .group(group.clone())
+        .relative()
         .flex()
         .flex_none()
         .items_center()
@@ -97,8 +98,20 @@ pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, la
         .rounded_md()
         .hover(|s| s.bg(white(0.08)))
         .active(|s| s.bg(white(0.14)))
+        .children(named(label.clone()))
         .tooltip(tip(label))
         .child(icon(name, size).text_color(muted()).group_hover(group, |s| s.text_color(text())))
+}
+
+/// Tells a script what an icon is called, as `[Delete]`, because there's no text to find it by.
+#[cfg(feature = "drive")]
+fn named(label: SharedString) -> Option<impl IntoElement> {
+    Some(canvas(|_, _, _| {}, move |bounds, _, window, _| window.note_text(&format!("[{label}]"), bounds)).absolute().size_full())
+}
+
+#[cfg(not(feature = "drive"))]
+fn named(_: SharedString) -> Option<Div> {
+    None
 }
 
 pub(super) fn button(id: impl Into<SharedString>, label: &str, primary: bool) -> Stateful<Div> {

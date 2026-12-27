@@ -52,6 +52,13 @@ fn when(v: &Value) -> Option<String> {
     (secs > 0).then(|| format!("{} · {}", data::fmt_date(secs as u64), data::fmt_ago(secs as u64)))
 }
 
+/// "4 s ago". Checks come so often that "just now" would be all there is.
+fn short_ago(v: &Value) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let then = parse_rfc3339(s(v)).map(|n| (n / 1_000_000_000) as u64);
+    then.map(|t| format!("{} ago", crate::work::duration(now.saturating_sub(t)))).unwrap_or_default()
+}
+
 /// What a program meant by the number it ended with.
 pub fn exit_meaning(code: i64, out_of_memory: bool) -> String {
     if out_of_memory {
@@ -151,7 +158,7 @@ pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
     if !command.is_empty() {
         rows.push(plain("Command", command.iter().map(|w| crate::run::quote(w)).collect::<Vec<_>>().join(" ")));
     }
-    for (name, v) in [("Folder", &config["WorkingDir"]), ("User", &config["User"])] {
+    for (name, v) in [("Works in", &config["WorkingDir"]), ("Runs as", &config["User"])] {
         if !s(v).is_empty() {
             rows.push(plain(name, s(v).into()));
         }
@@ -178,8 +185,7 @@ pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
         for l in health["Log"].as_array().into_iter().flatten().rev().take(5) {
             let code = l["ExitCode"].as_i64().unwrap_or(0);
             let said = data::strip_ansi(s(&l["Output"]).trim());
-            let at = parse_rfc3339(s(&l["Start"])).map(|n| data::fmt_ago((n / 1_000_000_000) as u64)).unwrap_or_default();
-            rows.push(row(&at, if said.is_empty() { format!("Exit code {code}, without a word") } else { said }, if code == 0 { Kind::Good } else { Kind::Bad }));
+            rows.push(row(&short_ago(&l["Start"]), if said.is_empty() { format!("Exit code {code}, without a word") } else { said }, if code == 0 { Kind::Good } else { Kind::Bad }));
         }
         out.push(Section { title: "Health", rows });
     }
@@ -337,7 +343,9 @@ pub fn docker_run(c: &Value, image: &Value) -> Vec<Vec<String>> {
     if !hostname.is_empty() && !id.starts_with(hostname) && mode != "host" {
         add(&["--hostname", hostname]);
     }
-    for (inside, list) in entries(&host["PortBindings"]) {
+    let mut ports: Vec<_> = entries(&host["PortBindings"]).collect();
+    ports.sort_by_key(|(p, _)| crate::run::parse_inside(p));
+    for (inside, list) in ports {
         let inside = inside.strip_suffix("/tcp").unwrap_or(inside);
         for b in list.as_array().into_iter().flatten() {
             let (ip, port) = (s(&b["HostIp"]), s(&b["HostPort"]));

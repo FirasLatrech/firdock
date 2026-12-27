@@ -29,7 +29,10 @@ impl Reference {
             ["docker", "pull", ref options @ .., name] if options.iter().all(|o| o.starts_with('-')) => name,
             _ => return Err("A name has no spaces in it."),
         };
-        let name = name.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/');
+        let name = match name.strip_prefix("https://").or(name.strip_prefix("http://")) {
+            Some(address) => address.trim_end_matches('/'),
+            None => name,
+        };
         let hub = name.strip_prefix("hub.docker.com/").map(|p| p.strip_prefix("_/").or(p.strip_prefix("r/")).unwrap_or(p));
         let name = hub.unwrap_or(name);
         let (name, digest) = match name.split_once('@') {

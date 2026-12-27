@@ -321,9 +321,36 @@ impl Root {
         Some(div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar_top).children(banner).children(hint_newer).child(content).into_any_element())
     }
 
+    /// What the files of a project that's down say it has. Compose reads them once per visit.
+    fn services_in_file(&mut self, origin: Option<&Origin>, cx: &mut Context<Self>) -> Vec<(String, String)> {
+        let Some(o) = origin else { return Vec::new() };
+        if let Some((_, services)) = self.actions.services.as_ref().filter(|(n, _)| *n == o.name) {
+            return services.clone();
+        }
+        self.actions.services = Some((o.name.clone(), Vec::new()));
+        let o = o.clone();
+        cx.spawn(async move |this, cx| {
+            let name = o.name.clone();
+            let found = cx.background_spawn(async move { compose::services(&o) }).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.actions.services.as_ref().is_some_and(|(n, _)| *n == name) {
+                    t.actions.services = Some((name, found));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Vec::new()
+    }
+
     fn render_services(&mut self, name: &str, members: &[Container], origin: Option<Origin>, trouble: Option<Problem>, _: &Window, cx: &mut Context<Self>) -> AnyElement {
         let on = members.iter().filter(|c| c.running()).count();
-        let subtitle = if members.is_empty() { "Not running, and nothing of it is left but its volumes".to_string() } else { format!("{on} of {} running", members.len()) };
+        let volumes: Vec<Volume> = self.volumes.iter().filter(|v| v.project.as_deref() == Some(name)).cloned().collect();
+        let subtitle = match (members.len(), volumes.len()) {
+            (0, 0) => "Not running".to_string(),
+            (0, _) => "Not running. Its volumes are still there".into(),
+            (n, _) => format!("{on} of {n} running"),
+        };
         let pill = if on > 0 { ("Up", green()) } else if members.is_empty() { ("Down", muted()) } else { ("Stopped", muted()) };
         let mut body = div().id("project-page").flex().flex_col().flex_1().overflow_y_scroll().p_4().child(detail_header(div().flex_none().child(stack_icon()), name.to_string(), subtitle, Some(pill)));
         if let Some(p) = &trouble {
@@ -359,7 +386,27 @@ impl Root {
             }
             body = body.child(section_label("Services")).child(card);
         }
-        let volumes: Vec<Volume> = self.volumes.iter().filter(|v| v.project.as_deref() == Some(name)).cloned().collect();
+        if members.is_empty() && trouble.is_none() {
+            let services = self.services_in_file(origin.as_ref(), cx);
+            if !services.is_empty() {
+                let mut card = info_card();
+                for (i, (service, image)) in services.into_iter().enumerate() {
+                    let logo = data::image_logo(&image, true).flatten();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .h(px(48.))
+                            .px_3()
+                            .when(i > 0, |d| d.border_t_1().border_color(white(0.04)))
+                            .child(avatar(&image_base(&image), image_kind(&image), logo, None, 30.).opacity(0.6))
+                            .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_sm().text_color(text()).child(service)).child(div().truncate().text_xs().text_color(muted()).child(image))),
+                    );
+                }
+                body = body.child(section_label("Services")).child(card);
+            }
+        }
         if !volumes.is_empty() {
             let mut card = info_card();
             for (i, v) in volumes.into_iter().enumerate() {

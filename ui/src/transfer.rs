@@ -186,17 +186,31 @@ pub fn import_volume(name: &str, from: &Path, report: &Report) -> Outcome {
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     filled_volume(name, format!("Couldn't import {}", from.file_name().unwrap_or_default().to_string_lossy()), || {
         let h = Helper::new(&[(name, TO)])?;
-        put_tar(&h.0, TO, &mut Counted::new(file, size, "Read", report), report)
+        put_tar(&h.0, TO, &mut Counted::new(file, size, "Read", report), report)?;
+        dress(&h, top_folder_of(from), report)
     })
     .map_err(|p| if p.hint.to_lowercase().contains("tar") || p.hint.contains("unexpected EOF") { Problem::new(p.title, "It isn't a tar, or it's damaged.") } else { p })?;
     Ok(Done { words: format!("Imported {name}"), made: Some(About::Volume(name.into())) })
 }
 
+/// The same from a file, which may be packed. The Mac's tar knows every way of packing.
+fn top_folder_of(file: &Path) -> Option<Rights> {
+    let mut from = std::ffi::OsString::from("@");
+    from.push(file);
+    let mut child = Command::new("/usr/bin/tar").args(["-c", "--format", "ustar", "-f", "-"]).arg(from).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let found = child.stdout.take().and_then(top_folder);
+    let _ = child.kill();
+    let _ = child.wait();
+    found
+}
+
 pub fn clone_volume(from: &str, to: &str, size: u64, report: &Report) -> Outcome {
     filled_volume(to, format!("Couldn't clone {from}"), || {
         let h = Helper::new(&[(from, FROM), (to, TO)])?;
-        let tar = get_tar(&h.0, &format!("{FROM}/."), report)?;
-        put_tar(&h.0, TO, &mut Counted::new(tar, size, "Copied", report), report)
+        let all = || get_tar(&h.0, &format!("{FROM}/."), report);
+        let rights = top_folder(all()?);
+        put_tar(&h.0, TO, &mut Counted::new(all()?, size, "Copied", report), report)?;
+        dress(&h, rights, report)
     })?;
     Ok(Done { words: format!("Cloned {from} to {to}"), made: Some(About::Volume(to.into())) })
 }
@@ -213,23 +227,79 @@ fn reach<T>(place: &Place, write: bool, act: impl FnOnce(&str, &str) -> Result<T
     }
 }
 
-/// Who owns a folder, from the first entry of its tar.
-fn owner(id: &str, folder: &str, report: &Report) -> Option<(u64, u64)> {
-    let mut head = [0u8; 512];
-    get_tar(id, &format!("{}/.", folder.trim_end_matches('/')), report).ok()?.read_exact(&mut head).ok()?;
-    tar_owner(&head)
+/// Whose something is, and what may be done with it, as its entry in a tar says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rights {
+    uid: u64,
+    gid: u64,
+    mode: u64,
 }
 
-fn tar_owner(head: &[u8; 512]) -> Option<(u64, u64)> {
-    let number = |from: usize| {
-        let field = &head[from..from + 8];
-        // Big numbers are binary, marked by the first bit.
-        if field[0] & 0x80 != 0 {
-            return Some(field[1..].iter().fold(0u64, |n, b| n << 8 | *b as u64));
+/// The first entry of a tar, if it's the folder that everything else is in.
+fn top_folder(mut tar: impl Read) -> Option<Rights> {
+    let mut head = [0u8; 512];
+    let (mut uid, mut gid) = (None, None);
+    loop {
+        tar.read_exact(&mut head).ok()?;
+        // Long names and big numbers come as an entry of their own, before the one they're about.
+        if !matches!(head[156], b'x' | b'g' | b'L' | b'K') {
+            break;
         }
-        u64::from_str_radix(std::str::from_utf8(field).ok()?.trim_matches(['\0', ' ']), 8).ok()
-    };
-    Some((number(108)?, number(116)?))
+        let length = usize::try_from(number(&head[124..136])?).ok().filter(|n| *n < 1 << 20)?;
+        let mut extra = vec![0u8; length.div_ceil(512) * 512];
+        tar.read_exact(&mut extra).ok()?;
+        // Lines like "17 uid=999999999".
+        for line in String::from_utf8_lossy(&extra[..length]).lines().filter(|_| head[156] == b'x') {
+            match line.split_once(' ').and_then(|(_, l)| l.split_once('=')) {
+                Some(("uid", n)) => uid = n.parse().ok(),
+                Some(("gid", n)) => gid = n.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    let name = head[..100].split(|b| *b == 0).next().unwrap_or(b"");
+    let top = head[156] == b'5' && matches!(name, b"." | b"./");
+    let (uid, gid) = (uid.or_else(|| number(&head[108..116])), gid.or_else(|| number(&head[116..124])));
+    top.then_some(Rights { uid: uid?, gid: gid?, mode: number(&head[100..108])? & 0o7777 })
+}
+
+/// A number in a tar: digits of eight, or binary when that's too short, marked by the first bit.
+fn number(field: &[u8]) -> Option<u64> {
+    if field[0] & 0x80 != 0 {
+        return Some(field[1..].iter().fold(0u64, |n, b| n << 8 | *b as u64));
+    }
+    u64::from_str_radix(std::str::from_utf8(field).ok()?.trim_matches(['\0', ' ']), 8).ok()
+}
+
+/// A tar with nothing but a folder, which gives the one that's there these rights.
+fn folder_tar(name: &str, r: Rights) -> Vec<u8> {
+    let mut head = vec![0u8; 512];
+    let mut put = |at: usize, bytes: &[u8]| head[at..at + bytes.len()].copy_from_slice(bytes);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let id = |n: u64| if n < 1 << 21 { format!("{n:07o}\0").into_bytes() } else { (n | 1 << 63).to_be_bytes().to_vec() };
+    put(0, format!("{name}/").as_bytes());
+    put(100, format!("{:07o}", r.mode).as_bytes());
+    put(108, &id(r.uid));
+    put(116, &id(r.gid));
+    put(124, b"00000000000");
+    put(136, format!("{now:011o}").as_bytes());
+    // The sum counts itself as spaces. What follows it says that this is a folder.
+    put(148, b"        5");
+    put(257, b"ustar\x0000");
+    let sum: u64 = head.iter().map(|b| *b as u64).sum();
+    head[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    // The end of a tar is two empty blocks.
+    head.resize(512 * 3, 0);
+    head
+}
+
+/// Gives a volume's own top folder its owner. Docker unpacks everything that's in a folder, but leaves the folder
+/// itself as it is, and a database doesn't start on one that isn't its own.
+fn dress(helper: &Helper, rights: Option<Rights>, report: &Report) -> Result<(), Fault> {
+    match rights {
+        Some(r) => put_tar(&helper.0, "/", &mut folder_tar(&TO[1..], r).as_slice(), report),
+        None => Ok(()),
+    }
 }
 
 /// The Mac's own tar, on its way to Docker or from it.
@@ -261,8 +331,8 @@ pub fn copy_in(place: &Place, folder: &str, files: &[PathBuf], report: &Report) 
     };
     reach(place, true, |id, root| {
         let to = format!("{root}{folder}");
-        let (uid, gid) = owner(id, &to, report).unwrap_or((0, 0));
-        let (uid, gid) = (uid.to_string(), gid.to_string());
+        let whose = get_tar(id, &format!("{}/.", to.trim_end_matches('/')), report).ok().and_then(top_folder);
+        let (uid, gid) = whose.map_or(("0".into(), "0".into()), |r| (r.uid.to_string(), r.gid.to_string()));
         for f in files {
             let (Some(parent), Some(name)) = (f.parent(), f.file_name()) else { continue };
             let mut child = mac_tar(&["-c", "-f", "-", "--no-xattrs", "--no-mac-metadata", "--uid", &uid, "--gid", &gid, "--uname", "", "--gname", ""], parent)
@@ -397,15 +467,29 @@ mod tests {
     }
 
     #[test]
-    fn the_owner_is_read_from_a_tar() {
+    fn the_top_folders_owner_is_read_and_written() {
         let d = folder("owner");
-        let tar = |uid: &str, gid: &str| {
-            let out = mac_tar(&["-c", "-f", "-", "--uid", uid, "--gid", gid], &d).arg(".").output().unwrap().stdout;
-            <[u8; 512]>::try_from(&out[..512]).unwrap()
-        };
-        assert_eq!(tar_owner(&tar("999", "70")), Some((999, 70)));
-        assert_eq!(tar_owner(&tar("0", "0")), Some((0, 0)));
-        assert_eq!(tar_owner(&[b'x'; 512]), None);
+        std::fs::write(d.join("f"), "x").unwrap();
+        let tar = |args: &[&str], what: &str| mac_tar(&[&["-c", "-f", "-"], args].concat(), &d).arg(what).output().unwrap().stdout;
+        let read = |uid: &str, gid: &str, format: &str| top_folder(tar(&["--uid", uid, "--gid", gid, "--format", format], ".").as_slice()).map(|r| (r.uid, r.gid));
+        assert_eq!(read("999", "70", "ustar"), Some((999, 70)));
+        // Too big for the usual place, so it's in an entry of its own before it.
+        assert_eq!(read("999999999", "4000000", "pax"), Some((999_999_999, 4_000_000)));
+        assert_eq!(top_folder(tar(&[], "f").as_slice()), None, "a tar of one file has no top folder");
+        assert_eq!(top_folder([b'x'; 100].as_slice()), None);
+        // Packed, as people keep them.
+        let packed = d.join("p.tgz");
+        std::fs::write(&packed, tar(&["-z", "--uid", "70", "--gid", "71"], "./")).unwrap();
+        assert_eq!(top_folder_of(&packed).map(|r| (r.uid, r.gid)), Some((70, 71)));
+        for r in [Rights { uid: 70, gid: 71, mode: 0o700 }, Rights { uid: 4_000_000_000, gid: 0, mode: 0o1777 }] {
+            let made = folder_tar(".", r);
+            assert_eq!(top_folder(made.as_slice()), Some(r));
+            let file = d.join("made.tar");
+            std::fs::write(&file, made).unwrap();
+            let listed = Command::new("/usr/bin/tar").args(["-t", "-v", "-n", "-f"]).arg(&file).output().unwrap();
+            let said = String::from_utf8_lossy(&listed.stdout).to_string();
+            assert!(listed.status.success() && said.starts_with('d') && said.contains(&r.uid.to_string()), "the Mac's tar reads it too: {said}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
