@@ -497,6 +497,12 @@ impl Deref for MouseExitEvent {
 pub struct ExternalPaths(pub(crate) SmallVec<[PathBuf; 2]>);
 
 impl ExternalPaths {
+    /// Firdock patch: files as if they were dragged in, for tests.
+    #[cfg(feature = "drive")]
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        ExternalPaths(paths.into())
+    }
+
     /// Convert this collection of paths into a slice.
     pub fn paths(&self) -> &[PathBuf] {
         &self.0
