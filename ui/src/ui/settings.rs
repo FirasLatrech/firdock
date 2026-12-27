@@ -67,7 +67,7 @@ impl State {
             // Said while it's written, so nothing broken gets as far as Docker.
             let text = e.read(cx).text().to_string();
             t.setup.mistake = crate::json_text::object(&text).err().map(|m| Mistake { says: m.says, place: Some((m.line, m.column)) });
-            t.setup.applied = false;
+            t.setup.applied &= t.setup.config.as_ref().is_some_and(|c| c.docker == text);
             cx.notify();
         })
         .detach();
