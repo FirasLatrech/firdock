@@ -55,7 +55,7 @@ def state(question="state"):
 
 def until(what, seconds=10):
     """The first answer that says yes, or the last one."""
-    end = time.time() + seconds
+    end = time.time() + seconds * float(os.environ.get("PATIENCE", 1))
     while True:
         r = what()
         if r or time.time() > end:

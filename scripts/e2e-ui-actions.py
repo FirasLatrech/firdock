@@ -42,7 +42,7 @@ class Window(App):
 
     def until(self, what, seconds=10.0, gone=False):
         """Waits for a text, or until a function says yes."""
-        end = time.time() + seconds
+        end = time.time() + seconds * float(os.environ.get("PATIENCE", 1))
         while time.time() < end:
             if (what() if callable(what) else self.has(what) != gone):
                 return True
@@ -213,8 +213,8 @@ def run(app):
     c = inspect("t-web")
     port = next(iter(c.get("HostConfig", {}).get("PortBindings", {}).get("80/tcp") or [{}])).get("HostPort")
     check("with a free port, the variable and the restart policy", port and "MODE=a b" in c["Config"]["Env"] and c["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped", (port, c.get("Config", {}).get("Env")))
-    served = subprocess.run(["curl", "-s", "-m", "5", f"http://localhost:{port}"], capture_output=True, text=True).stdout
-    check("and answers on the Mac", "nginx" in served, served[:80])
+    served = lambda: "nginx" in subprocess.run(["curl", "-s", "-m", "5", f"http://localhost:{port}"], capture_output=True, text=True).stdout
+    check("and answers on the Mac", app.until(served))
     # The command that was offered makes the same container.
     text = command.replace("\\\n", " ").replace("t-web", "t-same").replace("docker run -d", "docker create")
     subprocess.run(text, shell=True, capture_output=True)

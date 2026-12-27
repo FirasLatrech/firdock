@@ -6,6 +6,7 @@ mod https;
 mod mac;
 mod profile;
 mod record;
+mod ssh;
 
 use crate::{ask, channel, dns::SUFFIX, Paths};
 use docker::Docker;
@@ -23,6 +24,7 @@ It asks about each step, or does the ones you name:
   context   Adds a Docker context for Firdock and leaves the current one alone
   current   Makes it the current one, so plain `docker` goes to Firdock
   path      Puts firdock, and docker if you have none, in the PATH of new terminal windows
+  ssh       Lets ssh, scp, rsync and editors reach your Linux machines: ssh ubuntu@firdock
   domains   Leads names like web.firdock.local to your containers (needs an administrator's password)
   https     Lets browsers trust them, with a certificate for these names only (macOS asks for your password)
   login     Starts Firdock when you log in
@@ -40,12 +42,13 @@ enum Step {
     Context,
     Current,
     Path,
+    Ssh,
     Domains,
     Https,
     Login,
 }
-const STEPS: [(Step, &str); 6] =
-    [(Step::Context, "context"), (Step::Current, "current"), (Step::Path, "path"), (Step::Domains, "domains"), (Step::Https, "https"), (Step::Login, "login")];
+const STEPS: [(Step, &str); 7] =
+    [(Step::Context, "context"), (Step::Current, "current"), (Step::Path, "path"), (Step::Ssh, "ssh"), (Step::Domains, "domains"), (Step::Https, "https"), (Step::Login, "login")];
 
 fn name(step: Step) -> &'static str {
     STEPS.iter().find(|(s, _)| *s == step).map_or("", |(_, n)| n)
@@ -130,6 +133,7 @@ impl Setup<'_> {
             Step::Context => self.context(),
             Step::Current => self.current().unwrap_or_else(|e| State::new(false, "It isn't known where docker goes.").but(Some(e))),
             Step::Path => self.path(),
+            Step::Ssh => self.ssh(),
             Step::Domains => self.domains(),
             Step::Https => self.https(),
             Step::Login => self.login(),
@@ -141,6 +145,7 @@ impl Setup<'_> {
             Step::Context => self.add_context(),
             Step::Current => self.make_current(),
             Step::Path => self.add_path(),
+            Step::Ssh => self.add_ssh(),
             Step::Domains => self.add_domains(),
             Step::Https => self.trust(),
             Step::Login => self.settled().and_then(|_| self.login_item("on")).map(|_| ()),
@@ -152,6 +157,7 @@ impl Setup<'_> {
             Step::Context => self.remove_context(),
             Step::Current => self.give_back_current(),
             Step::Path => self.remove_path(),
+            Step::Ssh => self.remove_ssh(),
             Step::Domains => self.remove_domains(),
             Step::Https => self.distrust(),
             Step::Login => self.login_item("off").map(|_| ()),
@@ -165,6 +171,7 @@ impl Setup<'_> {
             Step::Context => self.record.get("context").is_some(),
             Step::Current => self.record.get("current").is_some(),
             Step::Path => self.bin().exists() || self.record.get("profiles").is_some(),
+            Step::Ssh => crate::ssh::is_ready(&self.p.home),
             Step::Https => !self.record.list("trusted").is_empty(),
             Step::Domains | Step::Login => false,
         };
@@ -511,6 +518,7 @@ fn questions(s: &mut Setup) -> Result<(), String> {
             Step::Context => (format!("Add one for {name}? The current one stays as it is."), true),
             Step::Current => (format!("Let plain docker go to {name}?"), state.other.is_none()),
             Step::Path => (format!("Let new terminal windows know {}? This {bin}.", channel::context()), true),
+            Step::Ssh => (format!("Let ssh, rsync and editors reach your Linux machines? This adds a line to {}.", s.ssh_file()), true),
             Step::Domains => (format!("Lead them to your containers? This adds {}, which needs an administrator's password.", s.resolver().display()), true),
             Step::Https => (format!("Let browsers trust {name}'s certificate, which is good for {SUFFIX} only? macOS asks for your password."), s.domains().on),
             Step::Login => (format!("Start {name} when you log in?"), false),

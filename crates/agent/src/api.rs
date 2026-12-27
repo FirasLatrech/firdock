@@ -21,7 +21,7 @@ const EXIT: u8 = 5;
 const TIOCGPTPEER: libc::c_ulong = 0x5441;
 const DRAIN_IDLE: Duration = Duration::from_millis(200);
 
-async fn send(s: &mut UnixStream, v: Value) -> bool {
+pub async fn send(s: &mut UnixStream, v: Value) -> bool {
     s.write_all(format!("{v}\n").as_bytes()).await.is_ok()
 }
 
@@ -112,6 +112,7 @@ pub async fn serve(mut s: UnixStream) {
             Err(e) => json!({"error": e}),
         },
         "exec" | "kubectl" => return exec(req, s).await,
+        "ssh" => return crate::ssh::serve(&req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
     // These change nothing, so there's nothing to wait for. While something writes a lot, the disk takes seconds.
@@ -143,24 +144,12 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<(u8, Vec
     Ok((kind, d))
 }
 
-fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
-    if req["op"] == "kubectl" {
-        return crate::k8s::kubectl(req);
-    }
+/// Runs what is added to it in all of a machine's namespaces, and within the machine's limits.
+pub fn inside(name: &str, pid: i32) -> Command {
     let mut c = Command::new("nsenter");
     c.env_clear();
-    if let Some(t) = req["term"].as_str() {
-        c.env("TERM", t);
-    }
-    let bin = format!("{}/firdock-agent", machines::agent_dir());
-    c.args(["-t", &pid.to_string(), "-m", "-u", "-i", "-n", "-p", "-C", "-r", "-w", "--", &bin, "__run", user]);
-    c.arg(req["cwd"].as_str().unwrap_or(""));
-    c.arg(if req["login"] == true { "1" } else { "0" });
-    for a in req["argv"].as_array().into_iter().flatten() {
-        c.arg(a.as_str().unwrap_or(""));
-    }
-    c.kill_on_drop(true);
-    let procs = machines::exec_cgroup(req["name"].as_str().unwrap_or(""));
+    c.args(["-t", &pid.to_string(), "-m", "-u", "-i", "-n", "-p", "-C", "-r", "-w", "--"]);
+    let procs = machines::exec_cgroup(name);
     unsafe {
         c.pre_exec(move || {
             // Best effort: a machine with no cgroup still runs the command.
@@ -168,6 +157,24 @@ fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
             Ok(())
         });
     }
+    c
+}
+
+fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
+    if req["op"] == "kubectl" {
+        return crate::k8s::kubectl(req);
+    }
+    let mut c = inside(req["name"].as_str().unwrap_or(""), pid);
+    if let Some(t) = req["term"].as_str() {
+        c.env("TERM", t);
+    }
+    c.args([&format!("{}/firdock-agent", machines::agent_dir()), "__run", user]);
+    c.arg(req["cwd"].as_str().unwrap_or(""));
+    c.arg(if req["login"] == true { "1" } else { "0" });
+    for a in req["argv"].as_array().into_iter().flatten() {
+        c.arg(a.as_str().unwrap_or(""));
+    }
+    c.kill_on_drop(true);
     c
 }
 
@@ -242,7 +249,7 @@ async fn pump<R: AsyncRead + Unpin + Send + 'static>(mut r: R, kind: u8, tx: mps
 /// The machine a command goes to, and the user there.
 fn machine(req: &Value) -> Result<(i32, String), String> {
     let name = req["name"].as_str().unwrap_or("");
-    let pid = machines::pid_of(name).ok_or(format!("machine '{name}' is not running"))?;
+    let pid = machines::pid_of(name).ok_or_else(|| machines::not_running(name))?;
     let user = req["user"].as_str().filter(|u| !u.is_empty()).map(String::from);
     Ok((pid, user.map_or_else(|| machines::default_user(name), Ok)?))
 }

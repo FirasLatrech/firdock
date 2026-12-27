@@ -29,7 +29,7 @@ class Screen(App):
 
     def says(self, name, *wanted, sizes=False, seconds=6, never=()):
         """Checks that all of this is written there, and takes a picture."""
-        end = time.time() + seconds
+        end = time.time() + seconds * float(os.environ.get("PATIENCE", 1))
         while time.time() < end and not all(any(w in t for t in self.words()) for w in wanted):
             time.sleep(0.1)
         words = self.words()
@@ -244,10 +244,10 @@ def builds(a, e):
     e.steps.pop("old0", None)
     a.do("click service-00")
     a.says("build that is forgotten", "already forgotten")
-    e.asleep = True
+    e.asleep, before = True, len(e.asked)
     e.changed()
     a.says("builds asleep", "Asleep. This is the list from", "Wake it up", seconds=8, sizes=True)
-    check("the app didn't ask for builds while asleep", not any(q.startswith(("POST /grpc", "GET /system")) for q in e.asked[-5:]), e.asked[-5:])
+    check("the app didn't ask for builds while asleep", not any(q.startswith(("POST /grpc", "GET /system")) for q in e.asked[before:]), e.asked[before:])
 
 
 def builds_first(a, e):

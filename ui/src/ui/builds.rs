@@ -239,6 +239,7 @@ impl Root {
         let (tx, mut rx) = unbounded();
         let build = id.clone();
         std::thread::spawn(move || {
+            // Not again if it fails: that would wake a VM that has just fallen asleep.
             let r = builds::follow_steps(&build, &tied, &steps, || tx.unbounded_send(None).is_ok());
             let _ = tx.unbounded_send(Some(r));
         });
@@ -451,7 +452,8 @@ impl Root {
         if order.is_empty() {
             let text = match &o.done {
                 None => "Loading…",
-                Some(Err(_)) => "BuildKit has already forgotten the steps of this build.",
+                Some(Err(Trouble::Forgotten)) => "BuildKit has already forgotten the steps of this build.",
+                Some(Err(_)) => "The steps couldn't be read. Open another build and this one again to try once more.",
                 Some(Ok(())) => "It ended before its first step.",
             };
             rows = rows.child(div().py_6().text_center().text_xs().text_color(muted()).child(text));

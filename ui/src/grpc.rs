@@ -113,6 +113,8 @@ pub fn call(socket: &str, method: &str, request: &[u8], cord: &Tied, mut each: i
 
 fn converse(r: &mut impl Read, w: &mut impl Write, each: &mut impl FnMut(&[u8]) -> bool) -> Result<()> {
     let (mut data, mut block, mut taken, mut last) = (Vec::new(), Vec::new(), 0u32, false);
+    // If nobody takes this any more, the whole answer may still be here. Reading finds out if it isn't.
+    let mut say = |f: Vec<u8>| drop(w.write_all(&f));
     loop {
         let mut head = [0; 9];
         r.read_exact(&mut head)?;
@@ -138,7 +140,7 @@ fn converse(r: &mut impl Read, w: &mut impl Write, each: &mut impl FnMut(&[u8]) 
                 taken += len as u32;
                 if taken > WINDOW / 2 {
                     for stream in [0, STREAM] {
-                        w.write_all(&frame(WINDOW_UPDATE, 0, stream, &taken.to_be_bytes()))?;
+                        say(frame(WINDOW_UPDATE, 0, stream, &taken.to_be_bytes()));
                     }
                     taken = 0;
                 }
@@ -160,8 +162,8 @@ fn converse(r: &mut impl Read, w: &mut impl Write, each: &mut impl FnMut(&[u8]) 
                     block.clear();
                 }
             }
-            SETTINGS if flags & ACK == 0 => w.write_all(&frame(SETTINGS, ACK, 0, &[]))?,
-            PING if flags & ACK == 0 => w.write_all(&frame(PING, ACK, 0, &body))?,
+            SETTINGS if flags & ACK == 0 => say(frame(SETTINGS, ACK, 0, &[])),
+            PING if flags & ACK == 0 => say(frame(PING, ACK, 0, &body)),
             RESET | GO_AWAY => return Err(ErrorKind::ConnectionReset.into()),
             _ => {}
         }
@@ -356,6 +358,26 @@ mod tests {
             assert!(r.is_ok() && got == [vec![1, 2], long.clone(), vec![]]);
             assert_eq!(said, [frame(SETTINGS, ACK, 0, &[]), frame(PING, ACK, 0, &[9; 8])].concat());
         }
+    }
+
+    #[test]
+    fn a_whole_answer_counts_though_the_other_side_has_gone() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> Result<usize> {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let frames = [frame(SETTINGS, 0, 0, &[]), frame(DATA, 0, 1, &[0, 0, 0, 0, 1, 7]), frame(HEADERS, END_HEADERS | END_STREAM, 1, &hex(FINE))].concat();
+        let mut got = Vec::new();
+        let r = converse(&mut &frames[..], &mut Gone, &mut |m| {
+            got.extend_from_slice(m);
+            true
+        });
+        assert!(r.is_ok() && got == [7]);
     }
 
     #[test]

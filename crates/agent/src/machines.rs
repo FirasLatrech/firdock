@@ -1,4 +1,5 @@
 // Linux machines: full distros with their own init, each a runc container in the VM.
+use crate::ssh;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::os::unix::fs::{chown, PermissionsExt};
@@ -111,13 +112,14 @@ pub fn pid_of(name: &str) -> Option<i32> {
 }
 
 // Returns listening (proto, port, reachable on the machine's IP) from its network namespace.
-fn listening(pid: i32) -> Vec<(&'static str, u16, bool)> {
+fn listening(name: &str, pid: i32) -> Vec<(&'static str, u16, bool)> {
     let mut out = Vec::new();
+    let ssh = ssh::sockets(name);
     for (file, proto, want) in [("tcp", "tcp", "0A"), ("tcp6", "tcp", "0A"), ("udp", "udp", "07"), ("udp6", "udp", "07")] {
         let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{file}")) else { continue };
         for line in text.lines().skip(1) {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 4 || f[3] != want {
+            if f.len() < 10 || f[3] != want || f[9].parse().is_ok_and(|socket| ssh.contains(&socket)) {
                 continue;
             }
             let Some((addr, port)) = f[1].split_once(':') else { continue };
@@ -142,7 +144,7 @@ pub fn ports() -> Value {
     names.sort();
     for name in &names {
         let Some(pid) = pid_of(name) else { continue };
-        for (proto, port, _) in listening(pid) {
+        for (proto, port, _) in listening(name, pid) {
             let web = proto == "tcp" && (port == 80 || port == 443);
             if (port >= 1024 || web) && !SKIP_PORTS.contains(&port) {
                 out.push(json!({"machine": name, "proto": proto, "port": port}));
@@ -160,7 +162,7 @@ pub fn route(host: &str, suffix: &str) -> Option<(String, Vec<u16>)> {
     let (name, cfg) = machines.iter().filter(|(n, _)| base == n.as_str() || base.ends_with(&format!(".{n}"))).max_by_key(|(n, _)| n.len())?;
     let pid = pid_of(name)?;
     let mut ports: Vec<u16> =
-        listening(pid).into_iter().filter(|(p, n, wild)| *p == "tcp" && *wild && *n != 443 && *n != 22).map(|(_, n, _)| n).collect();
+        listening(name, pid).into_iter().filter(|(p, n, wild)| *p == "tcp" && *wild && *n != 443 && *n != 22).map(|(_, n, _)| n).collect();
     ports.sort_by_key(|p| (*p != 80, *p));
     if ports.is_empty() {
         ports.push(80);
@@ -559,6 +561,8 @@ fn oci_config(name: &str, cfg: &Value) -> Value {
             bind("/mnt/mac/private", "/private", false),
             bind("/mnt/mac", "/mnt/mac", false),
             bind(AGENT_DIR, AGENT_DIR, true),
+            bind(ssh::DIR, ssh::DIR, true),
+            bind(ssh::KEYS, &format!("{}/keys", ssh::DIR), true),
             bind(crate::mac::SSH_DIR, crate::mac::SSH_DIR, true),
         ],
         "linux": {
@@ -584,6 +588,7 @@ pub async fn start(name: &str) -> Res {
     let d = dir(name);
     std::fs::create_dir_all(PIDS).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(RUNC_ROOT).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(ssh::KEYS).map_err(|e| e.to_string())?;
     let _ = run("runc", &["--root", RUNC_ROOT, "delete", "-f", name]).await;
 
     let _ = run("ip", &["netns", "del", name]).await;
@@ -802,6 +807,13 @@ pub fn info(name: &str) -> Res<Value> {
     let mut cfg = get(name)?;
     cfg["state"] = json!(if pid_of(name).is_some() { "running" } else { "stopped" });
     Ok(cfg)
+}
+
+pub fn not_running(name: &str) -> String {
+    match get(name) {
+        Ok(_) => format!("machine '{name}' is not running. Start it with: firdock machine start {name}"),
+        Err(e) => e,
+    }
 }
 
 pub fn default_user(name: &str) -> Res<String> {

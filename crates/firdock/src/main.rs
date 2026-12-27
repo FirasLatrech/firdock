@@ -26,6 +26,7 @@ mod setup;
 mod ports;
 mod problems;
 mod pulse;
+mod ssh;
 mod vm;
 mod watch;
 mod writers;
@@ -354,6 +355,7 @@ fn main() {
         Some("setup") => setup::command(&p, &args[1..]),
         Some("config") => config::command(&p, &args[1..]),
         Some("reset") => reset::command(&p, &args[1..]),
+        Some("ssh-proxy") => exit_with(ssh::proxy_command(&p, &args[1..])),
         Some("import") => import::command(&p, &args[1..]),
         Some("k8s") => k8s::command(&p, &args[1..]),
         Some("kubectl") => exit_with(k8s::kubectl(&p, &args[1..])),
