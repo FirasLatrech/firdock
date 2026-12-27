@@ -1,10 +1,12 @@
 // What the Mac lends the VM (crates/firdock/src/lend.rs): its user's SSH agent and the certificates they trust.
 // Their proxies are in proxy.rs.
-use crate::{relay, RUN_DIR};
+use crate::relay;
 use serde_json::Value;
+use std::ffi::CStr;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,7 +23,8 @@ const MAX_CERTIFICATES: usize = 16 * 1024 * 1024;
 pub const SSH_DIR: &str = "/run/host-services";
 pub const SSH_SOCK: &str = "/run/host-services/ssh-auth.sock";
 
-const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const BUNDLE: &CStr = c"/etc/ssl/certs/ca-certificates.crt";
+const OUR_BUNDLE: &CStr = c"/run/firdock/ca-certificates.crt";
 /// What /etc/docker/certs.d leads to. Docker looks here each time it contacts a registry, so what changes counts at
 /// once: first in the folder with the registry's name, then in this one.
 const REGISTRIES: &str = "/run/firdock/certs.d";
@@ -83,18 +86,27 @@ async fn lend_ssh_agent(l: UnixListener) {
     }
 }
 
-/// Commands made for Linux mount what SSH_AUTH_SOCK names, and that's a path on the Mac. Usually launchd has chosen
-/// it, in /var/run, which is another folder in here. Older ones do it in a temporary folder, which is shared.
+/// The folder in here that stands for the one of a socket on the Mac. launchd and ssh-agent make one for their socket
+/// alone, so covering it hides nothing. The Mac's /var/run isn't shared, and in here that's /run.
+fn folder_of(sock: &Path) -> Option<PathBuf> {
+    let folder = sock.parent()?;
+    let name = folder.file_name()?.to_str()?;
+    let theirs = name.starts_with("com.apple.launchd.") || name.starts_with("ssh-");
+    theirs.then(|| folder.strip_prefix("/var/run").map_or(folder.into(), |f| Path::new("/run").join(f)))
+}
+
+/// Commands made for Linux mount what SSH_AUTH_SOCK names, and that's a path on the Mac. So the agent is there too.
 async fn lend_it_there_too() -> Option<()> {
     let path = crate::read_line(&mut call("ssh-path").await?).await?;
-    if let Some(rest) = path.strip_prefix("/var/run/") {
-        let here = format!("/run/{rest}");
-        fs::create_dir_all(std::path::Path::new(&here).parent()?).ok()?;
-        return symlink(SSH_SOCK, here).ok();
+    let folder = folder_of(Path::new(&path))?;
+    if folder.starts_with("/run") {
+        fs::create_dir_all(&folder).ok()?;
     }
-    // Not in other shared folders. They can belong to an app, and then macOS asks its user if that's all right.
-    let temporary = ["/private/tmp/", "/tmp/", "/private/var/folders/", "/var/folders/"].iter().any(|d| path.starts_with(d));
-    temporary.then(|| mount_over(SSH_SOCK, &path).ok())?
+    let at = std::ffi::CString::new(folder.to_str()?).ok()?;
+    if unsafe { libc::mount(c"tmpfs".as_ptr(), at.as_ptr(), c"tmpfs".as_ptr(), 0, c"mode=755".as_ptr().cast()) } != 0 {
+        return None;
+    }
+    symlink(SSH_SOCK, folder.join(Path::new(&path).file_name()?)).ok()
 }
 
 async fn ask_for_certificates() -> Option<String> {
@@ -131,30 +143,21 @@ fn write_whole(path: &str, text: &[u8]) -> Result<()> {
     fs::rename(new, path)
 }
 
-fn path(p: &str) -> std::ffi::CString {
-    std::ffi::CString::new(p).unwrap_or_default()
-}
-
-fn mount_over(what: &str, at: &str) -> Result<()> {
-    match unsafe { libc::mount(path(what).as_ptr(), path(at).as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    }
-}
-
 // Go reads the bundle once, when Docker first contacts a registry over TLS. Everything else, like git, reads it
 // each time. The root disk is read-only, so ours is mounted over it.
 fn trust(all: &str) -> Result<()> {
-    unsafe { libc::umount2(path(BUNDLE).as_ptr(), libc::MNT_DETACH) };
+    unsafe { libc::umount2(BUNDLE.as_ptr(), libc::MNT_DETACH) };
     let every = format!("{REGISTRIES}/{EVERY_REGISTRY}");
     if all.is_empty() {
         return fs::remove_dir_all(every).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) });
     }
     DirBuilder::new().recursive(true).mode(0o755).create(&every)?;
     write_whole(&format!("{every}/macos.crt"), all.as_bytes())?;
-    let ours = format!("{RUN_DIR}/ca-certificates.crt");
-    write_whole(&ours, &[&fs::read(BUNDLE)?[..], b"\n", all.as_bytes()].concat())?;
-    mount_over(&ours, BUNDLE)
+    write_whole(&OUR_BUNDLE.to_string_lossy(), &[&fs::read(BUNDLE.to_string_lossy().as_ref())?[..], b"\n", all.as_bytes()].concat())?;
+    match unsafe { libc::mount(OUR_BUNDLE.as_ptr(), BUNDLE.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// The registry that a login is for, as the name of its folder.
@@ -177,6 +180,17 @@ pub fn before_login(login: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_folders_made_for_a_socket_are_covered() {
+        let f = |p: &str| folder_of(Path::new(p)).map(|f| f.display().to_string());
+        assert_eq!(f("/var/run/com.apple.launchd.x1/Listeners").as_deref(), Some("/run/com.apple.launchd.x1"));
+        assert_eq!(f("/private/tmp/com.apple.launchd.x1/Listeners").as_deref(), Some("/private/tmp/com.apple.launchd.x1"));
+        assert_eq!(f("/tmp/ssh-abc/agent.12").as_deref(), Some("/tmp/ssh-abc"));
+        for other in ["", "agent", "/agent", "/tmp/agent", "/Users/me/.gnupg/S.gpg-agent.ssh", "/Users/me/Library/Group Containers/x/t/agent.sock"] {
+            assert_eq!(f(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn logins_name_their_registry() {

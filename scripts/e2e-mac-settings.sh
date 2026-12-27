@@ -29,8 +29,8 @@ rm -rf "${M:?}"; mkdir -p "$M"; chmod 700 "$M"
 
 agent() { # name: an SSH agent with one key, called e2e-<name>
     ssh-keygen -q -t ed25519 -N '' -C "e2e-$1" -f "$M/$1.key"
-    ssh-agent -a "$M/$1.sock" | sed -n 's/.*AGENT_PID=\([0-9]*\);.*/\1/p' >>"$M/agents"
-    SSH_AUTH_SOCK="$M/$1.sock" ssh-add -q "$M/$1.key" 2>/dev/null
+    mkdir "$M/ssh-$1"; ssh-agent -a "$M/ssh-$1/agent" | sed -n 's/.*AGENT_PID=\([0-9]*\);.*/\1/p' >>"$M/agents"
+    SSH_AUTH_SOCK="$M/ssh-$1/agent" ssh-add -q "$M/$1.key" 2>/dev/null
 }
 start() { FIRDOCK_MAC_SETTINGS="$M" "$D" start </dev/null >/dev/null; }
 changed() { notifyutil -p "$M" >/dev/null; sleep "${1:-0.5}"; } # what securityd and configd do when a setting changes
@@ -42,13 +42,13 @@ used() { sleep 0.2; cat "$M/proxy.log"; }
 forget() { : >"$M/proxy.log"; }
 engine() { docker run --rm --pid=host alpine:3.23 pgrep -x dockerd; }
 
-agent mine; agent config; agent desktop
+agent mine; agent named; agent desktop
 printf '[req]\ndistinguished_name=d\nx509_extensions=ca\n[d]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign\n[server]\nsubjectAltName=IP:%s,DNS:%s\n' "${REG%:*}" $NAME >"$M/ssl.cnf"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=e2e company" -config "$M/ssl.cnf" -keyout "$M/ca.key" -out "$M/ca.pem" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj "/CN=$NAME" -config "$M/ssl.cnf" -keyout "$M/server.key" -out "$M/server.csr" 2>/dev/null
 openssl x509 -req -in "$M/server.csr" -CA "$M/ca.pem" -CAkey "$M/ca.key" -CAcreateserial -days 30 -extfile "$M/ssl.cnf" -extensions server -out "$M/server.pem" 2>/dev/null
 "$D" stop >/dev/null </dev/null
-SSH_AUTH_SOCK="$M/mine.sock" start
+SSH_AUTH_SOCK="$M/ssh-mine/agent" start
 
 echo "== SSH agent"
 S=/run/host-services/ssh-auth.sock
@@ -56,19 +56,19 @@ printf 'FROM alpine:3.23\nRUN apk add -q --no-cache openssh-client-default\n' | 
 check "a container uses the Mac's agent" "e2e-mine" docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l
 check "without being root" "e2e-mine" docker run --rm -u 1234:1234 --cap-drop ALL -v $S:/agent.sock:ro -e SSH_AUTH_SOCK=/agent.sock e2e-ssh ssh-add -l
 check "and can sign with its key" "signed" docker run --rm -u 1234 --mount type=bind,src=$S,target=$S -e SSH_AUTH_SOCK=$S -v "$M/mine.key.pub:/key.pub" e2e-ssh sh -c 'ssh-add -T /key.pub && echo signed'
-check "mounted as \$SSH_AUTH_SOCK" "e2e-mine" docker run --rm -u 1234 -v "$M/mine.sock:/agent.sock" -e SSH_AUTH_SOCK=/agent.sock e2e-ssh ssh-add -l
+check "mounted as \$SSH_AUTH_SOCK" "e2e-mine" docker run --rm -u 1234 -v "$M/ssh-mine/agent:/agent.sock" -e SSH_AUTH_SOCK=/agent.sock e2e-ssh ssh-add -l
 check "20 at once" "20" sh -c "docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh sh -c 'for i in \$(seq 20); do ssh-add -l & done | grep -c e2e-mine'"
 printf 'services:\n  git:\n    image: e2e-ssh\n    command: ssh-add -l\n    volumes: ["%s:%s"]\n    environment: ["SSH_AUTH_SOCK=%s"]\n' $S $S $S >"$M/compose.yml"
 check "from a Compose file" "e2e-mine" docker compose -p e2emac -f "$M/compose.yml" run --rm git
 printf 'FROM e2e-ssh\nRUN --mount=type=ssh ssh-add -l >/keys\nCMD cat /keys\n' >"$M/Dockerfile"
-check "docker build --ssh default" "e2e-config" sh -c "SSH_AUTH_SOCK='$M/config.sock' docker build -q --ssh default -t e2e-ssh-build -f '$M/Dockerfile' '$M' >/dev/null && docker run --rm e2e-ssh-build"
-printf 'Host github.com\n  IdentityAgent /nowhere\nHost *\n  IdentityAgent "%s"\n' "$M/config.sock" >"$M/ssh-config"
-check "the agent named in ~/.ssh/config, like 1Password's" "e2e-config" docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l
-rm "$M/ssh-config"; echo "$M/desktop.sock" >"$M/launchd-ssh-auth-sock"; mv "$M/mine.sock" "$M/gone.sock"
+check "docker build --ssh default" "e2e-named" sh -c "SSH_AUTH_SOCK='$M/ssh-named/agent' docker build -q --ssh default -t e2e-ssh-build -f '$M/Dockerfile' '$M' >/dev/null && docker run --rm e2e-ssh-build"
+printf 'Host github.com\n  IdentityAgent /nowhere\nHost *\n  IdentityAgent "%s"\n' "$M/ssh-named/agent" >"$M/ssh-config"
+check "the agent named in ~/.ssh/config, like 1Password's" "e2e-named" docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l
+rm "$M/ssh-config"; echo "$M/ssh-desktop/agent" >"$M/launchd-ssh-auth-sock"; mv "$M/ssh-mine/agent" "$M/ssh-mine/gone"
 check "launchd's agent when the daemon's own is gone" "e2e-desktop" docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l
 rm "$M/launchd-ssh-auth-sock"
-check "a clear end when there's none" "exit=2" sh -c "docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l; echo exit=\$?"
-mv "$M/gone.sock" "$M/mine.sock"
+check "a clear end when there's none" "communication with agent failed" docker run --rm -v $S:$S -e SSH_AUTH_SOCK=$S e2e-ssh ssh-add -l
+mv "$M/ssh-mine/gone" "$M/ssh-mine/agent"
 "$D" machine create alpine e2e-mac </dev/null >/dev/null 2>&1; "$D" run -m e2e-mac -u root apk add -q openssh-client-default </dev/null
 check "a Linux machine uses it too" "e2e-mine" "$D" run -m e2e-mac ssh-add -l </dev/null
 
@@ -92,13 +92,13 @@ check "build from it" "built" from $REG
 check "all that without a new engine" "$before" engine
 : >"$M/certificates.pem"; changed
 check "not trusted any more when macOS doesn't" "certificate signed by unknown authority" docker pull $REG/app:1
-cp "$M/ca.pem" "$M/certificates.pem"; "$D" stop >/dev/null </dev/null; SSH_AUTH_SOCK="$M/mine.sock" start
+cp "$M/ca.pem" "$M/certificates.pem"; "$D" stop >/dev/null </dev/null; SSH_AUTH_SOCK="$M/ssh-mine/agent" start
 docker start e2e-registry e2e-stays >/dev/null; stays="$(docker inspect -f '{{.State.StartedAt}}' e2e-stays)"
 for _ in $(seq 50); do curl -s -k -o /dev/null "https://127.0.0.1:$PORT/v2/" && break; sleep 0.1; done
 check "pull after a restart" "$REG/app:1" docker pull $REG/app:1
 printf 'FROM alpine:3.23\nADD https://%s/v2/ /answer\nCMD cat /answer\n' $REG >"$M/Dockerfile.add"
 check "a build's downloads trust it too" "{}" sh -c "docker build -q --no-cache -t e2e-from -f '$M/Dockerfile.add' '$M' >/dev/null && docker run --rm e2e-from"
-check "and git" "SSL certificate OK" docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m -n -- sh -c "GIT_CURL_VERBOSE=1 git ls-remote https://$REG/x 2>&1 | sed 's/.*SSL certificate verif.* ok.*/SSL certificate OK/'"
+check "and git" "not found" docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m -n -- git ls-remote https://$REG/x
 
 echo "== proxies" # Only the proxy knows the registry's name.
 forget; ./scripts/e2e-proxy.py http $((PORT+1)) "$M/proxy.log" $NAME=127.0.0.1:$PORT secret.corp=refuse & ./scripts/e2e-proxy.py socks $((PORT+2)) "$M/proxy.log" $NAME=127.0.0.1:$PORT &
@@ -122,7 +122,7 @@ check "macOS's exceptions" "fetched" web https://example.org/
 check "neither used the proxy" "lines=0" sh -c "sleep 0.2; echo lines=\$(wc -l <'$M/proxy.log' | tr -d ' ')"
 check "all that without a new engine" "$before" engine
 check "or a restarted container" "$stays" docker inspect -f '{{.State.StartedAt}}' e2e-stays
-"$D" stop >/dev/null </dev/null; SSH_AUTH_SOCK="$M/mine.sock" start; docker start e2e-registry e2e-stays >/dev/null
+"$D" stop >/dev/null </dev/null; SSH_AUTH_SOCK="$M/ssh-mine/agent" start; docker start e2e-registry e2e-stays >/dev/null
 for _ in $(seq 50); do curl -s -k -o /dev/null "https://127.0.0.1:$PORT/v2/" && break; sleep 0.1; done
 stays="$(docker inspect -f '{{.State.StartedAt}}' e2e-stays)"; before="$(engine)"; forget
 check "pull from a registry only the proxy can find" "$NAME:5000/app:1" docker pull $NAME:5000/app:1
