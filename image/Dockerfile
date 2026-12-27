@@ -19,6 +19,8 @@ RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreuti
     && ln -s /private/var/folders /var/folders \
     && rm -rf /var/log /var/tmp /var/cache/apk/* \
     && mkdir -p /var/log /var/tmp
+# Runs programs for other processors, see crates/agent/src/emulators.rs. x86_64 is for Macs without Rosetta.
+RUN apk add --no-cache qemu-arm qemu-i386 qemu-ppc64le qemu-riscv64 qemu-s390x qemu-x86_64
 COPY --from=crun /crun-1.32/crun /usr/bin/crun
 COPY image/daemon.json /etc/docker/daemon.json
 COPY image/containerd.toml /etc/containerd/config.toml

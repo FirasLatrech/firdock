@@ -1,0 +1,25 @@
+Origin: Firdock. GPL-2.0-only.
+
+Header: Rosetta can keep what it has translated. It asks for it over a socket
+with an abstract name, which Linux looks up in the program's own network
+namespace, so a container would never find it. Look in the first namespace too,
+for this one name only.
+
+diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1321,6 +1321,14 @@
+ 	struct sock *sk;
+ 
+ 	sk = unix_find_socket_byname(net, sunaddr, addr_len, hash);
++	/*
++	 * An abstract name counts only in its own network namespace. The cache of
++	 * translated x86 programs is the exception: it serves all containers.
++	 */
++	if (!sk && !net_eq(net, &init_net) &&
++	    addr_len > offsetof(struct sockaddr_un, sun_path) + sizeof("firdock-rosetta") &&
++	    !strcmp(sunaddr->sun_path + 1, "firdock-rosetta"))
++		sk = unix_find_socket_byname(&init_net, sunaddr, addr_len, hash);
+ 	if (!sk)
+ 		return ERR_PTR(-ECONNREFUSED);
+ 

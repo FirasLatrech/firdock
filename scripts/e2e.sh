@@ -50,7 +50,6 @@ check "privileged" "vda" docker run --rm --privileged alpine:3.23 ls /dev
 check "memory limit" "67108864" docker run --rm -m 64m alpine:3.23 cat /sys/fs/cgroup/memory.max
 check "read-only root" "Read-only" docker run --rm --read-only alpine:3.23 touch /x
 
-check "x86 container" "x86_64" docker run --rm --platform linux/amd64 alpine:3.23 uname -m
 check "a container can use Docker" "OK" docker run --rm -v /var/run/docker.sock:/var/run/docker.sock nginx:alpine curl -s --unix-socket /var/run/docker.sock http://d/_ping
 
 vm() { docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c "$1"; }
@@ -63,6 +62,26 @@ check "and nothing was killed for it" "oom_kill 0" vm 'grep "^oom_kill " /proc/v
 check "swapping is limited too" "exit=137" sh -c 'docker run --rm -m 32m --memory-swap 32m alpine:3.23 sh -c "head -c 99000000 /dev/zero | tail -c 99000000 >/dev/null"; echo exit=$?'
 check "Docker's bookkeeping doesn't wait for the disk" "1" vm 'cat /sys/fs/ext4/vdb/sync_late'
 check "compressed swap is active" "/dev/zram0" vm 'cat /proc/swaps'
+
+echo "== other processors"
+for p in amd64:x86_64 386:x86 arm/v7:armv7 arm/v6:armhf ppc64le:ppc64le riscv64:riscv64 s390x:s390x; do
+    check "linux/${p%%:*}" "${p#*:}" docker run --rm --platform "linux/${p%%:*}" alpine:3.23 apk --print-arch
+done
+check "docker info lists them" "linux/s390x" docker info
+check "the builder lists them" "linux/arm64, linux/amd64, linux/386" docker buildx inspect default
+printf 'FROM alpine:3.23\nRUN apk --print-arch > /arch\n' > "$T/Dockerfile"
+check "build for several at once" "armv7 x86_64" sh -c "docker buildx build -q --platform linux/arm64,linux/amd64,linux/arm/v7 -t e2e-arch '$T' >/dev/null
+    for p in arm/v7 amd64; do docker run --rm --platform linux/\$p e2e-arch cat /arch; done | xargs"
+for p in amd64 arm/v7; do # sudo needs the second, builds of small images the third
+    check "$p: a login shell knows it's one" "-sh" docker run --rm --platform "linux/$p" alpine:3.23 su -l -c 'echo $0'
+    check "$p: a program can run as its owner" "secret" docker run --rm --platform "linux/$p" alpine:3.23 sh -c '
+        cp /usr/bin/iconv /tmp/i; chmod 4755 /tmp/i; echo secret > /tmp/s; chmod 600 /tmp/s; su nobody -s /bin/sh -c "/tmp/i /tmp/s"'
+    check "$p: runs in a root folder without /proc" "works" docker run --rm --platform "linux/$p" alpine:3.23 sh -c 'mkdir /r; cp -r /bin /lib /r; chroot /r /bin/echo works'
+done
+docker run -d --name e2e-a --platform linux/amd64 alpine:3.23 sh -c 'for i in 1 2 3; do sleep 1; done; sleep 60' >/dev/null; sleep 4
+check "x86 programs are translated only once" "/data/firdock/rosetta/translations" vm "cat /proc/$(docker inspect -f '{{.State.Pid}}' e2e-a)/task/*/children | xargs -I{} cat /proc/{}/maps"
+check "and nothing of that is left in the container" "No such file" docker exec e2e-a ls /root/.cache
+docker rm -f e2e-a >/dev/null
 
 echo "== run --rm" # is answered when the container has ended, before it's removed. Nobody may notice.
 again() { local n=0; for _ in $(seq "$1"); do sh -c "$2" >/dev/null 2>&1 || n=$((n+1)); done; echo "failed=$n"; }

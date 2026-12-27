@@ -2,10 +2,12 @@
 mod api;
 mod door;
 mod edge;
+mod emulators;
 mod files;
 mod late;
 mod machines;
 mod ports;
+mod rosetta;
 mod state;
 #[path = "../../../common/dns.rs"]
 mod dns;
@@ -234,6 +236,7 @@ async fn terminate(pid: &AtomicI32) {
 async fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     unsafe { libc::sync() };
+    rosetta::stop();
     let _ = tokio::time::timeout(STOP_MACHINES, machines::stop_all()).await;
     // Docker first: it still needs containerd to stop its containers.
     terminate(&DOCKERD_PID).await;
@@ -340,7 +343,7 @@ fn tell_kernel(link: std::fs::File) {
 }
 
 /// Memory that programs could still get without anything being added, in KiB.
-fn available() -> Option<u64> {
+pub fn available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.trim().split(' ').next()?.parse::<u64>().ok());
     // Linux counts memory that it hasn't added yet as available.
@@ -669,6 +672,8 @@ where
 
 async fn agent() {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(RUN_DIR);
+    emulators::register();
+    rosetta::start();
     tokio::spawn(run_engine());
     tokio::spawn(async {
         if let Err(e) = serve_public_sock().await {

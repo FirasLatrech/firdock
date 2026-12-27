@@ -6,6 +6,7 @@
   "userland-proxy": false,
   "default-runtime": "crun",
   "runtimes": { "crun": { "path": "/usr/bin/crun" } },
+  "labels": ["dev.firdock.platforms=linux/arm64,linux/amd64,linux/386,linux/arm/v7,linux/arm/v6,linux/ppc64le,linux/riscv64,linux/s390x"],
   "log-driver": "json-file",
   "log-opts": { "max-size": "20m", "max-file": "3" }
 }
