@@ -8,7 +8,7 @@ Removing a container waited for a garbage collection, which looks at every
 image, layer and blob there is, once for each container.
 
 containerd collects by itself after something is deleted: at once if it hasn't
-for a while, else within a second (image/containerd.toml), for everything
+for a while, else after a pause of up to some seconds, for everything
 that's deleted by then. It also does when it starts, so nothing stays behind
 when it's stopped in between. `docker system df` waits for a collection, and
 deleting an image still does.
@@ -22,8 +22,8 @@ index ca9ec46..8fcf8fa 100644
  	}
  
 +	// Without waiting for the garbage collection, which looks at every image, layer
-+	// and blob there is. containerd does one for all that's deleted within a second
-+	// (image/containerd.toml), and another one when it starts.
++	// and blob there is. containerd does one by itself for all that's been deleted
++	// (image/containerd.toml), at once or after a pause, and one when it starts.
  	ls := i.client.LeasesService()
 -	if err := ls.Delete(context.Background(), c8dLayer.lease, leases.SynchronousDelete); err != nil {
 +	if err := ls.Delete(context.Background(), c8dLayer.lease); err != nil {
