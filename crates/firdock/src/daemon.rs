@@ -257,14 +257,17 @@ async fn serve_docker(engine: Arc<Engine>, l: Arc<UnixListener>, lists: Arc<List
             engine.docker_wanted.store(true, Ordering::SeqCst);
             let Some(vm) = engine.vm().await else { return };
             let Ok(g) = vm.connect(PORT_DOCKER).await else { return };
-            let mut first = true;
+            let (mut first, mut follows) = (true, false);
             let watches = engine.watches.clone();
             let _ = relay::tunnel(c, g, |data| {
-                if std::mem::take(&mut first) && request_path(data).is_some_and(|p| p.starts_with("/events")) {
-                    client.listen();
+                if std::mem::take(&mut first) {
+                    follows = follows_builds(data);
+                    if follows || request_path(data).is_some_and(|p| p.starts_with("/events")) {
+                        client.listen();
+                    }
                 }
                 // A client may reuse one connection for reads and work.
-                if !data.starts_with(b"GET ") && !data.starts_with(b"HEAD ") {
+                if !follows && !data.starts_with(b"GET ") && !data.starts_with(b"HEAD ") {
                     client.work();
                 }
                 let watches = may_read_files(data).then(|| watches.clone());
@@ -278,6 +281,12 @@ async fn serve_docker(engine: Arc<Engine>, l: Arc<UnixListener>, lists: Arc<List
             .await;
         });
     }
+}
+
+/// Whether this is the app following the builds. It has to say so, because what it speaks with BuildKit
+/// from then on looks the same as a build.
+fn follows_builds(data: &[u8]) -> bool {
+    data.starts_with(b"POST /grpc?listen ")
 }
 
 /// Whether a request can make something in the VM look at Mac files.
@@ -689,13 +698,14 @@ fn overview(engine: &Engine, g: &Value) -> String {
         "changes": g["changes"],
         "images": g["images"],
         "volumes": g["volumes"],
+        "networks": g["networks"],
     });
     format!("{v}\n")
 }
 
 // The app's window needs to know what there is, so for it Docker is started if nothing is known.
 async fn all_lists(engine: &Engine, guest: &Guest, lists: &Lists) -> Option<Value> {
-    let kinds = ["containers", "images", "volumes"];
+    let kinds = ["containers", "images", "volumes", "networks"];
     let g = guest.borrow().clone();
     if let Some(l) = lists.get(engine.running().as_deref(), &g, &kinds).await {
         return Some(l);
@@ -771,6 +781,13 @@ async fn serve_control(engine: Arc<Engine>, l: Arc<UnixListener>, guest: Guest, 
                 "state" => {
                     let line = overview(&engine, &guest.borrow());
                     let _ = wr.write_all(line.as_bytes()).await;
+                }
+                // What everything uses. Whoever looks on neither wakes the VM nor keeps it awake.
+                ask if ask.split(' ').next() == Some("usage") => {
+                    let Some(vm) = engine.running() else { return };
+                    if let Ok(usage) = control_call(&vm, ask).await {
+                        let _ = wr.write_all(usage.as_bytes()).await;
+                    }
                 }
                 // For the menu, which never starts Docker just to look.
                 "containers" => {
@@ -1105,5 +1122,11 @@ mod tests {
         assert_eq!(request_path(b"POST /v1.47/containers/create HTTP/1.1\r\n"), None);
         assert_eq!(request_path(b"\xff\xfe"), None);
         assert_eq!(request_path(b"GET"), None);
+    }
+
+    #[test]
+    fn a_build_is_work_and_looking_at_builds_is_not() {
+        assert!(follows_builds(b"POST /grpc?listen HTTP/1.1\r\nUpgrade: h2c\r\n\r\n"));
+        assert!(!follows_builds(b"POST /grpc HTTP/1.1\r\nUpgrade: h2c\r\n\r\n") && !follows_builds(b"GET /events HTTP/1.1\r\n\r\n"));
     }
 }

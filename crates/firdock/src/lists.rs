@@ -1,4 +1,4 @@
-// The containers, images and volumes the app shows. Asking Docker for them is expensive and would keep
+// The containers, images, volumes and networks the app shows. Asking Docker for them is expensive and would keep
 // the VM awake, so that's only done after the VM said something changed. While Docker isn't running
 // nothing can change, so the last lists are saved and stay right until it runs again.
 use crate::daemon::{docker_ask, docker_get};
@@ -17,11 +17,12 @@ struct Kind {
     max_age: Duration,
 }
 
-const KINDS: [Kind; 3] = [
+const KINDS: [Kind; 4] = [
     // Docker words a container's status by age ("Up 5 minutes"), so this list is only good for so long.
     Kind { name: "containers", counter: "changes", path: "/containers/json?all=1", max_age: Duration::from_secs(60) },
     Kind { name: "images", counter: "images", path: "/images/json", max_age: Duration::MAX },
     Kind { name: "volumes", counter: "volumes", path: "/volumes", max_age: Duration::MAX },
+    Kind { name: "networks", counter: "networks", path: "/networks", max_age: Duration::MAX },
 ];
 
 #[derive(Default)]
