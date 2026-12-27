@@ -227,6 +227,7 @@ def first_time():
         do("key cmd-.", "key shift-cmd-r", *(["key up", "key down"] if field != "Filter" else []))
         check("and no key there stops, restarts or leaves the container", up() == was and place(field) and any(t[0] == "e2e-ui-live" and t[2] < 40 for t in app.texts()), up())
         do("key escape")
+    do("click Logs")
 
     print("== files")
     do("key cmd-3")

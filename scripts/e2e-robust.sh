@@ -94,7 +94,8 @@ if part crashes; then
     check "a VM that keeps ending stays off" "3 times within 10 minutes" status
     # A new folder: Linux is told to format its disk, and mustn't do it again when it starts over.
     export FIRDOCK_HOME="$T/new" DOCKER_HOST="unix://$T/new/run/docker.sock"; start >/dev/null; docker load -q -i "$T/alpine.tar" >/dev/null; dk run --rm -v keep:/v alpine:3.23 sh -c 'echo precious > /v/f'
-    docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c 'echo c > /proc/sysrq-trigger' >/dev/null 2>&1 & sleep 3; status >/dev/null; sleep 1; until_ok 30 running; kill $! 2>/dev/null
+    docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c 'echo c > /proc/sysrq-trigger' >/dev/null 2>&1 & PANIC=$!
+    until_ok 60 sh -c "'$D' status | grep -q crashed"; until_ok 30 running; kill $PANIC 2>/dev/null
     check "a panic of Linux is noticed" "Linux in the old one crashed" status
     check "and explained" "sysrq triggered crash" status
     check "a new disk survives it" "precious" dk run --rm -v keep:/v alpine:3.23 cat /v/f
