@@ -133,6 +133,8 @@ fn kubelet() -> Value {
         // The images are Docker's. The kubelet must never clean them up.
         "imageGCHighThresholdPercent": 100, "imageGCLowThresholdPercent": 99,
         "makeIPTablesUtilChains": false,
+        // Each sign of life is written to the disk.
+        "nodeLeaseDurationSeconds": 3600, "nodeStatusUpdateFrequency": "5m0s", "nodeStatusReportFrequency": "1h0m0s",
         // How much is in each volume, counted file by file every minute.
         "volumeStatsAggPeriod": "-1s",
     })
@@ -161,6 +163,11 @@ fn arguments() -> Vec<String> {
     ]);
     // There's nobody to agree with on who leads.
     all.extend(["controller-manager", "scheduler"].map(|c| format!("--kube-{c}-arg=leader-elect=false")));
+    // Numbers about its database, counted again and again for nobody. kine tidies it up itself.
+    all.extend(["etcd-count-metric-poll-period=0", "etcd-db-metric-poll-interval=0", "etcd-compaction-interval=0"].map(|a| format!("--kube-apiserver-arg={a}")));
+    // With one node, nobody has to find out whether it's still there. After the Mac's sleep it would look dead.
+    all.push("--kube-controller-manager-arg=node-monitor-grace-period=2h".into());
+    all.push("--kube-proxy-arg=iptables-sync-period=1h".into());
     all.push(format!("--kube-proxy-arg=nodeport-addresses={}/32", API.ip()));
     all.push("--kube-proxy-arg=iptables-localhost-nodeports=false".into());
     all
@@ -175,6 +182,7 @@ async fn prepare() -> Res {
     }
     late::journal_folder(&db).map_err(show)?;
     let _ = std::os::unix::fs::symlink("../bin", format!("{DIR}/cni/bin"));
+    let _ = std::os::unix::fs::symlink("/sbin/firdock-agent", format!("{DIR}/bin/socat"));
     fs::write(format!("{DIR}/cni/net.d/10-firdock.conflist"), network().to_string()).map_err(show)?;
     fs::write(format!("{kubelet_d}/50-firdock.conf"), kubelet().to_string()).map_err(show)?;
     let rules = RULES.map(|r| r.split_once(' ').unwrap_or_default()).map(|(t, r)| format!("iptables -w -t {t} -C {r} 2>/dev/null || iptables -w -t {t} -A {r}")).join("\n");
@@ -484,6 +492,22 @@ pub fn kubectl(req: &Value) -> Command {
     c.env("KUBECONFIG", KUBECONFIG).env("KUBECACHEDIR", "/run/kubectl").current_dir(text("cwd").unwrap_or("/"));
     c.args(req["argv"].as_array().into_iter().flatten().filter_map(Value::as_str)).kill_on_drop(true);
     c
+}
+
+/// What the kubelet's side runs in a pod's network for `kubectl port-forward`, as `socat - TCP4:localhost:80`.
+/// It's this program under another name.
+pub fn socat(to: &str) -> std::io::Result<()> {
+    use std::io::{copy, stdin};
+    let port = to.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let s = std::net::TcpStream::connect(("127.0.0.1", port)).or_else(|_| std::net::TcpStream::connect(("::1", port)))?;
+    let (mut from, mut to) = (s.try_clone()?, s);
+    std::thread::spawn(move || {
+        let _ = copy(&mut stdin(), &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+    // Rust's own `stdout` would keep an unfinished line to itself.
+    let mut out = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(1) };
+    copy(&mut from, &mut out).map(|_| ())
 }
 
 /// Whether anything of someone's is in it that runs, or will run by itself. When in doubt it is.

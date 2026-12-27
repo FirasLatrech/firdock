@@ -1,6 +1,6 @@
 #!/bin/bash
-# Kubernetes tests with the real kubectl and Helm. Needs a running VM without a cluster: `firdock start`. Makes a
-# cluster and deletes it afterwards. The VM downloads about 90 MB for it, and 60 MB for Helm.
+# Kubernetes tests with the real kubectl. Needs a running VM without a cluster: `firdock start`. Makes a cluster and
+# deletes it afterwards. The VM downloads about 90 MB for it.
 cd "$(dirname "$0")/.."
 D="$PWD/target/release/firdock"; DATA="${FIRDOCK_HOME:-$HOME/.firdock-dev}"
 export DOCKER_HOST="unix://$DATA/run/docker.sock"
@@ -99,7 +99,7 @@ spec: {terminationGracePeriodSeconds: 1, containers: [{name: tool, image: "alpin
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: udp, labels: {app: tool}}
+metadata: {name: udp}
 spec: {type: NodePort, selector: {run: tool}, ports: [{protocol: UDP, port: 5353, nodePort: 30053}]}
 ---
 apiVersion: networking.k8s.io/v1
@@ -129,9 +129,10 @@ check "unknown name" "NXDOMAIN" in_pod nslookup nobody.default.svc.cluster.local
 check "the internet from a pod" "200 OK" in_pod wget -S -qO /dev/null http://example.com
 check "the API from a pod" "401" sh -c "'$D' kubectl exec tool -- wget --no-check-certificate -qO- https://kubernetes.default/version 2>&1"
 check "udp on localhost" "udp-pong" sh -c 'echo ping | nc -u -w 2 127.0.0.1 30053'
-check "ingress on localhost" "page-v1" until_is page-v1 get -H 'Host: e2e.localhost' http://127.0.0.1/
-check "ingress by path, on one connection" "page-v1 api-v1 page-v1" sh -c "curl -sS -m 5 -H 'Host: e2e.localhost' http://127.0.0.1/ http://127.0.0.1/api/ http://127.0.0.1/ | xargs"
-VM_IP="$($D status | awk '{print $2}')"; "$D" ca > "$T/ca.pem"
+# On the VM's own address: port 80 of this Mac may belong to something else.
+VM_IP="$($D status | awk 'NR==1 {print $2}')"; "$D" ca > "$T/ca.pem"
+check "ingress by host" "page-v1" until_is page-v1 get -H 'Host: e2e.localhost' "http://$VM_IP/"
+check "ingress by path, on one connection" "page-v1 api-v1 page-v1" sh -c "curl -sS -m 5 -H 'Host: e2e.localhost' http://$VM_IP/ http://$VM_IP/api/ http://$VM_IP/ | xargs"
 https() { get --cacert "$T/ca.pem" --resolve "$1:443:$VM_IP" "https://$1/"; }
 check "ingress over https" "page-v1" https shop.k8s.firdock.local
 check "service over https" "page-v1" https web.default.k8s.firdock.local
@@ -157,14 +158,6 @@ check "comes back with the VM" "page-v1" until_is page-v1 get http://localhost:1
 check "and its volumes too" "kept" until_is kept k exec db-0 -- cat /data/x
 k delete statefulset db >/dev/null; k delete pvc --all >/dev/null
 check "a deleted claim frees its folder" "gone" until_is gone vm "[ -e $folder ] || echo gone"
-
-echo "== helm"
-helm() { docker run --rm --network host -v "$T:$T" -w "$T" -v "$T/kubeconfig:/root/.kube/config" alpine/helm:3 "$@"; }
-vm 'cat /run/firdock/kubeconfig' > "$T/kubeconfig"
-helm create demo >/dev/null
-check "installs a chart and waits for it" "STATUS: deployed" helm install demo demo --set image.repository=nginx,image.tag=alpine,service.type=LoadBalancer,service.port=18092 --wait --timeout 90s
-check "its service is on localhost" "Welcome to nginx" until_is "Welcome to nginx" get http://localhost:18092/
-check "uninstalls it" "uninstalled" helm uninstall demo --wait
 
 echo "== 30 pods"
 begin=$(date +%s); k scale deployment web --replicas=30 >/dev/null

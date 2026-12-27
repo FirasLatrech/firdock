@@ -877,6 +877,10 @@ fn raise_limits() {
 }
 
 fn main() {
+    if std::env::args().next().is_some_and(|name| name.ends_with("/socat")) {
+        let done = k8s::socat(&std::env::args().nth(2).unwrap_or_default());
+        std::process::exit(done.map_or(1, |_| 0));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("__run") && args.len() >= 4 {
         api::run_as_user(&args[1..]);
