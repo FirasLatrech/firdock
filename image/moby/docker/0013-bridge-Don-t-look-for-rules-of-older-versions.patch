@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:33:02 +0000
+Subject: [PATCH] bridge: Don't look for rules of older versions
+
+Setting up a network, and publishing a port, looked for rules that Docker 28.0
+and older made, with one iptables process each: seven for a network and one for
+each port, when it's published and again when it's not any more.
+
+Firdock's VM starts with empty tables, and only ever runs one version. Rules
+that this version makes with other settings are still looked for.
+
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
+index 0a51582..ad8fbf4 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
+@@ -220,11 +220,7 @@ func setupIPChains(ctx context.Context, version iptables.IPVersion, iptCfg firew
+ 		return err
+ 	}
+ 
+-	if err := mirroredWSL2Workaround(version, !iptCfg.Hairpin && iptCfg.WSL2Mirrored); err != nil {
+-		return err
+-	}
+-
+-	return deleteLegacyTopLevelRules(ctx, iptable, version)
++	return mirroredWSL2Workaround(version, !iptCfg.Hairpin && iptCfg.WSL2Mirrored)
+ }
+ 
+ // Delete rules that may have been added to the FORWARD chain by moby 28.0.0 or earlier.
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
+index a611994..bb51f9d 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
+@@ -97,10 +97,6 @@ func (n *network) setupIPTables(ctx context.Context, ipVersion iptables.IPVersio
+ 			return n.setupNonInternalNetworkRules(ctx, ipVersion, config, false)
+ 		})
+ 
+-		if err := deleteLegacyFilterRules(ipVersion, n.config.IfName); err != nil {
+-			return fmt.Errorf("failed to delete legacy rules in filter-FORWARD: %w", err)
+-		}
+-
+ 		err := setDefaultForwardRule(ipVersion, n.config.IfName, config.Unprotected, true)
+ 		if err != nil {
+ 			return err
+@@ -335,12 +331,6 @@ func (n *network) setupNonInternalNetworkRules(ctx context.Context, ipVer iptabl
+ 		"!", "-o", n.config.IfName,
+ 		"-j", "ACCEPT",
+ 	}}
+-	// If there's a version of outRuleNoICC in the FORWARD chain, created by moby 28.0.0 or older, delete it.
+-	if enable {
+-		if err := outRuleNoICC.WithChain("FORWARD").Delete(); err != nil {
+-			return fmt.Errorf("deleting FORWARD chain outRuleNoICC: %w", err)
+-		}
+-	}
+ 	if n.config.ICC {
+ 		// Accept outgoing traffic to anywhere, including other containers on this bridge.
+ 		outRuleICC := iptables.Rule{IPVer: ipVer, Table: iptables.Filter, Chain: DockerForwardChain, Args: []string{
+@@ -350,12 +340,6 @@ func (n *network) setupNonInternalNetworkRules(ctx context.Context, ipVer iptabl
+ 		if err := appendOrDelChainRule(outRuleICC, "ACCEPT OUTGOING", enable); err != nil {
+ 			return err
+ 		}
+-		// If there's a version of outRuleICC in the FORWARD chain, created by moby 28.0.0 or older, delete it.
+-		if enable {
+-			if err := outRuleICC.WithChain("FORWARD").Delete(); err != nil {
+-				return fmt.Errorf("deleting FORWARD chain outRuleICC: %w", err)
+-			}
+-		}
+ 	} else {
+ 		// Accept outgoing traffic to anywhere, apart from other containers on this bridge.
+ 		// setIcc added a DROP rule for ICC traffic.
+@@ -372,18 +356,18 @@ func setIcc(ctx context.Context, version iptables.IPVersion, bridgeIface string,
+ 	acceptRule := iptables.Rule{IPVer: version, Table: iptables.Filter, Chain: DockerForwardChain, Args: append(args, "ACCEPT")}
+ 	dropRule := iptables.Rule{IPVer: version, Table: iptables.Filter, Chain: DockerForwardChain, Args: append(args, "DROP")}
+ 
+-	// The accept rule is no longer required for a bridge with external connectivity, because
++	// The accept rule is not required for a bridge with external connectivity, because
+ 	// ICC traffic is allowed by the outgoing-packets rule created by setupIptablesInternal.
+-	// The accept rule is still required for a --internal network because it has no outgoing
+-	// rule. If insert and the rule is not required, an ACCEPT rule for an external network
+-	// may have been left behind by an older version of the daemon so, delete it.
+-	if insert && iccEnable && internal {
+-		if err := acceptRule.Append(); err != nil {
+-			return fmt.Errorf("Unable to allow intercontainer communication: %w", err)
+-		}
+-	} else {
+-		if err := acceptRule.Delete(); err != nil {
+-			log.G(ctx).WithError(err).Warn("Failed to delete legacy ICC accept rule")
++	// It's required for a --internal network because it has no outgoing rule.
++	if internal {
++		if insert && iccEnable {
++			if err := acceptRule.Append(); err != nil {
++				return fmt.Errorf("Unable to allow intercontainer communication: %w", err)
++			}
++		} else {
++			if err := acceptRule.Delete(); err != nil {
++				log.G(ctx).WithError(err).Warn("Failed to delete ICC accept rule")
++			}
+ 		}
+ 	}
+ 
+@@ -396,16 +380,6 @@ func setIcc(ctx context.Context, version iptables.IPVersion, bridgeIface string,
+ 			log.G(ctx).WithError(err).Warn("Failed to delete ICC drop rule")
+ 		}
+ 	}
+-
+-	// Delete rules that may have been inserted into the FORWARD chain by moby 28.0.0 or older.
+-	if insert {
+-		if err := acceptRule.WithChain("FORWARD").Delete(); err != nil {
+-			return fmt.Errorf("deleting FORWARD chain accept rule: %w", err)
+-		}
+-		if err := dropRule.WithChain("FORWARD").Delete(); err != nil {
+-			return fmt.Errorf("deleting FORWARD chain drop rule: %w", err)
+-		}
+-	}
+ 	return nil
+ }
+ 
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/port.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/port.go
+index 82ad319..169279a 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/port.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/port.go
+@@ -51,10 +51,6 @@ func (n *network) setPerPortIptables(ctx context.Context, b types.PortBinding, e
+ 		return err
+ 	}
+ 
+-	if err := n.dropLegacyFilterDirectAccess(ctx, b); err != nil {
+-		return err
+-	}
+-
+ 	if (b.IP.To4() != nil) != (b.HostIP.To4() != nil) {
+ 		// The binding is between containerV4 and hostV6 (not vice versa as that
+ 		// will have been rejected earlier). It's handled by docker-proxy. So, no
+@@ -183,58 +179,6 @@ func filterPortMappedOnLoopback(ctx context.Context, b types.PortBinding, hostIP
+ 	return nil
+ }
+ 
+-// dropLegacyFilterDirectAccess deletes a rule that was introduced in 28.0.0 to
+-// drop 'direct' remote connections made to the container's IP address - for
+-// each published port on the container.
+-//
+-// The normal filter-FORWARD rules would then drop packets sent directly to
+-// unpublished ports. This rule was only created along with the rest of port
+-// publishing (when a container's endpoint was selected as its gateway). Until
+-// then, all packets addressed directly to the container's ports were dropped
+-// by the filter-FORWARD rules.
+-//
+-// Since 28.0.2, direct routed packets sent to a container's address are all
+-// dropped in a raw-PREROUTING rule - it doesn't need to be per-port (so, fewer
+-// rules), and it can be created along with the endpoint (so directly-routed
+-// packets are dropped at the same point whether or not the endpoint is currently
+-// the gateway - so, very slightly earlier when it's not the gateway).
+-//
+-// This function was a no-op if the gw_mode was "nat-unprotected" or "routed".
+-// It still is. but now always deletes the rule if it might have been created
+-// by an older version of the daemon.
+-//
+-// TODO(robmry) - remove this once there's no upgrade path from 28.0.x or 28.1.x.
+-func (n *network) dropLegacyFilterDirectAccess(ctx context.Context, b types.PortBinding) error {
+-	if rawRulesDisabled(ctx) {
+-		return nil
+-	}
+-	ipv := iptables.IPv4
+-	config := n.config.Config4
+-	if b.IP.To4() == nil {
+-		ipv = iptables.IPv6
+-		config = n.config.Config6
+-	}
+-
+-	// gw_mode=nat-unprotected means there's minimal security for NATed ports,
+-	// so don't filter direct access.
+-	if config.Unprotected || config.Routed {
+-		return nil
+-	}
+-
+-	drop := iptables.Rule{IPVer: ipv, Table: iptables.Raw, Chain: "PREROUTING", Args: []string{
+-		"-p", b.Proto.String(),
+-		"-d", b.IP.String(), // Container IP address
+-		"--dport", strconv.Itoa(int(b.Port)), // Container port
+-		"!", "-i", n.config.IfName,
+-		"-j", "DROP",
+-	}}
+-	if err := appendOrDelChainRule(drop, "LEGACY DIRECT ACCESS FILTERING - DROP", false); err != nil {
+-		return err
+-	}
+-
+-	return nil
+-}
+-
+ func rawRulesDisabled(ctx context.Context) bool {
+ 	if os.Getenv("DOCKER_INSECURE_NO_IPTABLES_RAW") == "1" {
+ 		log.G(ctx).Debug("DOCKER_INSECURE_NO_IPTABLES_RAW=1 - skipping raw rules")
