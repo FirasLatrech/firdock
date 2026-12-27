@@ -180,9 +180,9 @@ impl Settings {
         self.values[name].as_u64().unwrap_or_default()
     }
 
-    /// The number, if it isn't just the default.
+    /// The number, if someone has set it.
     pub fn chosen(&self, name: &str) -> Option<u64> {
-        find(name).filter(|x| self.values[name] != x.default()).map(|_| self.number(name))
+        self.sources.contains_key(name).then(|| self.number(name))
     }
 
     pub fn is(&self, name: &str, value: &str) -> bool {

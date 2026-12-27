@@ -496,7 +496,7 @@ impl Watcher {
             let taken = std::fs::symlink_metadata(&m.from).is_ok_and(|f| f.ino() != m.file);
             paths.retain(|p| *p != m.to && !m.through.contains(p) && (*p != m.from || taken));
             // What was reported below a folder before it moved is found below its new name.
-            for p in paths.iter_mut().filter(|p| **p != m.from && contains(&m.from, p) && ids[*p] < m.id) {
+            for p in paths.iter_mut().filter(|p| **p != m.from && contains(&m.from, p) && ids.get(*p).is_none_or(|id| *id < m.id)) {
                 let new = format!("{}{}", m.to, &p[m.from.len()..]);
                 let f = flags[p] | flags.get(&new).unwrap_or(&0);
                 flags.insert(new.clone(), f);
@@ -1104,6 +1104,13 @@ mod tests {
         let (got, lost) = told();
         assert!(got.contains("R /dir2/dir3") && got.contains("M /dir3/x") && !got.contains("D /dir3,") && !got.contains("D /dir3/x"), "{got}");
         assert!(got.contains("R /dir3/in/dir3/in2") || (got.contains("C /dir3/in2") && lost), "{got}");
+        // The outer one first: what was reported below it has a new name when the inner one's turn comes.
+        std::fs::write(f.0.join("dir3/in2/y"), "again").unwrap();
+        mv("dir3", "dir4");
+        mv("dir4/in2", "dir4/in3");
+        let (got, lost) = told();
+        assert!(got.contains("R /dir3/dir4"), "{got}");
+        assert!(got.contains("R /dir4/in2/dir4/in3") || (got.contains("C /dir4/in3") && lost), "{got}");
         // How editors save: the new file was never there for anyone to see.
         std::fs::write(f.0.join("b.tmp"), "new").unwrap();
         mv("b.tmp", "b");

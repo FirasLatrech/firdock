@@ -196,6 +196,8 @@ fn connect(cancel: &Cancel) -> Result<(UnixStream, Armed), Fault> {
 
 /// Sends a request and waits for the start of the answer. Docker's refusals are errors.
 pub fn request(method: &str, path: &str, headers: &[(&str, &str)], send: Body, cancel: &Cancel) -> Result<Reply, Fault> {
+    #[cfg(feature = "drive")]
+    crate::drive::ASKED.lock().unwrap().push(format!("{method} {path}"));
     let (mut s, armed) = connect(cancel)?;
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n");
     for (k, v) in headers {

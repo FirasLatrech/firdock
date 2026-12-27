@@ -71,7 +71,7 @@ const MAX_DNS_IN_FLIGHT: usize = 256;
 // Docker's own socket. Containers that use Docker mount the other one, which is served here.
 pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
 const PUBLIC_SOCK: &str = "/run/docker.sock";
-// Set as the containers' DNS server in daemon.json. firdock-init assigns the address and leads its port 53 here,
+// Set as the containers' DNS server in daemon.json. firdock-init assigns the address, ports.rs leads its port 53 here,
 // which leaves the real one free for containers that publish it, like Pi-hole.
 const DNS_ADDR: &str = "198.19.249.1:28053";
 
@@ -189,9 +189,8 @@ fn engine_group() -> std::io::Result<std::fs::File> {
 fn dockerd_args() -> Vec<String> {
     settings::starting();
     let s = settings::current();
-    if !s.only_door {
-        late::stop();
-    }
+    late::follow(s.only_door);
+    proxy::settings_may_have_changed();
     let config = format!("{RUN_DIR}/daemon.json");
     if let Err(e) = std::fs::write(&config, &s.text).and_then(|_| late::like_dockers(PUBLIC_SOCK, s.group.as_deref())) {
         eprintln!("agent: Docker's settings: {e}");
@@ -544,8 +543,9 @@ async fn control(mut s: VsockStream) {
                         let _ = Command::new("pkill").args(["-USR1", "-x", "udhcpc"]).status().await;
                     }
                 }
-                if let (Some(room), Some(taken)) = (parts.next().and_then(|r| r.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
-                    space::keep(room, taken);
+                let mut number = || parts.next().and_then(|n| n.parse().ok());
+                if let (Some(room), Some(taken), Some(cuts)) = (number(), number(), number()) {
+                    space::keep(room, taken, cuts);
                 }
                 let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 format!("ok {} {}", boot.trim(), space::state())

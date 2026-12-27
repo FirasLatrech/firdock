@@ -1,4 +1,5 @@
 //! The app's own updates: looking, installing and going back.
+use super::actions::idle;
 use super::*;
 
 impl Root {
@@ -58,24 +59,45 @@ impl Root {
         self.update.status = UpdateStatus::Installing;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_spawn(async move { update::prepare(&r).and_then(|app| update::swap_and_relaunch(&app)) }).await;
-            let _ = this.update(cx, |t, cx| match res {
-                // The new version opens as this one quits. The engine keeps running.
-                Ok(()) => cx.quit(),
-                Err(e) => {
+            let ready = cx.background_spawn(async move { update::prepare(&r) }).await;
+            // Quitting would cut off what's running.
+            idle(cx).await;
+            let res = match ready {
+                Ok(app) => cx.background_spawn(async move { update::swap_and_relaunch(&app) }).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                let _ = this.update(cx, |t, cx| {
                     t.update.status = UpdateStatus::Failed(e);
                     cx.notify();
-                }
-            });
+                });
+                return;
+            }
+            // The new version opens as this one quits, also when its window was closed meanwhile. The engine keeps
+            // running.
+            idle(cx).await;
+            let _ = cx.update(|cx| cx.quit());
         })
         .detach();
     }
 
+    /// What a new version has to wait for.
+    fn doing_now(&self, cx: &App) -> Option<SharedString> {
+        self.actions.work.read(cx).running().next().map(|j| j.title.clone())
+    }
+
     pub(super) fn roll_back_update(&mut self, cx: &mut Context<Self>) {
-        match update::roll_back() {
-            Ok(()) => cx.quit(),
-            Err(e) => self.show_error(e, cx),
+        if let Some(doing) = self.doing_now(cx) {
+            self.show_info(format!("Firdock goes back once this is finished: {doing}."), cx);
         }
+        cx.spawn(async move |this, cx| {
+            idle(cx).await;
+            let _ = match update::roll_back() {
+                Ok(()) => cx.update(|cx| cx.quit()),
+                Err(e) => this.update(cx, |t, cx| t.show_error(e, cx)),
+            };
+        })
+        .detach();
     }
 
     /// The card above the toasts: an update to install, its progress or failure, or what changed after one.
@@ -111,7 +133,10 @@ impl Root {
                             .into_any_element(),
                     ],
                 ),
-                UpdateStatus::Installing => ("Installing the update…".into(), "Firdock relaunches in a moment. Your containers keep running.".into(), accent(), vec![]),
+                UpdateStatus::Installing => {
+                    let when = self.doing_now(cx).map_or("in a moment".to_string(), |doing| format!("once this is finished: {doing}"));
+                    ("Installing the update…".into(), format!("Firdock relaunches {when}. Your containers keep running."), accent(), vec![])
+                }
                 UpdateStatus::Failed(e) => (
                     "Couldn't update Firdock".into(),
                     e.clone(),

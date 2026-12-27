@@ -43,8 +43,9 @@ pub const REPAIR: &str = "FIRDOCK_REPAIR";
 
 /// Keeps the disk as it is, before a repair changes it. On APFS that takes no time and no space.
 pub fn keep_copy(path: &str) -> Result<String, String> {
-    let copy = format!("{path}.before-repair");
-    let _ = remove_file(&copy);
+    // One from an earlier repair stays: it may be the only one that nobody has touched.
+    let names = std::iter::once(format!("{path}.before-repair")).chain((2..).map(|n| format!("{path}.before-repair-{n}")));
+    let copy = names.into_iter().find(|c| std::fs::symlink_metadata(c).is_err()).unwrap_or_default();
     let (from, to) = (CString::new(path), CString::new(copy.clone()));
     let done = matches!((from, to), (Ok(from), Ok(to)) if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0);
     done.then_some(copy).ok_or_else(|| format!("can't keep a copy of Docker's disk {path}, so it stays as it is: {}", reason(&Error::last_os_error())))

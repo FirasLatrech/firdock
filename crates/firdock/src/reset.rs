@@ -77,8 +77,10 @@ fn empty(p: &Paths) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The lists last: they say what's there while the VM is off.
-    for f in [p.data.clone(), format!("{}/default-machine", p.home), format!("{}/run/lists.json", p.home)] {
+    // What repairs have kept is all of the data once more. The lists last: they say what's there while the VM is off.
+    let kept = std::fs::read_dir(&p.home).into_iter().flatten().flatten().map(|f| f.path().display().to_string());
+    let kept: Vec<String> = kept.filter(|f| f.starts_with(&format!("{}.before-repair", p.data))).collect();
+    for f in kept.into_iter().chain([p.data.clone(), format!("{}/default-machine", p.home), format!("{}/run/lists.json", p.home)]) {
         match std::fs::remove_file(&f) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),
             _ => {}

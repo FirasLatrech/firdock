@@ -3,6 +3,7 @@
 use crate::docker::{self, enc, Fault};
 use crate::work::{sentence, Outcome, Part, Problem, Progress, Remedy, Report, Stage};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -187,7 +188,11 @@ pub fn run(project: &Origin, act: Act, report: &Report) -> Outcome {
             _ => by_hand(&project.name, act, report),
         };
     };
-    match compose(&program, project, act.args(), report)? {
+    let mut words: Vec<String> = act.args().iter().map(|a| a.to_string()).collect();
+    if matches!(act, Act::Up | Act::Renew) {
+        words.extend(keep_all(project, None)?);
+    }
+    match compose(&program, project, &words, report)? {
         None => Ok(act.done(&project.name).into()),
         Some(said) => Err(explain(act, &project.name, &said)),
     }
@@ -209,14 +214,46 @@ pub fn update(project: &Origin, service: &str, report: &Report) -> Outcome {
     if let Some(said) = compose(&program, project, &["pull", service], report)? {
         return Err(explain(Act::Pull, &project.name, &said));
     }
-    match compose(&program, project, &["up", "-d", "--no-deps", service], report)? {
+    let mut words: Vec<String> = ["up", "-d", "--no-deps"].map(String::from).to_vec();
+    words.extend(keep_all(project, Some(service))?);
+    words.push(service.to_string());
+    match compose(&program, project, &words, report)? {
         None => Ok(format!("{service} runs the newest image").into()),
         Some(said) => Err(explain(Act::Up, &project.name, &said)),
     }
 }
 
+/// How many containers each service has. Those of `docker compose run` aren't the service's own.
+fn counted(containers: &Value) -> BTreeMap<String, u64> {
+    let mut now = BTreeMap::new();
+    for l in containers.as_array().into_iter().flatten().map(|c| &c["Labels"]) {
+        if let (Some(service), false) = (l["com.docker.compose.service"].as_str(), l["com.docker.compose.oneoff"] == "True") {
+            *now.entry(service.to_string()).or_default() += 1;
+        }
+    }
+    now
+}
+
+/// What tells `up` to keep as many containers as there are, for the services that have more than the file says.
+fn scales(now: &BTreeMap<String, u64>, services: &Value) -> Vec<String> {
+    let more = now.iter().filter(|(name, n)| {
+        let s = &services[name.as_str()];
+        s.is_object() && **n > s["deploy"]["replicas"].as_u64().or(s["scale"].as_u64()).unwrap_or(1)
+    });
+    more.flat_map(|(name, n)| ["--scale".to_string(), format!("{name}={n}")]).collect()
+}
+
+/// `up` deletes the containers a service has beyond what the file says, like those made with `--scale`, and says
+/// nothing about it. This keeps them, for one service or all.
+fn keep_all(project: &Origin, only: Option<&str>) -> Result<Vec<String>, Problem> {
+    let labeled = enc(&json!({"label": [format!("com.docker.compose.project={}", project.name)]}).to_string());
+    let mut now = counted(&docker::call("GET", &format!("/containers/json?all=1&filters={labeled}"), None)?);
+    now.retain(|name, n| *n > 1 && only.is_none_or(|o| o == name));
+    if now.is_empty() { Ok(Vec::new()) } else { Ok(scales(&now, &config(project)?["services"])) }
+}
+
 /// Runs one Compose command, passing on what it says. Returns what it complained about, if it failed.
-fn compose(program: &Path, project: &Origin, words: &[&str], report: &Report) -> Result<Option<String>, Problem> {
+fn compose(program: &Path, project: &Origin, words: &[impl AsRef<std::ffi::OsStr>], report: &Report) -> Result<Option<String>, Problem> {
     let mut c = command(program);
     c.args(["--progress", "json"]).args(project.args()).args(words);
     if Path::new(&project.dir).is_dir() {
@@ -507,6 +544,15 @@ mod tests {
         std::fs::write(&file, "# x\nname: \"real\" # a comment\nservices: {}\n").unwrap();
         assert_eq!(Origin::from_file(&file).name, "real");
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn up_keeps_the_containers_there_are() {
+        let of = |service: &str, oneoff: &str| json!({"Labels": {"com.docker.compose.service": service, "com.docker.compose.oneoff": oneoff}});
+        let now = counted(&json!([of("web", "False"), of("worker", "False"), of("worker", "False"), of("worker", "False"), of("web", "True"), of("gone", "False"), of("gone", "False"), of("three", "False"), of("three", "False"), {"Labels": {}}]));
+        assert_eq!(now.get("web"), Some(&1), "one that was only run doesn't count");
+        let services = json!({"web": {}, "worker": {"scale": 2}, "three": {"deploy": {"replicas": 3}}});
+        assert_eq!(scales(&now, &services), ["--scale", "worker=3"], "none for what the file no longer has, and fewer than it says are made complete");
     }
 
     /// What these two do can't be taken back, so they may never do more than they say.

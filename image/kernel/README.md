@@ -25,7 +25,7 @@ Security fixes come out about once a week on [kernel.org](https://www.kernel.org
 
 1. Put the new 6.18 version and its sum in `version`.
 2. Build. It stops if a patch no longer applies, or if a line in `firdock.config` isn't taken over.
-3. Run `scripts/e2e.sh`, `scripts/e2e-mac-files.py`, `scripts/e2e-machines.sh` and `scripts/e2e-power-cut.sh`.
+3. Run all of the tests in the main [README](../../README.md#test), `scripts/e2e-power-cut.sh` included.
 
 For a new series (6.19 and up), take `alpine-virt.config` from Alpine's kernel of that series first: `/boot/config-*-virt` in the `linux-virt` package.
 
@@ -46,6 +46,10 @@ For a new series (6.19 and up), take `alpine-virt.config` from Alpine's kernel o
 | 20 | Firdock | Memory is added when it's needed |
 | 21 | Firdock | What Docker writes stays in order without a flush after every step, and is flushed before it answers |
 | 22 | Firdock | A container's network device is deleted without a wait, and created with the one queue it keeps |
+| 23 | Firdock | Only threads that run x86 programs pay for x86's order of memory. Before, the first x86 program slowed the whole VM down |
+| 24 | Firdock | Containers find the cache of what Rosetta has translated |
+| 25 | Firdock | Where Rosetta can't run, QEMU takes over, and a machine that starts doesn't delete the emulators of the others |
+| 26 | Firdock | `chown` in Mac folders lasts, moves are told as moves, and large files are read ahead |
 
 Each file starts with where it's from and why it's there. `/proc/kiri-fsnotify` keeps Kiri's name.
 

@@ -99,7 +99,8 @@ impl Root {
         let origin = self.origin_of(name).unwrap_or(Origin { name: name.to_string(), ..Default::default() });
         let about = About::Project(name.to_string());
         let work = self.actions.work.clone();
-        if work.read(cx).doing(&about).is_some() {
+        // A second click on the same button.
+        if work.read(cx).doing(&about).is_some_and(|j| j.title == act.doing(name)) || !self.free_for(&about, cx) {
             return;
         }
         work.update(cx, |w, cx| w.start(about, act.doing(name), cx, move |report| compose::run(&origin, act, report)));
@@ -111,7 +112,7 @@ impl Root {
         let origin = self.origin_of(name).unwrap_or(Origin { name: name.to_string(), ..Default::default() });
         let about = About::Project(name.to_string());
         let work = self.actions.work.clone();
-        if work.read(cx).doing(&about).is_some() {
+        if !self.free_for(&about, cx) {
             return;
         }
         self.actions.known.remember(origin.clone());
@@ -467,5 +468,31 @@ impl Root {
             t.compose(&up, Act::Up, cx);
         }));
         rows::Face { badge: div().flex_none().opacity(0.45).child(stack_icon()).into_any_element(), title: name.to_string(), sub: "Down".into(), tint: None, actions: vec![bring_up.into_any_element()] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::actions::tests::endless;
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn what_was_confirmed_never_just_vanishes() {
+        let mut app = TestAppContext::single();
+        app.executor().allow_parking();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        root.update(cx, |t, cx| {
+            let said = |t: &mut Root| t.toast.take().map(|t| t.text.to_string()).unwrap_or_default();
+            t.actions.work.clone().update(cx, |w, cx| w.start(About::Project("shop".into()), "Pulling images for shop", cx, endless));
+            t.take_down("shop", vec!["shop_data".into()], cx);
+            assert!(said(t).contains("Pulling images for shop"));
+            t.compose("shop", Act::Pull, cx);
+            assert_eq!(said(t), "", "a second click on the same button");
+            t.busy.insert("machine:u".into(), "Starting");
+            t.machine_call("delete", "u".into(), cx);
+            assert!(said(t).contains("Starting u"));
+            assert_eq!(t.busy.get("machine:u"), Some(&"Starting"), "it isn't being deleted");
+        });
     }
 }

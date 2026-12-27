@@ -24,22 +24,24 @@ fn between(order: &[String], from: &str, to: &str) -> Vec<String> {
 }
 
 impl Root {
-    /// What a row stands for: a project is all its containers.
+    /// What a row stands for: a project is all its containers, but none that the filter hides.
     fn members_of(&self, section: Section, key: &str) -> Vec<String> {
         let inside: Vec<String> = match section {
-            Section::Containers => self.containers.iter().filter(|c| c.project.as_deref() == Some(key)).map(|c| c.id.clone()).collect(),
+            Section::Containers => self.containers.iter().filter(|c| c.project.as_deref() == Some(key) && self.shows(c)).map(|c| c.id.clone()).collect(),
             _ => Vec::new(),
         };
         if inside.is_empty() { vec![key.to_string()] } else { inside }
     }
 
-    /// Those that are still there. A picked container may have been deleted meanwhile.
-    fn picked_ids(&self, section: Section) -> Vec<String> {
+    /// Those that are still there and on the list. A picked one may have been deleted meanwhile, or be hidden by a
+    /// filter that was typed later, and nothing may happen to what nobody sees.
+    fn picked_ids(&self, section: Section, cx: &App) -> Vec<String> {
         let p = &self.actions.picked;
         if p.section != Some(section) {
             return Vec::new();
         }
-        let has = |id: &String| p.ids.contains(id);
+        let shown: HashSet<String> = self.rows(cx).iter().flat_map(|r| self.members_of(section, r.key())).collect();
+        let has = |id: &String| p.ids.contains(id) && shown.contains(id);
         match section {
             Section::Containers => self.containers.iter().map(|c| c.id.clone()).filter(has).collect(),
             Section::Images => self.images.iter().map(|i| i.id.clone()).filter(has).collect(),
@@ -107,7 +109,7 @@ impl Root {
 
     /// ⌘⌫ on several. False when there aren't several.
     pub(super) fn delete_picked(&mut self, cx: &mut Context<Self>) -> bool {
-        let (section, ids) = (self.section, self.picked_ids(self.section));
+        let (section, ids) = (self.section, self.picked_ids(self.section, cx));
         if ids.len() < 2 {
             return false;
         }
@@ -122,7 +124,7 @@ impl Root {
 
     /// Starts, stops or restarts all picked containers that aren't there yet.
     fn run_picked(&mut self, verb: &'static str, cx: &mut Context<Self>) {
-        for id in self.picked_ids(Section::Containers) {
+        for id in self.picked_ids(Section::Containers, cx) {
             let on = self.containers.iter().any(|c| c.id == id && (c.running() || c.state == "paused"));
             if on == (verb != "start") {
                 self.run_container(&id, verb, cx);
@@ -157,7 +159,7 @@ impl Root {
             "Stop" => self.run_picked("stop", cx),
             "Restart" => self.run_picked("restart", cx),
             "Export as one tar…" => {
-                let ids = self.picked_ids(Section::Images);
+                let ids = self.picked_ids(Section::Images, cx);
                 self.export_images(ids, cx)
             }
             _ => {
@@ -168,7 +170,7 @@ impl Root {
 
     /// What a right click on a row offers: for that row, or for all picked ones if it's one of them.
     pub(super) fn picked_menu(&mut self, section: Section, id: &str, cx: &mut Context<Self>) -> Vec<Item> {
-        let ids = self.picked_ids(section);
+        let ids = self.picked_ids(section, cx);
         if ids.len() > 1 && self.is_picked(section, id) {
             let item = |(label, icon, red): (&'static str, &'static str, bool), cx: &mut Context<Self>| {
                 let i = Item::new(label).icon(icon).on_click(cx.listener(move |t, _, _, cx| t.do_with_picked(label, cx)));
@@ -215,7 +217,7 @@ impl Root {
     /// The page for several rows, in place of one row's.
     pub(super) fn render_picked(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let section = self.section;
-        let ids = self.picked_ids(section);
+        let ids = self.picked_ids(section, cx);
         if ids.len() < 2 {
             return None;
         }
@@ -316,15 +318,39 @@ mod tests {
             assert!(t.is_picked(s, "p1") && t.is_picked(s, "p2") && t.is_picked(s, "p"), "a project is all its containers");
             t.row_clicked(s, "p1", &order, cmd, cx);
             assert!(!t.is_picked(s, "p1") && !t.is_picked(s, "p"));
-            assert_eq!(t.picked_ids(s), ["a", "b", "p2"]);
+            assert_eq!(t.picked_ids(s, cx), ["a", "b", "p2"]);
             t.row_clicked(s, "a", &order, none, cx);
             t.row_clicked(s, "p1", &order, shift, cx);
-            assert_eq!(t.picked_ids(s), ["a", "p1", "p2"], "from where the last click was");
+            assert_eq!(t.picked_ids(s, cx), ["a", "p1", "p2"], "from where the last click was");
             // One of them is deleted meanwhile.
             t.containers.retain(|c| c.id != "p1");
-            assert_eq!(t.picked_ids(s).len(), 2);
+            assert_eq!(t.picked_ids(s, cx).len(), 2);
             assert!(!t.is_picked(Section::Images, "a"));
             assert!(t.drop_picked(cx) && !t.drop_picked(cx));
+        });
+    }
+
+    /// "Stop" on several asks nothing, so it may only reach what's on the screen.
+    #[::core::prelude::v1::test]
+    fn what_the_filter_hides_is_never_picked() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        root.update(cx, |t, cx| {
+            t.containers = containers();
+            let s = Section::Containers;
+            t.pick_all(cx);
+            assert_eq!(t.picked_ids(s, cx), ["a", "b", "p1", "p2"]);
+            t.search = "p1".into();
+            assert_eq!(t.picked_ids(s, cx), ["p1"], "a filter typed later hides the others");
+            t.pick_all(cx);
+            t.search.clear();
+            assert_eq!(t.picked_ids(s, cx), ["p1"], "its project's row doesn't bring the others along");
+            t.search = "p1".into();
+            t.drop_picked(cx);
+            t.row_clicked(s, "p", &["p".to_string(), "p1".to_string()], Modifiers { shift: true, ..Default::default() }, cx);
+            t.search.clear();
+            assert_eq!(t.picked_ids(s, cx), ["p1"]);
         });
     }
 }

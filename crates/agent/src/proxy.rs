@@ -58,6 +58,11 @@ pub async fn set(on: bool) {
     lead(on).await;
 }
 
+/// Docker starts, maybe with other settings, so it's decided again whose proxies count.
+pub fn settings_may_have_changed() {
+    tokio::spawn(lead(ON.load(Ordering::SeqCst)));
+}
+
 fn is_ours() -> bool {
     !crate::settings::current().proxies
 }

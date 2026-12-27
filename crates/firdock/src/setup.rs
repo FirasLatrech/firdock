@@ -117,7 +117,8 @@ impl Setup<'_> {
 
     /// The VM's address while it runs. Asking never starts it.
     fn vm(&self) -> Option<String> {
-        ask(self.p, "status")?.trim().strip_prefix("running ").map(String::from)
+        // What follows in the next lines are problems.
+        ask(self.p, "status")?.lines().next()?.trim().strip_prefix("running ").map(String::from)
     }
 
     /// macOS runs an app that was opened where it was downloaded from a place that's gone once it quits.
@@ -235,6 +236,8 @@ impl Setup<'_> {
         if current.as_deref() == Some(channel::context()) {
             return Ok(());
         }
+        // What was noted the last time may no longer be what the user had.
+        self.record.take("current")?;
         self.record.keep("current", current.into())?;
         let made = docker.config_file().symlink_metadata().is_err();
         docker.set_current(Some(channel::context()))?;
@@ -328,7 +331,8 @@ impl Setup<'_> {
         let own = ["docker", "docker-compose", "docker-buildx"].map(|n| (n, client::own(&self.exe, n)));
         for (n, to) in [(channel::context(), Some(self.exe.clone()))].into_iter().chain(own) {
             let at = bin.join(n);
-            if std::fs::read_link(&at).ok() == to {
+            // A file that isn't a link isn't ours.
+            if std::fs::read_link(&at).ok() == to || (at.exists() && !at.is_symlink()) {
                 continue;
             }
             let _ = std::fs::remove_file(&at);
@@ -373,7 +377,11 @@ impl Setup<'_> {
             }
         }
         self.record.take("profiles")?;
-        let _ = std::fs::remove_dir_all(&bin);
+        // Only what's ours, and the folder if nothing else is in it.
+        for at in [channel::context(), "docker", "docker-compose", "docker-buildx"].map(|n| bin.join(n)).iter().filter(|at| at.is_symlink()) {
+            let _ = std::fs::remove_file(at);
+        }
+        let _ = std::fs::remove_dir(&bin);
         self.mac.forget_environment();
         Ok(())
     }
@@ -468,7 +476,7 @@ impl Setup<'_> {
 
 /// Links the commands again if the app has moved since they were made.
 pub fn refresh(p: &Paths) {
-    if Path::new(&p.home).join("bin").exists() {
+    if Path::new(&p.home).join("bin").join(channel::context()).is_symlink() {
         let _ = Setup::new(p).and_then(|s| s.settled().and_then(|_| s.link_commands()));
     }
 }

@@ -51,6 +51,7 @@ mod updates;
 mod volume_actions;
 mod volumes;
 mod welcome;
+pub use actions::quit;
 use log_view::{LogEvent, LogView};
 use parts::*;
 use rows::Row;
@@ -216,7 +217,8 @@ pub struct Root {
     files_focus: FocusHandle,
     dialog_focus: FocusHandle,
     dialog_open: bool,
-    before_dialog: Option<FocusHandle>,
+    /// What had the keyboard before the dialog, and whether a ring showed that.
+    before_dialog: Option<(FocusHandle, bool)>,
     section: Section,
     engine: Engine,
     ip: String,
@@ -262,6 +264,8 @@ pub struct Root {
     remembering: bool,
     /// Asks for the lists again.
     refresh: UnboundedSender<()>,
+    /// Whether something has happened since the volumes were measured.
+    unmeasured: bool,
     confirm: Option<Confirm>,
     sheet: Option<Sheet>,
     import: Option<Import>,
@@ -300,12 +304,18 @@ fn watch_events(status: UnboundedSender<()>, lists: UnboundedSender<()>) {
     });
 }
 
-/// Waits for news or for a time, whichever comes first. False when there won't be any news again.
-async fn news_or(events: &mut UnboundedReceiver<()>, wait: Duration, cx: &AsyncApp) -> bool {
+/// Waits for news or for a time, whichever comes first, and says whether it was news. None when there won't be any again.
+async fn news_or(events: &mut UnboundedReceiver<()>, wait: Duration, cx: &AsyncApp) -> Option<bool> {
     match select(cx.background_executor().timer(wait), events.next()).await {
-        Either::Left(_) | Either::Right((Some(_), _)) => true,
-        Either::Right((None, _)) => false,
+        Either::Left(_) => Some(false),
+        Either::Right((news, _)) => news.map(|_| true),
     }
+}
+
+/// How long to wait for news before looking anyway. A test doesn't have a minute.
+fn patience() -> Duration {
+    let set = if cfg!(feature = "drive") { std::env::var("FIRDOCK_UI_REFRESH").ok().and_then(|s| s.parse().ok()) } else { None };
+    set.map_or(STATUS_REFRESH, Duration::from_secs)
 }
 
 /// Shows what uses the CPU in the window, which is open already.
@@ -404,6 +414,7 @@ impl Root {
             memory,
             remembering: false,
             refresh,
+            unmeasured: true,
             confirm: None,
             sheet: None,
             import: None,
@@ -467,7 +478,7 @@ impl Root {
             while futures::FutureExt::now_or_never(events.next()).is_some_and(|e| e.is_some()) {}
             let now = cx.background_spawn(async { data::overview() }).await;
             let Ok(settled) = this.update(cx, |r, cx| r.take_overview(now, cx)) else { return };
-            if !news_or(&mut events, if settled { STATUS_REFRESH } else { POLL }, cx).await {
+            if news_or(&mut events, if settled { patience() } else { POLL }, cx).await.is_none() {
                 return;
             }
         })
@@ -522,36 +533,46 @@ impl Root {
 
     // Refreshes when the daemon reports a change, with a slow timer so a missed one can't stick.
     fn watch_docker(&self, mut events: UnboundedReceiver<()>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            let sizes = this.read_with(cx, |r, _| r.section == Section::Volumes && !r.asleep).unwrap_or(false);
-            let fresh = cx.background_spawn(async move { data::lists(sizes) }).await;
-            let alive = this.update(cx, |r, cx| {
-                r.wake_builds(cx);
-                if let Some(data::Lists { containers: c, images: i, volumes: mut v, networks }) = fresh {
-                    r.take_networks(networks, cx);
-                    // A size that was known is better than none.
-                    for x in v.iter_mut().filter(|x| x.size.is_none()) {
-                        x.size = r.volumes.iter().find(|o| o.name == x.name).and_then(|o| o.size);
+        cx.spawn(async move |this, cx| {
+            let mut news = true;
+            loop {
+                // Measuring counts as use, and a VM in use never sleeps. So that takes news, and someone who looks.
+                let sizes = this.update(cx, |r, _| {
+                    r.unmeasured |= news;
+                    r.section == Section::Volumes && r.actions.active && std::mem::take(&mut r.unmeasured)
+                });
+                let sizes = sizes.unwrap_or(false);
+                let (fresh, awake) = cx.background_spawn(async move {
+                    let awake = crate::builds::awake();
+                    (data::lists(sizes && awake), awake)
+                }).await;
+                let alive = this.update(cx, |r, cx| {
+                    r.wake_builds(cx);
+                    if let Some(data::Lists { containers: c, images: i, volumes: mut v, networks }) = fresh {
+                        r.take_networks(networks, cx);
+                        // A size that was known is better than none.
+                        for x in v.iter_mut().filter(|x| x.size.is_none()) {
+                            x.size = r.volumes.iter().find(|o| o.name == x.name).and_then(|o| o.size);
+                        }
+                        if c != r.containers || i != r.images || v != r.volumes {
+                            // A session for a stopped or deleted container is dead, so free its memory.
+                            r.terminals.retain(|k, _| k.starts_with("machine:") || c.iter().any(|x| x.running() && k.strip_prefix("container:") == Some(x.id.as_str())));
+                            r.containers = c;
+                            r.images = i;
+                            r.volumes = v;
+                            r.load_logos(cx);
+                            r.lists_changed(news && awake, cx);
+                            cx.notify();
+                        }
                     }
-                    if c != r.containers || i != r.images || v != r.volumes {
-                        // A session for a stopped or deleted container is dead, so free its memory.
-                        r.terminals.retain(|k, _| k.starts_with("machine:") || c.iter().any(|x| x.running() && k.strip_prefix("container:") == Some(x.id.as_str())));
-                        r.containers = c;
-                        r.images = i;
-                        r.volumes = v;
-                        r.load_logos(cx);
-                        r.lists_changed(cx);
-                        cx.notify();
-                    }
-                }
-            });
-            // Docker words a container's status by age ("Up 5 minutes"), so it goes stale without events.
-            if alive.is_err() || !news_or(&mut events, STATUS_REFRESH, cx).await {
-                return;
+                });
+                // Docker words a container's status by age ("Up 5 minutes"), so it goes stale without events.
+                let Some(came) = news_or(&mut events, patience(), cx).await.filter(|_| alive.is_ok()) else { return };
+                news = came;
+                // Coalesce a burst of events into one refresh.
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                while futures::FutureExt::now_or_never(events.next()).is_some_and(|e| e.is_some()) { news = true }
             }
-            // Coalesce a burst of events into one refresh.
-            cx.background_executor().timer(Duration::from_millis(200)).await;
-            while futures::FutureExt::now_or_never(events.next()).is_some_and(|e| e.is_some()) {}
         })
         .detach();
     }
@@ -974,28 +995,22 @@ impl Root {
 
     fn render_confirm(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.confirm.as_ref()?;
-        Some(
-            overlay()
-                .child(
-                    modal_card(380.)
-                        .child(div().text_color(text()).child(c.title.clone()))
-                        .child(div().mt_1().text_sm().text_color(muted()).child(c.body.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .mt_4()
-                                .child(button("cancel", "Cancel", false).on_click(cx.listener(|t, _, _, cx| {
-                                    t.confirm = None;
-                                    cx.notify();
-                                })))
-                                // It has the keyboard, so Return deletes and Escape doesn't.
-                                .child(button("confirm", c.action.verb(), true).bg(red()).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let card = modal_card(380.)
+            .child(div().text_color(text()).child(c.title.clone()))
+            .child(div().mt_1().text_sm().text_color(muted()).child(c.body.clone()))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .mt_4()
+                    .child(button("cancel", "Cancel", false).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| {
+                        t.confirm = None;
+                        cx.notify();
+                    })))
+                    .child(button("confirm", c.action.verb(), true).bg(red()).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
+            );
+        Some(overlay().child(Self::question(card, |t, _, cx| t.run_confirmed(cx), cx)).into_any_element())
     }
 
     fn render_details(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1197,7 +1212,8 @@ impl Render for Root {
             .child(sidebar)
             .child(div().flex().flex_1().min_w_0().h_full().bg(bg()).children(pages))
             .children(resources)
-            .child(div().absolute().bottom_4().right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast))
+            // Over the clean-up page's bar, not on it: a message there would take the clicks meant for its button.
+            .child(div().absolute().bottom(px(if self.section == Section::CleanUp { tidying::FOOT + 16. } else { 16. })).right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast))
             .children(confirm)
             .children(sheet)
             .children(import)

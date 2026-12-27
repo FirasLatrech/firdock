@@ -24,7 +24,8 @@ pub fn prepare(p: &Paths) -> Result<(), String> {
         create_dir_all(format!("{}/{d}", p.home)).map_err(|e| unusable(p, &e))?;
     }
     let format = format_of(&p.home);
-    if !["apfs", "hfs"].contains(&format.as_str()) {
+    // Mac OS Extended can't make files with holes, which Docker's disk is full of.
+    if format != "apfs" {
         return Err(format!("Firdock's folder {} is on a drive formatted as {format}, which can't hold Docker's disk and sockets. It needs one formatted as APFS.\n{ELSEWHERE}", p.home));
     }
     // Sockets and disks here give full control of the VM, so they're for this user only.
