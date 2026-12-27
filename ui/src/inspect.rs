@@ -53,7 +53,7 @@ fn when(v: &Value) -> Option<String> {
 }
 
 /// What a program wrote, without the colors.
-fn plain(raw: &str) -> String {
+fn without_colors(raw: &str) -> String {
     let mut ansi = crate::lines::Ansi::default();
     let line = |l: &str| {
         let mut text = String::new();
@@ -195,7 +195,7 @@ pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
         rows.push(plain("Every", every(&check["Interval"]).unwrap_or("30 s".into())));
         for l in health["Log"].as_array().into_iter().flatten().rev().take(5) {
             let code = l["ExitCode"].as_i64().unwrap_or(0);
-            let said = plain(s(&l["Output"]));
+            let said = without_colors(s(&l["Output"]));
             rows.push(row(&short_ago(&l["Start"]), if said.is_empty() { format!("Exit code {code}, without a word") } else { said }, if code == 0 { Kind::Good } else { Kind::Bad }));
         }
         out.push(Section { title: "Health", rows });

@@ -19,7 +19,7 @@ impl Root {
         );
         let mut tags = info_card();
         for (n, t) in i.tags.iter().enumerate() {
-            tags = tags.child(self.tag_row(n, t, i.tags.len() > 1, cx));
+            tags = tags.child(self.tag_row(n, &i.id, t, i.tags.len() > 1, cx));
         }
         let created = if i.created == 0 { "Unknown".to_string() } else { format!("{} · {}", data::fmt_date(i.created), data::fmt_ago(i.created)) };
         let used = self.used_by_card(users, "No container uses this image.", cx);

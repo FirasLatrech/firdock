@@ -296,23 +296,50 @@ fn delete(item: &Item, report: &Report) -> Result<(), Fault> {
     }
 }
 
-/// Deletes an image under all these names. It's never forced, so Docker refuses if something needs it, or if it
-/// has got another name meanwhile.
+/// Takes one name off an image, and deletes the image if that was the last. Never forced, so Docker refuses if
+/// something needs it, and without the untagged images it was built on, which nobody was asked about.
+fn delete_name(name: &str) -> Result<(), Fault> {
+    docker::call("DELETE", &format!("/images/{}?noprune=1", enc(name)), None).map(|_| ())
+}
+
+/// The image a name leads to now, and all names it goes by.
+fn look_up(name: &str) -> Result<(String, Vec<String>), Fault> {
+    let i = docker::call("GET", &format!("/images/{}/json", enc(name)), None)?;
+    let tags = i["RepoTags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+    Ok((i["Id"].as_str().unwrap_or("").to_string(), tags))
+}
+
+/// Deletes an image under all these names. A name that leads to another image by now, because that was pulled
+/// or built meanwhile, is left alone.
 pub fn delete_image(id: &str, tags: &[String]) -> Result<(), Fault> {
-    let go = |name: &str| docker::call("DELETE", &format!("/images/{}", enc(name)), None).map(|_| ());
     if tags.is_empty() {
-        return go(id);
+        return delete_name(id);
     }
-    tags.iter().try_for_each(|t| match go(t) {
-        Err(Fault::Refused { status: 404, .. }) => Ok(()),
-        other => other,
-    })
+    for t in tags {
+        match look_up(t) {
+            Err(Fault::Refused { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+            Ok((now, _)) if now != id => return Err(Fault::Refused { status: 409, message: format!("{t} is another image now, so it was left alone") }),
+            Ok(_) => delete_name(t)?,
+        }
+    }
+    Ok(())
+}
+
+/// Takes a name off an image, as long as it has others. The last one would take the image along.
+pub fn untag(id: &str, tag: &str) -> Result<(), Fault> {
+    match look_up(tag)? {
+        (now, tags) if now == id && tags.len() > 1 => delete_name(tag),
+        _ => Err(Fault::Refused { status: 409, message: "It's the image's only name by now. Delete the image instead".into() }),
+    }
 }
 
 fn why_kept(f: &Fault) -> String {
     let Fault::Refused { message, .. } = f else { return sentence(&f.to_string()) };
     let m = message.to_lowercase();
-    if m.contains("container is running") || m.contains("is running: stop") {
+    if m.contains("another image now") {
+        "It leads to another image now.".into()
+    } else if m.contains("container is running") || m.contains("is running: stop") {
         "It runs again.".into()
     } else if m.contains("in use") || m.contains("is using") || m.contains("being used") {
         "Something uses it now.".into()

@@ -232,12 +232,22 @@ impl Root {
         let (kind, name, path) = (target.kind, target.name.clone(), folder.clone());
         cx.spawn(async move |this, cx| {
             // What's on screen may be old by now.
-            let there = cx.background_spawn(async move { data::list_files(kind, &name, &path) }).await.map(|(e, _)| e).unwrap_or_default();
+            let listed = cx.background_spawn(async move { data::list_files(kind, &name, &path) }).await;
             let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
-            let same: Vec<String> = there.into_iter().map(|e| e.name).filter(|n| names.contains(n)).collect();
             let _ = this.update(cx, |t, cx| {
-                if same.is_empty() {
+                // Without a look at the folder nobody can say what would be replaced.
+                let (there, cut) = match listed {
+                    Ok(l) => l,
+                    Err(e) => return t.show_error(e, cx),
+                };
+                let same: Vec<String> = there.into_iter().map(|e| e.name).filter(|n| names.contains(n)).collect();
+                if same.is_empty() && !cut {
                     return t.send_files_in(target, folder, files, cx);
+                }
+                if same.is_empty() {
+                    let words = "This folder has more in it than can be checked. What has the same name as one of these would be replaced.";
+                    let act = std::rc::Rc::new(move |t: &mut Root, _: bool, _: &mut Window, cx: &mut Context<Root>| t.send_files_in(target.clone(), folder.clone(), files.clone(), cx));
+                    return t.ask(Ask { title: "Copy into this folder?".into(), words: words.into(), lists: vec![(String::new(), names, false)], extra: None, go: "Copy in".into(), go_extra: None, act }, cx);
                 }
                 let title = if same.len() == 1 { format!("Replace {}?", same[0]) } else { format!("Replace {} files?", same.len()) };
                 let lists = if same.len() == 1 { Vec::new() } else { vec![(String::new(), same.clone(), false)] };

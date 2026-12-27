@@ -125,10 +125,19 @@ impl Root {
     }
 
     /// One of an image's names. Any but the last can be taken off without deleting the image.
-    pub(super) fn tag_row(&self, n: usize, tag: &str, others: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let (off, row) = (tag.to_string(), self.copy_row(format!("tag-{n}"), tag.to_string(), cx));
+    pub(super) fn tag_row(&self, n: usize, id: &str, tag: &str, others: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (id, off, row) = (id.to_string(), tag.to_string(), self.copy_row(format!("tag-{n}"), tag.to_string(), cx));
         div().flex().items_center().child(div().flex_1().min_w_0().child(row)).when(others, |d| {
-            d.child(icon_button(format!("untag-{n}"), "x", 11., "Take this name off").mr_1().on_click(cx.listener(move |t, _, _, cx| t.docker_call("DELETE", format!("/images/{}", crate::docker::enc(&off)), cx))))
+            d.child(icon_button(format!("untag-{n}"), "x", 11., "Take this name off").mr_1().on_click(cx.listener(move |_, _, _, cx| {
+                let (id, off) = (id.clone(), off.clone());
+                cx.spawn(async move |this, cx| {
+                    let done = cx.background_spawn(async move { crate::cleanup::untag(&id, &off) }).await;
+                    if let Err(e) = done {
+                        let _ = this.update(cx, |t, cx| t.show_error(e.to_string(), cx));
+                    }
+                })
+                .detach();
+            })))
         })
     }
 

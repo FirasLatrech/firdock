@@ -102,12 +102,29 @@ impl Root {
         if work.read(cx).doing(&about).is_some() {
             return;
         }
-        if matches!(act, Act::Down { .. }) {
-            // So it can be brought up again although nothing of it is left.
-            self.actions.known.remember(origin.clone());
-        }
         work.update(cx, |w, cx| w.start(about, act.doing(name), cx, move |report| compose::run(&origin, act, report)));
         cx.notify();
+    }
+
+    /// Takes a project down with exactly these volumes, and remembers it, so it can be brought up again.
+    fn take_down(&mut self, name: &str, volumes: Vec<String>, cx: &mut Context<Self>) {
+        let origin = self.origin_of(name).unwrap_or(Origin { name: name.to_string(), ..Default::default() });
+        let about = About::Project(name.to_string());
+        let work = self.actions.work.clone();
+        if work.read(cx).doing(&about).is_some() {
+            return;
+        }
+        self.actions.known.remember(origin.clone());
+        work.update(cx, |w, cx| w.start(about, Act::Down.doing(name), cx, move |report| compose::down(&origin, &volumes, report)));
+        cx.notify();
+    }
+
+    /// Compose makes a container again when its settings or its image changed, and that deletes the old one.
+    fn ask_renew(&mut self, name: &str, cx: &mut Context<Self>) {
+        let project = name.to_string();
+        let words = "Containers whose settings or image have changed are deleted and made again. Files written inside those, outside volumes, are lost. Volumes stay.".to_string();
+        let names = self.members(name).iter().map(|c| c.name.clone()).collect();
+        self.ask(Ask { title: format!("Update {name} from its Compose file?"), words, lists: vec![("Its containers".into(), names, false)], extra: None, go: "Update".into(), go_extra: None, act: std::rc::Rc::new(move |t, _, _, cx| t.compose(&project, Act::Renew, cx)) }, cx);
     }
 
     /// Why Compose can't do anything with this project, if it can't.
@@ -155,6 +172,8 @@ impl Root {
         let containers = members.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ");
         let words = format!("Deletes its {n} container{} and its networks: {containers}. Files written inside them, outside volumes, go too. Images stay, and you can bring it up again.", if n == 1 { "" } else { "s" });
         let project = name.to_string();
+        // What's shown and what's deleted come from the same list, made now.
+        let named: Vec<String> = volumes.iter().map(|v| v.name.clone()).collect();
         self.ask(
             Ask {
                 title: format!("Take {name} down?"),
@@ -163,7 +182,7 @@ impl Root {
                 extra: (!list.is_empty()).then(|| Extra { label: format!("Delete its {} too", if list.len() == 1 { "volume".to_string() } else { format!("{} volumes", list.len()) }), items: list, warning: "Their data can't be brought back.".into(), on: false }),
                 go: "Take down".into(),
                 go_extra: Some("Take down and delete data".into()),
-                act: std::rc::Rc::new(move |t, volumes, _, cx| t.compose(&project, Act::Down { volumes }, cx)),
+                act: std::rc::Rc::new(move |t, volumes, _, cx| t.take_down(&project, if volumes { named.clone() } else { Vec::new() }, cx)),
             },
             cx,
         );
@@ -173,9 +192,10 @@ impl Root {
         let origin = self.origin_of(name);
         let able = self.no_compose_for(&origin).is_none();
         let n = || name.to_string();
-        let (up, pull, last) = (n(), n(), n());
+        let (up, renew, pull, last) = (n(), n(), n(), n());
         let mut items = vec![
             Item::new("Bring up").icon("play").on_click(cx.listener(move |t, _, _, cx| t.compose(&up, Act::Up, cx))).enabled(able),
+            Item::new("Update from the Compose file…").icon("refresh").on_click(cx.listener(move |t, _, _, cx| t.ask_renew(&renew, cx))).enabled(able && !self.members(name).is_empty()),
             Item::new("Pull newer images").icon("download").on_click(cx.listener(move |t, _, _, cx| t.compose(&pull, Act::Pull, cx))).enabled(able),
             Item::separator(),
         ];
@@ -288,7 +308,7 @@ impl Root {
                 .border_color(border())
                 .child(icon("layers", 13.).text_color(amber()))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(text()).child(format!("There are newer images for {}.", newer.join(", "))))
-                .child(button("project-newer", "Use them", false).h(px(24.)).text_xs().cursor_pointer().tooltip(tip("Makes those containers again from the newer images")).on_click(cx.listener(move |t, _, _, cx| t.compose(&up, Act::Up, cx))))
+                .child(button("project-newer", "Use them", false).h(px(24.)).text_xs().cursor_pointer().tooltip(tip("Makes those containers again from the newer images")).on_click(cx.listener(move |t, _, _, cx| t.ask_renew(&up, cx))))
         });
 
         let content = if self.tab == Tab::Logs && !members.is_empty() {

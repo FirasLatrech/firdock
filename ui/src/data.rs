@@ -279,7 +279,7 @@ pub fn containers() -> Vec<Container> {
     raw.and_then(|r| parse_containers(&r)).map(|c| c.0).unwrap_or_default()
 }
 
-fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
+pub fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
     let raw = raw.as_array()?;
     let mut used = HashSet::new();
     let mut out: Vec<Container> = raw

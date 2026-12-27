@@ -207,18 +207,33 @@ impl Pull {
 /// Pulls, telling `report` how far it is.
 pub fn run(image: &Reference, platform: Option<&str>, report: &Report) -> Outcome {
     let mut pull = Pull::default();
-    let told = docker::request("POST", &image.request(platform), &[], Body::Nothing, &report.cancel).and_then(|r| {
-        r.each_line(|v| {
-            let now = Instant::now();
-            pull.line(v, now);
-            report.set(pull.progress(now));
+    let mut ask = |login: &[(&str, &str)]| {
+        docker::request("POST", &image.request(platform), login, Body::Nothing, &report.cancel).and_then(|r| {
+            r.each_line(|v| {
+                let now = Instant::now();
+                pull.line(v, now);
+                report.set(pull.progress(now));
+            })
         })
-    });
+    };
+    let mut told = ask(&[]);
+    if told.as_ref().is_err_and(wants_login) {
+        if let Some(login) = crate::login::find(&image.registry) {
+            told = ask(&[("X-Registry-Auth", &login)]);
+        }
+    }
     match told {
         Ok(()) if pull.up_to_date => Ok(format!("{} is up to date", image.name()).into()),
         Ok(()) => Ok(format!("Pulled {}", image.name()).into()),
         Err(f) => Err(explain(&f, image, platform)),
     }
+}
+
+/// Whether a registry may give out with a login what it just refused.
+fn wants_login(f: &Fault) -> bool {
+    let Fault::Refused { message, .. } = f else { return false };
+    let m = message.to_lowercase();
+    ["denied", "unauthorized", "401", "403", "forbidden", "authentication required", "no basic auth", "toomanyrequests", "rate limit"].iter().any(|w| m.contains(w))
 }
 
 /// A failed pull, in words that say what to do.
@@ -356,6 +371,13 @@ mod tests {
         assert!(!p.up_to_date);
         p.line(&json!({"status": "Status: Image is up to date for x:latest"}), at(1600));
         assert!(p.up_to_date);
+    }
+
+    #[test]
+    fn only_a_refusal_is_worth_a_login() {
+        let r = |m: &str| wants_login(&Fault::Refused { status: 500, message: m.into() });
+        assert!(r("error from registry: denied\ndenied") && r("pull access denied for x, repository does not exist or may require 'docker login'") && r("toomanyrequests: You have reached your unauthenticated pull rate limit"));
+        assert!(!r("docker.io/library/nginx:nope: not found") && !r("dial tcp: lookup x: no such host") && !wants_login(&Fault::Canceled));
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod inspect;
 mod keys;
 mod lines;
 mod logos;
+mod login;
 mod logs;
 mod mac;
 mod memory;

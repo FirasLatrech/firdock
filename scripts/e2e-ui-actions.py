@@ -269,7 +269,7 @@ def compose(app, tmp):
     app.click("Logs")
     check("its logs are one", app.until("tick", 10) and app.until("nginx", 10))
     app.shot("project-logs")
-    app.click("[Stop all]")
+    app.click("[Stop all]", beside="t-shop")
     check("it stops", app.until(lambda: not docker("ps", "-q", "--filter", "label=com.docker.compose.project=t-shop"), 30))
     app.click("Start")
     check("and starts again", app.until(up, 30))
@@ -393,7 +393,7 @@ def container(app):
     docker("run", "-d", "--name", "t-back", "t-app:1", "nginx", "-g", "daemon off;")
 
     app.click("t-stubborn")
-    app.click("[Stop]", last=True)
+    app.click("[Stop]", beside="t-stubborn")
     check("a container that won't stop is noticed", app.until("isn't stopping", 8))
     app.shot("container-hangs")
     begin = time.time()

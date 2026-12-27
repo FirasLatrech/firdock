@@ -68,24 +68,28 @@ fn project_name(dir: &Path) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
+    /// Starts what's there and makes what's missing. Nothing that's there is made again, which would delete it.
     Up,
+    /// Makes containers again whose settings or image have changed. What they wrote inside themselves is lost.
+    Renew,
     /// Only what's there already, for when there's no Compose or no file.
     Start,
     Stop,
     Restart,
-    Down { volumes: bool },
+    /// Never with Compose's own `--volumes`: that also deletes volumes nobody was told about. See `down`.
+    Down,
     Pull,
 }
 
 impl Act {
     fn args(self) -> &'static [&'static str] {
         match self {
-            Act::Up => &["up", "-d"],
+            Act::Up => &["up", "-d", "--no-recreate"],
+            Act::Renew => &["up", "-d"],
             Act::Start => &["start"],
             Act::Stop => &["stop"],
             Act::Restart => &["restart"],
-            Act::Down { volumes: false } => &["down"],
-            Act::Down { volumes: true } => &["down", "--volumes"],
+            Act::Down => &["down"],
             Act::Pull => &["pull", "--ignore-buildable"],
         }
     }
@@ -97,7 +101,8 @@ impl Act {
             Act::Start => format!("Starting {name}"),
             Act::Stop => format!("Stopping {name}"),
             Act::Restart => format!("Restarting {name}"),
-            Act::Down { .. } => format!("Taking {name} down"),
+            Act::Renew => format!("Updating {name}"),
+            Act::Down => format!("Taking {name} down"),
             Act::Pull => format!("Pulling images for {name}"),
         }
     }
@@ -108,7 +113,8 @@ impl Act {
             Act::Start => format!("Started {name}"),
             Act::Stop => format!("Stopped {name}"),
             Act::Restart => format!("Restarted {name}"),
-            Act::Down { .. } => format!("{name} is down"),
+            Act::Renew => format!("{name} is up to date"),
+            Act::Down => format!("{name} is down"),
             Act::Pull => format!("Pulled the images for {name}"),
         }
     }
@@ -119,7 +125,8 @@ impl Act {
             Act::Start => format!("Couldn't start {name}"),
             Act::Stop => format!("Couldn't stop {name}"),
             Act::Restart => format!("Couldn't restart {name}"),
-            Act::Down { .. } => format!("Couldn't take {name} down"),
+            Act::Renew => format!("Couldn't update {name}"),
+            Act::Down => format!("Couldn't take {name} down"),
             Act::Pull => format!("Couldn't pull the images for {name}"),
         }
     }
@@ -130,7 +137,7 @@ fn config_dir() -> PathBuf {
 }
 
 /// Folders where programs like `docker` are. An app opened from the Finder isn't told about them.
-fn program_folders() -> Vec<PathBuf> {
+pub fn program_folders() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut all: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     let more = ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/Docker.app/Contents/Resources/bin", "/Applications/OrbStack.app/Contents/MacOS/xbin"].map(PathBuf::from);
@@ -175,7 +182,7 @@ fn command(program: &Path) -> Command {
 pub fn run(project: &Origin, act: Act, report: &Report) -> Outcome {
     let Some(program) = find() else {
         return match act {
-            Act::Up | Act::Pull => Err(no_compose()),
+            Act::Up | Act::Renew | Act::Pull => Err(no_compose()),
             _ => by_hand(&project.name, act, report),
         };
     };
@@ -183,6 +190,16 @@ pub fn run(project: &Origin, act: Act, report: &Report) -> Outcome {
         None => Ok(act.done(&project.name).into()),
         Some(said) => Err(explain(act, &project.name, &said)),
     }
+}
+
+/// Takes a project down, and deletes exactly these volumes, which are the ones the user was shown.
+pub fn down(project: &Origin, volumes: &[String], report: &Report) -> Outcome {
+    let done = run(project, Act::Down, report)?;
+    for v in volumes {
+        report.note(format!("Deleting the volume {v}"));
+        docker::call("DELETE", &format!("/volumes/{}", enc(v)), None).map_err(|f| Problem::new(format!("{} is down, but the volume {v} is still there", project.name), crate::explain::explain(&f.to_string()).short))?;
+    }
+    Ok(done)
 }
 
 /// Pulls a service's image and, if that brought a newer one, makes its containers again from it.
@@ -232,7 +249,7 @@ fn compose(program: &Path, project: &Origin, words: &[&str], report: &Report) ->
 /// What needs no Compose file, done with plain Docker requests when there's no Compose.
 fn by_hand(name: &str, act: Act, report: &Report) -> Outcome {
     let labeled = enc(&json!({"label": [format!("com.docker.compose.project={name}")]}).to_string());
-    let list = |path: &str| docker::call("GET", &format!("{path}filters={labeled}"), None).map(|v| v.as_array().or(v["Volumes"].as_array()).cloned().unwrap_or_default());
+    let list = |path: &str| docker::call("GET", &format!("{path}filters={labeled}"), None).map(|v| v.as_array().cloned().unwrap_or_default());
     let failed = |f: Fault| Problem { title: act.failed(name), ..f.into() };
     let containers = list("/containers/json?all=1&").map_err(failed)?;
     let order = match act {
@@ -247,13 +264,10 @@ fn by_hand(name: &str, act: Act, report: &Report) -> Outcome {
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
     });
     done.into_iter().collect::<Result<Vec<_>, _>>().map_err(failed)?;
-    if let Act::Down { volumes } = act {
+    if act == Act::Down {
         let delete = |all: Vec<Value>, path: &str, key: &str| all.iter().filter_map(|v| v[key].as_str()).try_for_each(|n| docker::call("DELETE", &format!("{path}/{}", enc(n)), None).map(|_| ()));
         delete(containers, "/containers", "Id").map_err(failed)?;
         delete(list("/networks?").map_err(failed)?, "/networks", "Id").map_err(failed)?;
-        if volumes {
-            delete(list("/volumes?").map_err(failed)?, "/volumes", "Name").map_err(failed)?;
-        }
     }
     Ok(act.done(name).into())
 }
@@ -492,6 +506,16 @@ mod tests {
         std::fs::write(&file, "# x\nname: \"real\" # a comment\nservices: {}\n").unwrap();
         assert_eq!(Origin::from_file(&file).name, "real");
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// What these two do can't be taken back, so they may never do more than they say.
+    #[test]
+    fn nothing_is_deleted_that_nobody_was_told_about() {
+        assert_eq!(Act::Down.args(), ["down"], "volumes are deleted one by one, by the names that were shown");
+        assert!(Act::Up.args().contains(&"--no-recreate"));
+        for act in [Act::Up, Act::Renew, Act::Start, Act::Stop, Act::Restart, Act::Down, Act::Pull] {
+            assert!(!act.args().iter().any(|a| ["-v", "--volumes", "--rmi", "--remove-orphans", "--force-recreate", "-V"].contains(a)), "{act:?}");
+        }
     }
 
     /// Anything else would let a click here change another engine's containers.
