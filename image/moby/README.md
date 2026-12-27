@@ -25,6 +25,7 @@ Nothing here remembers an answer to give it again later: what Docker says about 
 | 14 | The firewall's chains are set up by one process at the start, not by a hundred |
 | 15 | The kernel is asked whether the other firewall backend left something, instead of running `nft` twice |
 | 16 | What ended while containerd was away is found, so nothing waits for it for ever |
+| 17 | A pulled, loaded or built image has its files on the disk before Docker says it's there, so a power cut can't leave it with empty ones |
 
 | containerd | What for |
 | --- | --- |
