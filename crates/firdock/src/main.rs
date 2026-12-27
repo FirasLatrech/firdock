@@ -1,4 +1,6 @@
+mod config;
 mod daemon;
+mod daemon_json;
 mod import;
 mod lend;
 mod lists;
@@ -7,11 +9,16 @@ mod machine;
 mod macos;
 mod moves;
 mod owner;
+mod reset;
+mod settings;
+mod setup;
 mod vm;
 mod watch;
 mod writers;
 #[path = "../../../common/dns.rs"]
 mod dns;
+#[path = "../../../common/json_text.rs"]
+mod json_text;
 #[path = "../../../common/relay.rs"]
 mod relay;
 #[path = "../../../common/channel.rs"]
@@ -30,10 +37,12 @@ Usage: firdock <command>
 
   start         Start the VM and Docker Engine
   stop          Shut down cleanly
+  restart       Both, for settings that count from the next start
   status        Show whether it is running
   logs          Print the VM console log
-  setup         Create the `firdock` Docker context
-  setup-domains Print the commands that enable *.firdock.local
+  setup         Get this Mac ready: docker, your terminal, domains, login. --undo puts it all back
+  config        Show or change settings, also Docker's own (see `firdock config --help`)
+  reset         Delete all containers, images, volumes and machines
   ca            Print the local HTTPS CA certificate
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
@@ -131,8 +140,18 @@ fn ready(p: &Paths) -> bool {
     ask(p, "status").is_some_and(|s| s.starts_with("running"))
 }
 
+/// Whether it was running.
+fn stop(p: &Paths) -> bool {
+    let running = ask(p, "stop").is_some();
+    if running {
+        wait_for_exit(p);
+    }
+    running
+}
+
 fn start(p: &Paths) -> Result<(), String> {
     let begin = Instant::now();
+    setup::refresh(p);
     match ask(p, "status").as_deref().map(str::trim) {
         Some("asleep") => {
             ask(p, "wake").filter(|s| s.starts_with("running")).ok_or(format!("the VM didn't start. See {}", p.daemon_log))?;
@@ -167,6 +186,7 @@ fn start(p: &Paths) -> Result<(), String> {
     while begin.elapsed() < Duration::from_secs(120) {
         if ready(p) {
             println!("Started in {:.1}s. Socket: {}", begin.elapsed().as_secs_f32(), p.docker_sock);
+            config::notes(p);
             return Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
@@ -176,20 +196,6 @@ fn start(p: &Paths) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Err(format!("timed out waiting for the VM. See {} and {}", p.daemon_log, p.console_log))
-}
-
-fn setup(p: &Paths) -> Result<(), String> {
-    let host = format!("host=unix://{}", p.docker_sock);
-    let ok = Command::new("docker")
-        .args(["context", "create", channel::context(), "--description", channel::name(), "--docker", &host])
-        .status()
-        .map_err(|e| format!("docker client not found: {e}"))?;
-    if !ok.success() {
-        println!("Context may already exist. Check with: docker context ls");
-    }
-    println!("Use it with: docker --context {} ps", channel::context());
-    println!("Your current Docker context was not changed.");
-    Ok(())
 }
 
 fn exit_with(code: Result<i32, String>) -> Result<(), String> {
@@ -215,23 +221,21 @@ fn main() {
             Ok(())
         }
         Some("start") => start(&p),
-        Some("stop") => match ask(&p, "stop") {
-            Some(_) => {
-                wait_for_exit(&p);
-                println!("Stopped.");
-                Ok(())
-            }
-            None => {
-                println!("Not running.");
-                Ok(())
-            }
-        },
+        Some("stop") => {
+            println!("{}", if stop(&p) { "Stopped." } else { "Not running." });
+            Ok(())
+        }
+        Some("restart") => {
+            stop(&p);
+            start(&p)
+        }
         Some("status") => {
             match ask(&p, "status") {
                 Some(s) if s.trim() == "asleep" => println!("asleep (starts by itself when Docker or a machine is used)"),
                 Some(s) => print!("{s}"),
                 None => println!("stopped"),
             }
+            config::notes(&p);
             Ok(())
         }
         Some("logs") => std::fs::read_to_string(&p.console_log)
@@ -240,28 +244,19 @@ fn main() {
         Some("ca") => ask(&p, "ca")
             .map(|s| print!("{s}"))
             .ok_or_else(|| "Not running.".to_string()),
-        Some("setup") => setup(&p),
+        Some("setup") => setup::command(&p, &args[1..]),
+        Some("config") => config::command(&p, &args[1..]),
+        Some("reset") => reset::command(&p, &args[1..]),
         Some("import") => import::command(&p, &args[1..]),
         Some("machine") => machine::command(&p, &args[1..]),
         Some("shell") => exit_with(machine::shell(&p, &args[1..])),
         Some("run") => exit_with(machine::run(&p, &args[1..])),
         Some("push") => exit_with(machine::transfer(&p, &args[1..], true)),
         Some("pull") => exit_with(machine::transfer(&p, &args[1..], false)),
-        Some("setup-domains") => {
-            println!(
-                "Run these yourself. The first needs your password, the second asks to trust the CA.\n\n\
-                 sudo mkdir -p /etc/resolver\n\
-                 printf 'nameserver 127.0.0.1\\nport {port}\\n' | sudo tee /etc/resolver/{suffix}\n\
-                 firdock ca > {home}/ca.pem\n\
-                 security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db {home}/ca.pem",
-                port = channel::dns_port(),
-                home = p.home,
-                suffix = dns::SUFFIX
-            );
-            Ok(())
-        }
+        // What it was called before.
+        Some("setup-domains") => setup::command(&p, &["domains".into()]),
         Some("docker") => {
-            let e = Command::new("docker")
+            let e = Command::new(setup::docker_command().unwrap_or("docker".into()))
                 .env("DOCKER_HOST", format!("unix://{}", p.docker_sock))
                 .env_remove("DOCKER_CONTEXT")
                 .args(&args[1..])

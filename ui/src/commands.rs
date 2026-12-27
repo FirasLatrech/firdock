@@ -5,7 +5,7 @@ use gpui::*;
 actions!(
     firdock,
     [
-        About, CheckForUpdates, HideApp, HideOthers, ShowAll, Quit, OpenWindow, CloseWindow, Minimize, Zoom, FullScreen, NewMachine, ImportWork, Undo, Redo, Cut, Copy, Paste, SelectAll, Find,
+        About, CheckForUpdates, OpenSettings, HideApp, HideOthers, ShowAll, Quit, OpenWindow, CloseWindow, Minimize, Zoom, FullScreen, NewMachine, ImportWork, Undo, Redo, Cut, Copy, Paste, SelectAll, Find,
         Palette, Refresh, NextTab, PreviousTab, ToggleWrap, ToggleTimes, PreviousError, NextError, StartStop, Restart, OpenInBrowser, OpenShell, Delete
     ]
 );
@@ -20,6 +20,7 @@ fn bindings(cx: &App) -> Vec<KeyBinding> {
     let mapper = cx.keyboard_mapper().clone();
     let key = |keys: &str, action: Box<dyn Action>| KeyBinding::load(keys, action, None, true, None, mapper.as_ref()).expect("a shortcut that can't be read");
     let mut all = vec![
+        key("cmd-,", OpenSettings.boxed_clone()),
         key("cmd-h", HideApp.boxed_clone()),
         key("alt-cmd-h", HideOthers.boxed_clone()),
         key("cmd-q", Quit.boxed_clone()),
@@ -59,6 +60,8 @@ pub fn install(cx: &mut App) {
     })
     .detach();
     cx.on_action(|_: &Quit, cx| cx.quit());
+    // Once the window that heard the key can be reached again.
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(crate::open_settings));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -110,6 +113,8 @@ fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action(format!("About {app}"), About),
                 MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),

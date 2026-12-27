@@ -8,7 +8,7 @@ pub(super) fn ring(s: StyleRefinement) -> StyleRefinement {
 }
 
 /// Room for the ring, and a click that leaves the keyboard where it is, as buttons on the Mac do.
-fn ringed(d: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn ringed(d: Stateful<Div>) -> Stateful<Div> {
     d.border_1().border_color(white(0.)).focus_visible(ring).on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 

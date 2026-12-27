@@ -16,6 +16,7 @@ mod ports;
 mod queue;
 mod proxy;
 mod rosetta;
+mod settings;
 mod state;
 mod swarm;
 mod usage;
@@ -73,6 +74,8 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);
 static CONTAINERD_PID: AtomicI32 = AtomicI32::new(0);
 static DOCKER_WANTED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+/// Ours. Someone may name one of their own in Docker's settings, and go back on that later.
+static CONTAINERD_WANTED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 
 // Docker is the VM's biggest memory user, so it waits until someone actually uses it. Containers
 // that are meant to come back on their own are the exception.
@@ -137,7 +140,7 @@ async fn serve_public_sock() -> std::io::Result<()> {
     }
 }
 
-const DAEMON_JSON: &str = "/mnt/firdock/daemon.json";
+pub const DAEMON_JSON: &str = "/mnt/firdock/daemon.json";
 const RUN_DIR: &str = "/run/firdock";
 const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
 
@@ -149,18 +152,10 @@ fn engine_group() -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open("/sys/fs/cgroup/engine/cgroup.procs")
 }
 
-// Docker's settings as they are now.
-fn docker_settings() -> Option<late::Settings> {
-    let file = std::fs::read(DAEMON_JSON).or_else(|_| std::fs::read("/etc/docker/daemon.json")).unwrap_or_default();
-    late::Settings::parse(&file, DOCKER_SOCK)
-}
-
 // Asked each time dockerd starts, because someone may be correcting the settings that keep it from starting.
 fn dockerd_args() -> Vec<String> {
-    let Some(s) = docker_settings() else {
-        // This only makes it say what's wrong with them.
-        return ["--validate", "--config-file", DAEMON_JSON].map(String::from).to_vec();
-    };
+    settings::starting();
+    let s = settings::current();
     if !s.only_door {
         late::stop();
     }
@@ -179,6 +174,7 @@ fn dockerd_args() -> Vec<String> {
     }
     // Someone who names their own containerd gets it. Naming ours as well would stop dockerd starting.
     if !s.containerd {
+        CONTAINERD_WANTED.send_replace(true);
         args.extend(["--containerd", CONTAINERD_SOCK].map(String::from));
     }
     args
@@ -213,7 +209,9 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
             return;
         }
         eprintln!("agent: {name} exited, restarting");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !settings::restarting() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -224,25 +222,27 @@ async fn run_engine() {
         want_docker();
     }
     docker_started().await;
-    let settings = docker_settings();
+    let settings = settings::current();
     // Before containerd opens its databases.
-    if let Err(e) = late::start(settings.as_ref().is_some_and(|s| s.only_door)) {
+    if let Err(e) = late::start(settings.only_door) {
         eprintln!("agent: Docker waits for the disk at every step: {e}");
     }
-    if settings.is_some_and(|s| s.containerd) {
-        return supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
-    }
+    CONTAINERD_WANTED.send_replace(!settings.containerd);
+    let containerd = async {
+        let _ = CONTAINERD_WANTED.subscribe().wait_for(|w| *w).await;
+        supervise("containerd", Vec::new, &CONTAINERD_PID).await;
+    };
     let dockerd = async {
         // If its first connection fails, dockerd waits a full second before trying again.
         for _ in 0..DOCKER_WAIT_TRIES {
-            if UnixStream::connect(CONTAINERD_SOCK).await.is_ok() {
+            if settings.containerd || UnixStream::connect(CONTAINERD_SOCK).await.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
     };
-    tokio::join!(supervise("containerd", Vec::new, &CONTAINERD_PID), dockerd);
+    tokio::join!(containerd, dockerd);
 }
 
 async fn terminate(pid: &AtomicI32) {
@@ -252,11 +252,16 @@ async fn terminate(pid: &AtomicI32) {
     }
     unsafe { libc::kill(p, libc::SIGTERM) };
     for _ in 0..240 {
-        if pid.load(Ordering::SeqCst) == 0 {
+        // The next one may be running already.
+        if pid.load(Ordering::SeqCst) != p {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+pub async fn stop_docker() {
+    terminate(&DOCKERD_PID).await;
 }
 
 async fn shutdown() {
@@ -265,7 +270,7 @@ async fn shutdown() {
     rosetta::stop();
     let _ = tokio::time::timeout(STOP_MACHINES, machines::stop_all()).await;
     // Docker first: it still needs containerd to stop its containers.
-    terminate(&DOCKERD_PID).await;
+    stop_docker().await;
     terminate(&CONTAINERD_PID).await;
     unsafe {
         libc::sync();

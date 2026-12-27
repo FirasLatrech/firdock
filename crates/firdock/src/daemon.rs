@@ -1,6 +1,7 @@
 // Background daemon: boots the VM, then serves docker.sock, port forwards, DNS and control.
 use crate::lists::Lists;
 use crate::{dns, lend, localhost, relay};
+use crate::settings::Settings;
 use crate::vm::{self, Config, Vm};
 use crate::watch::{Batch, Watches};
 use crate::Paths;
@@ -30,15 +31,9 @@ const POLL_BOOT: Duration = Duration::from_millis(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_VM: Duration = Duration::from_secs(30);
 const MAX_OPEN_FILES: u64 = 65536;
-const DEFAULT_MAX_MEMORY_GIB: u64 = 8;
 // Memory the VM has touched only goes back to macOS when it stops, so an engine that has sat empty
-// this long does. The next request starts it again.
-const IDLE_SECS: u64 = 90;
+// for `idle_secs` does. The next request starts it again.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
-
-fn env_num(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
 
 // Returns whether the disk is new and has never been written, so the guest may format it.
 fn ensure_data_disk(path: &str, size_gib: u64) -> std::io::Result<bool> {
@@ -123,6 +118,9 @@ struct Engine {
     asleep: AtomicBool,
     vm_pid: std::sync::OnceLock<i32>,
     watches: Arc<Watches>,
+    /// What this VM was started with.
+    settings: std::sync::OnceLock<Value>,
+    idle_secs: watch::Sender<u64>,
 }
 
 impl Engine {
@@ -208,14 +206,18 @@ enum Rest {
     Restart,
 }
 
-// Returns when nothing has run or been asked for during `FIRDOCK_IDLE_SECS`. 0 means never.
-async fn idle_engine(vm: &Vm, guest: &Guest, activity: &Activity) -> Rest {
-    let patience = Duration::from_secs(env_num("FIRDOCK_IDLE_SECS", IDLE_SECS));
-    if patience.is_zero() {
-        std::future::pending().await
-    }
+// Returns when nothing has run or been asked for during `idle_secs`. 0 means never.
+async fn idle_engine(vm: &Vm, guest: &Guest, activity: &Activity, mut idle_secs: watch::Receiver<u64>) -> Rest {
     let mut since = Instant::now();
     loop {
+        let patience = Duration::from_secs(*idle_secs.borrow_and_update());
+        if patience.is_zero() {
+            if idle_secs.changed().await.is_err() {
+                std::future::pending().await
+            }
+            since = Instant::now();
+            continue;
+        }
         tokio::time::sleep(IDLE_CHECK).await;
         let g = guest.borrow().clone();
         let machine_running = g["machines"].as_array().into_iter().flatten().any(|m| m["state"] == "running");
@@ -709,6 +711,9 @@ fn overview(engine: &Engine, g: &Value) -> String {
         "asleep": engine.asleep.load(Ordering::SeqCst),
         "vm_pid": engine.vm_pid.get(),
         "docker": g["docker"] == true,
+        // Docker didn't start with the user's daemon.json, and runs without it.
+        "refused": g["refused"] == true,
+        "settings": engine.settings.get(),
         "machines": g["machines"],
         // The counters start over with each VM, so they only mean something together with it.
         "boot": g["boot"],
@@ -792,6 +797,11 @@ async fn serve_control(engine: Arc<Engine>, l: Arc<UnixListener>, guest: Guest, 
                 "status" => {
                     let _ = wr.write_all(format!("{}\n", engine.status()).as_bytes()).await;
                 }
+                // `firdock config` has changed something. The rest counts when the VM next starts.
+                "settings" => {
+                    engine.idle_secs.send_replace(Settings::load(&crate::channel::home()).number("idle_secs"));
+                    let _ = wr.write_all(b"ok\n").await;
+                }
                 "wake" => {
                     engine.ready().await;
                     let _ = wr.write_all(format!("{}\n", engine.status()).as_bytes()).await;
@@ -874,14 +884,6 @@ async fn watch_vm(vm: &Vm) {
     }
 }
 
-fn host_memory() -> u64 {
-    let mut bytes: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    let name = c"hw.memsize";
-    unsafe { libc::sysctlbyname(name.as_ptr(), (&mut bytes as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
-    bytes
-}
-
 fn raise_file_limit() {
     unsafe {
         let mut l: libc::rlimit = std::mem::zeroed();
@@ -913,13 +915,14 @@ pub async fn run(p: Paths) -> Result<(), String> {
             return Err(format!("missing VM image file {f}. Reinstall the app, or run scripts/build-image.sh for a development build."));
         }
     }
-    let format_data = ensure_data_disk(&p.data, env_num("FIRDOCK_DISK_GIB", 128)).map_err(e)?;
+    let mut settings = Settings::load(&p.home);
+    let format_data = ensure_data_disk(&p.data, settings.number("disk_gib")).map_err(e)?;
 
     let (control, docker) = listeners(&p).map_err(e)?;
     let asleep = std::env::var_os(ASLEEP).is_some();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     let watches = Arc::new(Watches::new(&format!("{}/run/markers", p.home), tell));
-    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches });
+    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches, settings: Default::default(), idle_secs: watch::Sender::new(0) });
     let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
     let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
     let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.machines().await, "boot": 0})));
@@ -941,21 +944,21 @@ pub async fn run(p: Paths) -> Result<(), String> {
             return Ok(());
         }
         engine.asleep.store(false, Ordering::SeqCst);
+        settings = Settings::load(&p.home);
     }
 
     let mut lender = lend::start();
-    let memory = env_num("FIRDOCK_MEMORY_GIB", DEFAULT_MAX_MEMORY_GIB.min(host_memory() / (2 << 30)).max(1)) << 30;
-    let cfg = Config {
+    let mut cfg = Config {
         kernel: p.kernel.clone(),
         rootfs: p.rootfs.clone(),
         data: p.data.clone(),
         config_dir: p.config_dir.clone(),
         console_log: p.console_log.clone(),
         mac: load_mac(&p.mac_file).map_err(e)?,
-        cpus: env_num("FIRDOCK_CPUS", std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4)) as usize,
-        memory,
+        cpus: 0,
+        memory: 0,
         format_data,
-        fast_disk: std::env::var("FIRDOCK_DISK_SYNC").is_ok_and(|v| v == "fsync"),
+        fast_disk: false,
         docker: engine.docker_wanted.load(Ordering::SeqCst),
         docker_sock: p.docker_sock.clone(),
         proxies: lender.proxies(),
@@ -965,15 +968,24 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let mut tries = 0;
     let begin = Instant::now();
     let vm = loop {
+        (cfg.cpus, cfg.memory, cfg.fast_disk) = (settings.number("cpus") as usize, settings.number("memory_gib") << 30, settings.is("disk_sync", "fsync"));
         match Vm::start(&cfg).await {
             Ok(vm) => break vm,
             Err(e) if tries < 20 && e.contains("storage device attachment is invalid") => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            // Whatever is wrong with them, the VM comes first.
+            Err(e) if !settings.is_default() => {
+                eprintln!("the VM doesn't start with these settings, so it gets the defaults: {e}");
+                settings.fall_back(&e);
+            }
             Err(e) => return Err(e),
         }
     };
+    settings.problems.iter().for_each(|p| eprintln!("settings: {p}"));
+    let _ = engine.settings.set(settings.of_vm());
+    engine.idle_secs.send_replace(settings.number("idle_secs"));
     eprintln!("VM started in {} ms", begin.elapsed().as_millis());
     let booting = Instant::now();
 
@@ -1027,7 +1039,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let failed = format!("the VM stopped unexpectedly. See {}", p.console_log);
     let result = loop {
         let rest = tokio::select! {
-            r = idle_engine(&vm, &guest, &activity) => r,
+            r = idle_engine(&vm, &guest, &activity, engine.idle_secs.subscribe()) => r,
             _ = &mut serving => break Ok(()),
             _ = watch_vm(&vm) => break Err(failed),
             _ = term.recv() => break Ok(()),

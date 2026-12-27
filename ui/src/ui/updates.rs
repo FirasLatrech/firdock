@@ -8,7 +8,8 @@ impl Root {
             return;
         }
         cx.spawn(async move |this, cx| loop {
-            if this.update(cx, |t, cx| t.check_updates(false, cx)).is_err() {
+            let wanted = cx.background_spawn(async { crate::setup::config().is_ok_and(|c| c.is("check_updates", &json!(true))) }).await;
+            if this.update(cx, |t, cx| if wanted { t.check_updates(false, cx) }).is_err() {
                 return;
             }
             cx.background_executor().timer(update::EVERY).await;

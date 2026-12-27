@@ -69,6 +69,7 @@ impl Root {
             Section::Networks => self.network_rows(),
             Section::Builds => self.build_rows(),
             Section::Activity => self.activity.rows(),
+            Section::Settings => Vec::new(),
         }
     }
 
@@ -85,6 +86,7 @@ impl Root {
             Section::Networks => self.networks.selected.clone().map(Row::Network),
             Section::Builds => self.builds.selected.clone().map(Row::Build),
             Section::Activity => self.activity.picked.clone(),
+            Section::Settings => None,
         }
     }
 

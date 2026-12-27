@@ -2,7 +2,7 @@
 use crate::commands;
 use crate::data::{self, Container, FileEntry, Image, ImportItem, ImportSource, Machine, Volume};
 use crate::explain::explain;
-use crate::input::TextInput;
+use crate::input::{code::CodeField, TextInput};
 use crate::lines::Lines;
 use crate::memory::Memory;
 use crate::menu;
@@ -23,6 +23,7 @@ use std::time::Duration;
 mod activity;
 mod builds;
 mod containers;
+mod controls;
 mod files;
 mod images;
 mod importing;
@@ -35,9 +36,11 @@ mod parts;
 mod picking;
 mod resources;
 mod rows;
+mod settings;
 mod sidebar;
 mod updates;
 mod volumes;
+mod welcome;
 use log_view::{LogEvent, LogView};
 use parts::*;
 use rows::Row;
@@ -66,10 +69,11 @@ enum Section {
     Builds,
     Machines,
     Activity,
+    Settings,
 }
 
 /// The sections in the order of the sidebar, which is also the order of their keys, ⌘1 to ⌘9.
-const SECTIONS: [(Section, &str, &str); 7] = [
+const SECTIONS: [(Section, &str, &str); 8] = [
     (Section::Containers, "box", "Containers"),
     (Section::Images, "layers", "Images"),
     (Section::Volumes, "drive", "Volumes"),
@@ -77,6 +81,7 @@ const SECTIONS: [(Section, &str, &str); 7] = [
     (Section::Builds, "hammer", "Builds"),
     (Section::Machines, "monitor", "Machines"),
     (Section::Activity, "activity", "Activity"),
+    (Section::Settings, "settings", "Settings"),
 ];
 
 /// For the menu bar.
@@ -271,6 +276,8 @@ pub struct Root {
     builds: builds::Builds,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
+    setup: settings::State,
+    welcome: Option<welcome::Welcome>,
 }
 
 /// Tells both each time something in the VM changed, or the engine came or went.
@@ -340,7 +347,7 @@ impl Root {
         let (tx, status) = unbounded();
         watch_events(tx, refresh.clone());
         let selected = |i: usize| memory.selected.get(i).cloned().flatten();
-        let this = Root {
+        let mut this = Root {
             focus,
             nav_focus: cx.focus_handle().tab_stop(true),
             list_focus,
@@ -402,7 +409,13 @@ impl Root {
             resources: false,
             resources_gen: 0,
             container_mem: Vec::new(),
+            setup: settings::State::new(cx),
+            welcome: None,
         };
+        cx.observe_window_activation(window, |t, window, cx| t.window_activated(window, cx)).detach();
+        if crate::setup::first_time() {
+            this.open_welcome(cx);
+        }
         this.watch_status(status, cx);
         this.watch_updates(cx);
         this.watch_docker(lists, cx);
@@ -803,6 +816,9 @@ impl Root {
     }
 
     fn render_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.section == Section::Settings {
+            return self.render_settings(cx);
+        }
         if self.engine != Engine::Running {
             return div().into_any_element();
         }
@@ -834,6 +850,7 @@ impl Root {
                 None => nothing("hammer", "Select a build to see its steps, its log and what went wrong."),
             },
             Section::Activity => div().into_any_element(),
+            Section::Settings => div().into_any_element(),
         }
     }
 
@@ -1131,15 +1148,18 @@ impl Render for Root {
         self.follow_dialogs(window, cx);
         let room = f32::from(window.viewport_size().width) - sidebar_width(window) - PAGE_WIDTH;
         let list_width = self.list_width.min(room.max(LIST_LEAST));
-        self.page_width = room + PAGE_WIDTH - list_width;
+        // Settings have no list, and take its place as well.
+        let with_list = self.section != Section::Settings;
+        self.page_width = room + PAGE_WIDTH - if with_list { list_width } else { 0. };
         let sidebar = self.render_sidebar(window, cx);
         self.leave_builds();
         // What uses the CPU takes the whole page. Until there is an engine, it's like the others.
-        let pages = if self.section == Section::Activity && self.engine == Engine::Running {
+        let pages: Vec<AnyElement> = if self.section == Section::Activity && self.engine == Engine::Running {
             vec![self.render_activity(window, cx)]
         } else {
-            let list = self.render_list_pane(list_width, window, cx).into_any_element();
-            vec![list, div().flex().flex_col().flex_1().min_w_0().h_full().child(self.render_detail(window, cx)).into_any_element()]
+            let list = with_list.then(|| self.render_list_pane(list_width, window, cx).into_any_element());
+            let detail = div().flex().flex_col().flex_1().min_w_0().h_full().child(self.render_detail(window, cx)).into_any_element();
+            list.into_iter().chain([detail]).collect()
         };
         if !self.shows_logs() {
             self.logs.update(cx, |l, _| l.pause());
@@ -1147,6 +1167,8 @@ impl Render for Root {
         let confirm = self.render_confirm(cx);
         let sheet = self.render_sheet(window, cx).or_else(|| self.render_network_sheet(window, cx));
         let import = self.render_import(window, cx);
+        let welcome = self.render_welcome(window, cx);
+        let question = self.settings_question(window, cx);
         let details = self.render_details(window, cx);
         let palette = self.render_palette(window, cx);
         let resources = self.render_resources(window, cx);
@@ -1169,6 +1191,8 @@ impl Render for Root {
             .children(confirm)
             .children(sheet)
             .children(import)
+            .children(welcome)
+            .children(question)
             .children(details)
             .children(palette)
             .children(pull)

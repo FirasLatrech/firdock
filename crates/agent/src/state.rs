@@ -249,6 +249,7 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
     loop {
         // Subscribing before the full list means a change in between can't be missed.
         if let Some(mut events) = subscribe().await {
+            crate::settings::serving();
             crate::door::forget();
             let mut change = Change::all();
             while apply(&change).await {
@@ -294,6 +295,7 @@ fn snapshot() -> String {
     json!({
         "docker": docker_wanted(),
         "ip": crate::ports::address().map(|ip| ip.to_string()),
+        "refused": crate::settings::refused(),
         "containers": containers,
         "mac": mac,
         "changes": d.changes,

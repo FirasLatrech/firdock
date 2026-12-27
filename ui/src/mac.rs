@@ -36,6 +36,10 @@ pub fn downloads() -> PathBuf {
 #[cfg(not(feature = "drive"))]
 mod real {
     use super::*;
+    use objc::runtime::{Object, BOOL, NO, YES};
+    use objc::{class, msg_send, sel, sel_impl};
+
+    type Id = *mut Object;
 
     // `open` takes a moment, which the window shouldn't wait for.
     pub fn run(args: Vec<String>) {
@@ -52,6 +56,62 @@ mod real {
     pub fn choose_new(name: &str, cx: &App) -> impl Future<Output = Option<PathBuf>> + 'static {
         let answer = cx.prompt_for_new_path(&downloads(), Some(name));
         async move { answer.await.ok()?.ok()? }
+    }
+
+    #[link(name = "ServiceManagement", kind = "framework")]
+    extern "C" {}
+
+    pub fn login_item(change: Option<bool>) -> Result<&'static str, String> {
+        // SMAppServiceStatus
+        const ENABLED: isize = 1;
+        const REQUIRES_APPROVAL: isize = 2;
+        unsafe {
+            let service: Id = msg_send![class!(SMAppService), mainAppService];
+            let mut error: Id = std::ptr::null_mut();
+            let done: BOOL = match change {
+                Some(true) => msg_send![service, registerAndReturnError: &mut error],
+                Some(false) => msg_send![service, unregisterAndReturnError: &mut error],
+                None => YES,
+            };
+            let status: isize = msg_send![service, status];
+            let state = match status {
+                ENABLED => "on",
+                REQUIRES_APPROVAL => "blocked",
+                _ => "off",
+            };
+            // It also complains when there's nothing to change.
+            if done == NO && change != Some(state == "on") && state != "blocked" {
+                let says: Id = msg_send![error, localizedDescription];
+                let text: *const std::os::raw::c_char = msg_send![says, UTF8String];
+                return Err(if text.is_null() { "macOS doesn't say why".into() } else { std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned() });
+            }
+            Ok(state)
+        }
+    }
+
+    /// Whether macOS opened the app because the user logged in. It only says so while the app finishes launching.
+    pub fn opened_at_login() -> bool {
+        const OPEN: u32 = u32::from_be_bytes(*b"oapp");
+        const WHY: u32 = u32::from_be_bytes(*b"prdt");
+        const LOGIN: u32 = u32::from_be_bytes(*b"lgit");
+        unsafe {
+            let events: Id = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+            let event: Id = msg_send![events, currentAppleEvent];
+            // Objective-C answers 0 for what isn't there.
+            let what: u32 = msg_send![event, eventID];
+            let why: Id = msg_send![event, paramDescriptorForKeyword: WHY];
+            let why: u32 = msg_send![why, enumCodeValue];
+            what == OPEN && why == LOGIN
+        }
+    }
+
+    /// The user has asked macOS for less motion.
+    pub fn calm() -> bool {
+        unsafe {
+            let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let calm: BOOL = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+            calm != NO
+        }
     }
 }
 
@@ -75,6 +135,19 @@ mod real {
         async move { answer }
     }
 
+    /// A test never changes what starts on this Mac: `firdock setup` asks its throwaway Mac instead.
+    pub fn login_item(_: Option<bool>) -> Result<&'static str, String> {
+        Err("a test build has no login item".into())
+    }
+
+    pub fn opened_at_login() -> bool {
+        false
+    }
+
+    pub fn calm() -> bool {
+        true
+    }
+
     pub fn choose_new(name: &str, _: &App) -> impl Future<Output = Option<PathBuf>> + 'static {
         // A folder stands for "this name, in here", as if only the place was picked.
         let answer = ANSWERS.lock().unwrap().pop_front().and_then(|a| a.into_iter().next()).map(|p| if p.is_dir() { p.join(name) } else { p });
@@ -83,3 +156,23 @@ mod real {
 }
 
 pub use real::*;
+
+/// Whether the app starts when the user logs in, after `on` or `off` has changed that. "blocked" is when it was
+/// turned off in System Settings, where only the user can turn it on again. For `firdock setup login`.
+pub fn login_command(what: Option<&str>) -> i32 {
+    let change = match what {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    match login_item(change) {
+        Ok(state) => {
+            println!("{state}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}

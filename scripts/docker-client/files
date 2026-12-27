@@ -1,0 +1,5 @@
+# What scripts/docker-client.sh fetches: name, version, SHA-256 and address, all for Apple Silicon.
+# The sums are the ones Docker publishes next to the files. To update one, look up all three together.
+docker          29.10.2  d014808f55a299eb8f61c8c13c47fc673bf8092a92ff87c48b33dc975fe895f6  https://download.docker.com/mac/static/stable/aarch64/docker-29.10.2.tgz
+docker-compose  5.8.1    775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81  https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-darwin-aarch64
+docker-buildx   0.39.1   7a7f10602f0826d36b046e8db012b4cbfaa4ba56f9d2a5d374fe5bb7ae864fc4  https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.darwin-arm64

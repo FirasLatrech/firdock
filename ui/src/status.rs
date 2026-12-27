@@ -235,7 +235,8 @@ fn menu(s: &State) -> Vec<Item> {
     }
     m.push(Item::Line);
     m.push(if s.running { row(&format!("Stop {}", crate::channel::name()), "stop.fill", "stop") } else { row(&format!("Start {}", crate::channel::name()), "play.fill", "start") });
-    m.extend([Item::Line, Item::Row { title: "Quit".into(), symbol: "xmark", act: Some("quit".into()), key: "q" }]);
+    m.extend([Item::Line, Item::Row { title: "Settings…".into(), symbol: "gearshape", act: Some("settings".into()), key: "," }]);
+    m.extend([Item::Row { title: "Quit".into(), symbol: "xmark", act: Some("quit".into()), key: "q" }]);
     m
 }
 
@@ -401,6 +402,12 @@ pub fn install(cx: &mut App) {
                         }
                     });
                 }
+                "settings" => {
+                    let _ = cx.update(|cx| {
+                        crate::open_settings(cx);
+                        cx.activate(true);
+                    });
+                }
                 "quit" => {
                     let _ = cx.update(|cx| cx.quit());
                 }
@@ -550,9 +557,9 @@ mod tests {
     #[::core::prelude::v1::test]
     fn the_menu_says_how_it_is_and_what_can_be_done() {
         let mut s = State::default();
-        assert_eq!(titles(&menu(&s)), ["Stopped", "-", "Open Firdock Dev", "-", "Start Firdock Dev", "-", "Quit"]);
+        assert_eq!(titles(&menu(&s)), ["Stopped", "-", "Open Firdock Dev", "-", "Start Firdock Dev", "-", "Settings…", "Quit"]);
         s = State { running: true, containers: vec![container("db", Some("shop"), "Up 5 minutes (unhealthy)"), container("web", None, "Up 2 hours"), container("old", None, "Exited (0)")], ..Default::default() };
-        assert_eq!(titles(&menu(&s)), ["2 running, 1 unhealthy", "-", "Open Firdock Dev", "-", "Containers", "shop", "web", "old", "-", "Stop Firdock Dev", "-", "Quit"]);
+        assert_eq!(titles(&menu(&s)), ["2 running, 1 unhealthy", "-", "Open Firdock Dev", "-", "Containers", "shop", "web", "old", "-", "Stop Firdock Dev", "-", "Settings…", "Quit"]);
         let Item::Menu { symbol, items, .. } = &menu(&s)[5] else { panic!() };
         assert_eq!((*symbol, titles(items)), ("exclamationmark.triangle.fill", vec!["db", "-", "Stop All"]));
         s.asleep = true;

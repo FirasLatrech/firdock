@@ -1241,6 +1241,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn activate(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let window = self.0.lock().native_window;
         let executor = self.0.lock().executor.clone();
         executor
@@ -1366,6 +1370,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn minimize(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let window = self.0.lock().native_window;
         unsafe {
             window.miniaturize_(nil);
@@ -1373,6 +1381,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn zoom(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let this = self.0.lock();
         let window = this.native_window;
         this.executor
@@ -1385,6 +1397,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn toggle_fullscreen(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let this = self.0.lock();
         let window = this.native_window;
         this.executor

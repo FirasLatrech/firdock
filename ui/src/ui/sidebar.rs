@@ -45,6 +45,7 @@ impl Root {
             Section::Networks => self.networks.own(),
             Section::Builds | Section::Activity => 0,
             Section::Machines => machines_on,
+            Section::Settings => 0,
         };
         let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, cx).into_any_element()).collect();
         div()

@@ -6,7 +6,8 @@ use crate::commands::*;
 impl Root {
     /// Whether something lies over the window that has to be answered or closed first.
     pub(super) fn dialog(&self) -> bool {
-        self.confirm.is_some() || self.sheet.is_some() || self.import.is_some() || self.details.is_some() || self.palette.is_some() || self.networks.asks()
+        let mine = self.confirm.is_some() || self.sheet.is_some() || self.import.is_some() || self.details.is_some() || self.palette.is_some();
+        mine || self.networks.asks() || self.welcome.is_some() || self.setup.question.is_some()
     }
 
     /// Gives a dialog the keyboard as it opens, and gives it back when it has closed.
@@ -19,8 +20,11 @@ impl Root {
         if open {
             self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus);
             // The other ones have a field that takes it.
-            if self.confirm.is_some() || self.import.is_some() || self.networks.picks() {
+            if self.confirm.is_some() || self.import.is_some() || self.networks.picks() || self.welcome.is_some() || self.setup.question.is_some() {
                 window.focus(&self.dialog_focus);
+            }
+            if let Some(field) = self.setup.field(cx) {
+                window.focus(&field);
             }
         } else {
             window.focus(self.before_dialog.take().as_ref().unwrap_or(&self.list_focus));
@@ -29,7 +33,9 @@ impl Root {
 
     /// Closes what lies on top. Escape does this, and on the bare window it goes back to the list.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() || self.networks.close() {
+        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() || self.networks.close() || self.setup.question.take().is_some() {
+        } else if self.welcome.is_some() {
+            self.leave_welcome(cx);
         } else if self.import.as_ref().is_some_and(|i| !i.running) {
             self.import = None;
         } else if self.import.is_some() {
@@ -72,6 +78,7 @@ impl Root {
     pub(super) fn open_section(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
             self.section = section;
+            self.setup.looked = false;
             self.search_input.update(cx, |i, cx| i.clear(cx));
             self.list_scroll = UniformListScrollHandle::new();
             self.keep_tab();
@@ -113,7 +120,7 @@ impl Root {
             (Section::Volumes, _) => &[(Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Machines, _) => &[(Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Builds, _) => &[(Tab::Steps, "Steps"), (Tab::Logs, "Log"), (Tab::Info, "Info")],
-            (Section::Images | Section::Networks | Section::Activity, _) => &[],
+            (Section::Images | Section::Networks | Section::Activity | Section::Settings, _) => &[],
         }
     }
 
@@ -256,6 +263,7 @@ impl Root {
             return window;
         }
         let on = self.engine == Engine::Running;
+        let has_list = self.section != Section::Settings;
         let runs = self.current_runs().filter(|_| on);
         let shell = runs == Some(true) && self.tabs().iter().any(|t| t.0 == Tab::Terminal);
         let logs = self.shows_logs();
@@ -263,8 +271,9 @@ impl Root {
             .on_action(cx.listener(|t, s: &ShowSection, window, cx| t.go_to_section(s.0, window, cx)))
             .on_action(cx.listener(|t, _: &Palette, window, cx| t.open_palette(window, cx)))
             .when(update::running_app().is_some(), |d| d.on_action(cx.listener(|t, _: &CheckForUpdates, _, cx| t.check_updates(true, cx))))
+            .when(on && has_list, |d| d.on_action(cx.listener(Self::find)))
             .when(on, |d| {
-                d.on_action(cx.listener(Self::find)).on_action(cx.listener(Self::refresh_all)).on_action(cx.listener(|t, _: &ImportWork, _, cx| t.open_import(cx))).on_action(cx.listener(|t, _: &NewMachine, window, cx| {
+                d.on_action(cx.listener(Self::refresh_all)).on_action(cx.listener(|t, _: &ImportWork, _, cx| t.open_import(cx))).on_action(cx.listener(|t, _: &NewMachine, window, cx| {
                     t.open_section(Section::Machines, cx);
                     if t.creating.is_none() {
                         t.open_sheet(window, cx);
