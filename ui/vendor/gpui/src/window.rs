@@ -888,6 +888,8 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// Firdock patch: the focus got where it is with Tab, so whoever looks for it is using the keyboard.
+    focus_visible: bool,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
@@ -1274,6 +1276,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            focus_visible: false,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
@@ -1440,6 +1443,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
+            self.set_focus_visible(true);
             self.focus(&handle)
         }
     }
@@ -1451,8 +1455,27 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
+            self.set_focus_visible(true);
             self.focus(&handle)
         }
+    }
+
+    /// Firdock patch: whether to show where the focus is, which only helps who uses the keyboard.
+    pub fn is_focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    fn set_focus_visible(&mut self, visible: bool) {
+        if self.focus_visible != visible {
+            self.focus_visible = visible;
+            self.refresh();
+        }
+    }
+
+    /// Firdock patch: to be called while painting a dialog, before what's in it: Tab stays within that.
+    pub fn begin_modal(&mut self) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.tab_stops.begin_modal();
     }
 
     /// Accessor for the text system.
@@ -1744,7 +1767,8 @@ impl Window {
 
     /// Returns whether this window is focused by the operating system (receiving key events).
     pub fn is_window_active(&self) -> bool {
-        self.active.get()
+        // Firdock patch: a script sees the window as if it was in front.
+        cfg!(feature = "drive") || self.active.get()
     }
 
     /// Returns whether this window is considered to be the window
@@ -1758,7 +1782,7 @@ impl Window {
         )) {
             self.hovered.get()
         } else {
-            self.is_window_active()
+            self.active.get()
         }
     }
 
@@ -1951,7 +1975,7 @@ impl Window {
         }
         self.draw_roots(cx);
         self.dirty_views.clear();
-        self.next_frame.window_active = self.active.get();
+        self.next_frame.window_active = self.is_window_active();
 
         // Register requested input handler with the platform window.
         if let Some(input_handler) = self.next_frame.input_handlers.pop() {
@@ -2022,7 +2046,7 @@ impl Window {
 
     /// Notes a painted text, unless it's scrolled or cut out of sight.
     #[cfg(feature = "drive")]
-    pub(crate) fn note_text(&mut self, text: &str, bounds: Bounds<Pixels>) {
+    pub fn note_text(&mut self, text: &str, bounds: Bounds<Pixels>) {
         let seen = bounds.intersect(&self.content_mask().bounds);
         if seen.size.width > px(1.) && seen.size.height > px(1.) {
             self.painted_text.push((text.to_string(), seen));
@@ -3657,6 +3681,7 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                self.set_focus_visible(false);
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {

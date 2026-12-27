@@ -1,18 +1,56 @@
-//! Small pieces every screen is made of: colors, icons, buttons, cards.
+//! Small pieces every screen is made of: icons, buttons, fields, cards. The colours are in `theme.rs`.
 use super::*;
+pub(super) use crate::theme::*;
 
-// Firkit's dark palette.
-pub(super) fn bg() -> Rgba { rgb(0x16161a) }
-pub(super) fn surface(a: f32) -> Hsla { Hsla::from(rgb(0x17171c)).opacity(a) }
-pub(super) fn card() -> Rgba { rgb(0x1e1e24) }
-pub(super) fn border() -> Rgba { rgb(0x26262c) }
-pub(super) fn text() -> Rgba { rgb(0xe6e6ea) }
-pub(super) fn muted() -> Rgba { rgb(0x8b8b96) }
-pub(super) fn faint() -> Rgba { rgb(0x55555f) }
-pub(super) fn accent() -> Rgba { rgb(0xd97757) }
-pub(super) fn green() -> Rgba { rgb(0x8fd18a) }
-pub(super) fn red() -> Rgba { rgb(0xf2777a) }
-pub(super) fn white(a: f32) -> Hsla { hsla(0., 0., 1., a) }
+/// Shows where the keyboard is, once Tab has been used. The element needs a border of its own, see `ringed`.
+pub(super) fn ring(s: StyleRefinement) -> StyleRefinement {
+    s.border_color(accent())
+}
+
+/// Room for the ring, and a click that leaves the keyboard where it is, as buttons on the Mac do.
+fn ringed(d: Stateful<Div>) -> Stateful<Div> {
+    d.border_1().border_color(white(0.)).focus_visible(ring).on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+}
+
+/// Whether Tab also stops at icon buttons, as set in macOS under Keyboard > Keyboard navigation. Without it,
+/// Tab goes from one area to the next, and every button has a key or a menu item.
+fn tab_everywhere() -> bool {
+    use objc::{class, msg_send, sel, sel_impl};
+    if cfg!(any(test, feature = "drive")) {
+        return false;
+    }
+    unsafe {
+        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
+        let on: objc::runtime::BOOL = msg_send![app, isFullKeyboardAccessEnabled];
+        on != objc::runtime::NO
+    }
+}
+
+/// A text field in its box. `wrong` says under it why what's in it can't be taken, and turns the box red.
+pub(super) fn field(input: &Entity<TextInput>, wrong: Option<&str>, window: &Window, cx: &App) -> Div {
+    let focus = input.read(cx).focus.clone();
+    let edge = if wrong.is_some() { red().into() } else if focus.is_focused(window) { accent().into() } else { white(0.1) };
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(("field", input.entity_id()))
+                .flex()
+                .items_center()
+                .h(px(30.))
+                .px_2()
+                .rounded_md()
+                .bg(white(0.04))
+                .border_1()
+                .border_color(edge)
+                .text_sm()
+                .cursor(CursorStyle::IBeam)
+                .child(input.clone())
+                .on_click(move |_, window, _| window.focus(&focus)),
+        )
+        .children(wrong.filter(|w| !w.is_empty()).map(|w| div().mt_1().text_xs().text_color(red()).child(w.to_string())))
+}
 
 pub(super) fn icon(name: &str, size: f32) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none()
@@ -47,8 +85,9 @@ pub(super) fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut A
 pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, label: impl Into<SharedString>) -> Stateful<Div> {
     let id: SharedString = id.into();
     let group = SharedString::from(format!("ib-{id}"));
-    div()
-        .id(id)
+    ringed(div().id(id))
+        .focusable()
+        .tab_stop(tab_everywhere())
         .group(group.clone())
         .flex()
         .flex_none()
@@ -57,23 +96,26 @@ pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, la
         .size(px(size + 12.))
         .rounded_md()
         .hover(|s| s.bg(white(0.08)))
+        .active(|s| s.bg(white(0.14)))
         .tooltip(tip(label))
         .child(icon(name, size).text_color(muted()).group_hover(group, |s| s.text_color(text())))
 }
 
 pub(super) fn button(id: impl Into<SharedString>, label: &str, primary: bool) -> Stateful<Div> {
     let id: SharedString = id.into();
-    div()
-        .id(id)
+    ringed(div().id(id))
+        .focusable()
+        .tab_stop(true)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .h(px(30.))
         .px_3()
         .rounded_lg()
         .text_sm()
-        .when(primary, |d| d.bg(accent()).text_color(rgb(0x16161a)).hover(|s| s.opacity(0.88)))
-        .when(!primary, |d| d.bg(white(0.06)).text_color(text()).hover(|s| s.bg(white(0.1))))
+        .when(primary, |d| d.bg(accent()).text_color(on_accent()).hover(|s| s.opacity(0.88)).active(|s| s.opacity(0.75)).focus_visible(|s| s.border_color(text())))
+        .when(!primary, |d| d.bg(white(0.06)).text_color(text()).hover(|s| s.bg(white(0.1))).active(|s| s.bg(white(0.15))))
         .child(label.to_string())
 }
 
@@ -231,8 +273,9 @@ pub(super) fn no_matches() -> Div {
 }
 
 pub(super) fn overlay() -> Stateful<Div> {
-    // Occluding keeps clicks from reaching the rows underneath.
-    div().id("overlay").absolute().inset_0().flex().items_center().justify_center().bg(hsla(0., 0., 0., 0.45)).occlude()
+    // Occluding keeps clicks from reaching the rows underneath, and Tab stays within what comes next.
+    let trap = canvas(|_, _, _| {}, |_, _, window, _| window.begin_modal()).absolute();
+    div().id("overlay").absolute().inset_0().flex().items_center().justify_center().bg(hsla(0., 0., 0., 0.45)).occlude().child(trap)
 }
 
 pub(super) fn modal_card(width: f32) -> Stateful<Div> {
