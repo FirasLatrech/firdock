@@ -78,7 +78,7 @@ check "a Linux machine uses it too" "e2e-mine" "$D" run -m e2e-mac ssh-add -l </
 echo "== certificates"
 docker network create --subnet 172.30.7.0/24 $NET >/dev/null
 docker run -d --name e2e-registry --network $NET --ip ${REG%:*} -p 127.0.0.1:$PORT:5000 -v "$M:/m:ro" -e REGISTRY_HTTP_TLS_CERTIFICATE=/m/server.pem -e REGISTRY_HTTP_TLS_KEY=/m/server.key registry:2 >/dev/null
-docker run -d --name e2e-stays alpine:3.23 sleep 9999 >/dev/null; stays="$(docker inspect -f '{{.State.StartedAt}}' e2e-stays)"
+docker run -d --name e2e-stays --stop-signal KILL alpine:3.23 sleep 9999 >/dev/null; stays="$(docker inspect -f '{{.State.StartedAt}}' e2e-stays)"
 for _ in $(seq 50); do curl -s -k -o /dev/null "https://127.0.0.1:$PORT/v2/" && break; sleep 0.1; done
 docker tag alpine:3.23 $REG/app:1
 login() { curl -s -X POST -H 'Content-Type: application/json' -d "{\"username\":\"me\",\"password\":\"secret\",\"serveraddress\":\"$1\"}" --unix-socket "$H/run/docker.sock" http://d/auth; }
