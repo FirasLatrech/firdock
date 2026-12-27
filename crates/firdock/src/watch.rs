@@ -468,8 +468,10 @@ impl Watcher {
             }
             // While a folder was elsewhere, nobody watched what's in it.
             lost |= flags[path] & RENAMED != 0 && flags[path] & IS_DIR != 0;
-            for op in self.seen.look(path, flags[path]).chars() {
-                lines.extend(guests.iter().map(|g| format!("{op}\t{g}")));
+            let (ops, now) = self.seen.look(path, flags[path]);
+            for op in ops.chars() {
+                let now = if op == 'D' { "" } else { &now };
+                lines.extend(guests.iter().map(|g| format!("{op}{now}\t{g}")));
             }
         }
         if !lines.is_empty() {
@@ -514,6 +516,16 @@ struct Look {
     mode: u32,
 }
 
+impl Look {
+    /// For the guest to compare with what it has cached, which can be as new as the change already: above all
+    /// when a container made it. Else it would forget all it has just done itself. `=` says that the name still
+    /// stands for the same file as before, `~` that it may not.
+    fn told(&self, same: bool) -> String {
+        let nanos = |(s, n): (i64, i64)| s.wrapping_mul(1_000_000_000).wrapping_add(n);
+        format!("{}{:x},{:x},{:x},{:x}", if same { '=' } else { '~' }, self.mode, self.size, nanos(self.modified), nanos(self.changed))
+    }
+}
+
 /// Every path looked at since watching began. macOS only says that something about a path changed, and
 /// repeats what happened to it earlier, so what it was tells what's new.
 struct Seen {
@@ -533,7 +545,8 @@ impl Seen {
         }
     }
 
-    fn look(&mut self, path: &str, flags: u32) -> &'static str {
+    /// What to tell the guest about a changed path, and how it looks now, if it's there.
+    fn look(&mut self, path: &str, flags: u32) -> (&'static str, String) {
         let meta = std::fs::symlink_metadata(path).ok();
         let new = meta.as_ref().is_some_and(|m| m.created().is_ok_and(|t| t >= self.since));
         let now = meta.map(|m| Look {
@@ -553,7 +566,10 @@ impl Seen {
             }
             None => self.paths.remove(path),
         };
-        ops(was, now, new || flags & (CREATED | RENAMED) != 0, flags & (REMOVED | RENAMED) != 0, flags & (INODE_CHANGED | OWNER_CHANGED) != 0)
+        // What didn't come from macOS's events has no flags, so it isn't known if there was a rename as well.
+        let same = flags != 0 && flags & (REMOVED | RENAMED) == 0 && was.is_none_or(|w| now.is_some_and(|n| w.inode == n.inode));
+        let told = now.map(|n| n.told(same)).unwrap_or_default();
+        (ops(was, now, new || flags & (CREATED | RENAMED) != 0, flags & (REMOVED | RENAMED) != 0, flags & (INODE_CHANGED | OWNER_CHANGED) != 0), told)
     }
 }
 
@@ -858,9 +874,10 @@ mod tests {
             }
         }
 
-        /// The same without the lines about the lease, and without what raises no event.
+        /// The same without the lines about the lease, without what raises no event, and without how the files look.
         fn changes(&mut self) -> Vec<String> {
-            self.batches().concat().into_iter().filter(|l| !l.ends_with(SHARE) && !l.starts_with('X')).map(|l| l.replace(SHARE, "")).collect()
+            let short = |l: String| format!("{}\t{}", &l[..1], l.split_once('\t').unwrap().1.replace(SHARE, ""));
+            self.batches().concat().into_iter().filter(|l| !l.ends_with(SHARE) && !l.starts_with('X')).map(short).collect()
         }
 
         fn lease(&mut self) -> String {
@@ -882,7 +899,7 @@ mod tests {
         std::fs::write(f.0.join("new.txt"), "1").unwrap();
         let got = g.batches();
         assert!(got.iter().all(|b| b[0] == line('B')), "{got:?}");
-        assert!(got.concat().contains(&format!("C\t{SHARE}{path}/new.txt")), "{got:?}");
+        assert!(got.concat().iter().any(|l| l.starts_with("C=81a4,1,") && l.ends_with(&format!("\t{SHARE}{path}/new.txt"))), "{got:?}");
         std::fs::write(f.0.join("new.txt"), "22").unwrap();
         assert_eq!(g.changes(), [format!("M\t{path}/new.txt")]);
         // How editors save.
@@ -903,6 +920,34 @@ mod tests {
         assert_eq!(g.lease(), "L");
         g.watches.update(Vec::new());
         assert_eq!(g.lease(), "E");
+    }
+
+    #[test]
+    fn the_guest_can_tell_its_own_changes_from_others() {
+        let f = Folder::new("same");
+        std::fs::write(f.0.join("a"), "1").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut g = Guest::new("same");
+        g.watches.update(vec![f.path()]);
+        g.batches();
+        let mut look = |name: &str| g.batches().concat().iter().rev().find(|l| l.ends_with(name)).map(|l| l.split('\t').next().unwrap()[1..].to_string()).unwrap();
+        let now = |name: &str, same| {
+            let m = std::fs::symlink_metadata(f.0.join(name)).unwrap();
+            let nanos = |s: i64, n: i64| s * 1_000_000_000 + n;
+            format!("{same}{:x},{:x},{:x},{:x}", m.mode(), m.size(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()))
+        };
+        std::fs::write(f.0.join("a"), "22").unwrap();
+        assert_eq!(look("/a"), now("a", '='), "written: the name stands for the same file");
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        assert_eq!(look("/dir"), now("dir", '='));
+        std::fs::write(f.0.join("t"), "333").unwrap();
+        std::fs::rename(f.0.join("t"), f.0.join("a")).unwrap();
+        assert_eq!(look("/a"), now("a", '~'), "another file took the name");
+        std::fs::remove_file(f.0.join("a")).unwrap();
+        std::fs::write(f.0.join("a"), "4444").unwrap();
+        assert_eq!(look("/a"), now("a", '~'), "deleted and made again");
+        std::fs::remove_file(f.0.join("a")).unwrap();
+        assert_eq!(look("/a"), "", "nothing to tell of a file that's gone");
     }
 
     #[test]
