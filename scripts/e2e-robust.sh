@@ -169,9 +169,11 @@ SH
     check "without a new VM" "1" sh -c "grep -c 'VM started' '$FIRDOCK_HOME/log/daemon.log'"
     dk ps -q | xargs docker rm -f >/dev/null 2>&1; check "nothing confirmed is lost" "kept" kept 1
     # Something else takes the last byte while containers write.
-    save 2; fill 0; dk run --rm alpine:3.23 dd if=/dev/zero of=/x bs=1M count=200 conv=fsync >/dev/null 2>&1; sleep 1
+    # Again and again, because the VM gives back what has been deleted.
+    save 2; (while :; do for bs in 1m 64k 4k; do dd if=/dev/zero bs=$bs >> "$T/mac/filler"; done; sleep 0.1; done) 2>/dev/null & EATER=$!
+    dk run --rm alpine:3.23 dd if=/dev/zero of=/x bs=1M count=200 conv=fsync >/dev/null 2>&1; until_ok 20 sh -c "'$D' status | grep -q \"can't be written\""
     check "status says that Docker's disk had to give up" "can't be written any more" status
-    rm "$T/mac/filler"; until_ok 45 sh -c "docker run --rm alpine:3.23 true"
+    kill $EATER; wait $EATER 2>/dev/null; rm "$T/mac/filler"; until_ok 45 sh -c "docker run --rm alpine:3.23 true"
     check "Docker starts again by itself when there's space" "Docker's disk couldn't be written, and now it can" status
     check "and still nothing confirmed is lost" "kept" kept 2
     stop >/dev/null; small_disk off; export FIRDOCK_HOME="$T/home" DOCKER_HOST="unix://$T/home/run/docker.sock"

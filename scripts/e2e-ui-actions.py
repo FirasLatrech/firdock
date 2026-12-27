@@ -42,7 +42,7 @@ class Window(App):
 
     def until(self, what, seconds=10.0, gone=False):
         """Waits for a text, or until a function says yes."""
-        end = time.time() + seconds
+        end = time.time() + seconds * float(os.environ.get("PATIENCE", 1))
         while time.time() < end:
             if (what() if callable(what) else self.has(what) != gone):
                 return True

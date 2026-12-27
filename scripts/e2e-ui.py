@@ -32,7 +32,7 @@ def seen(text, whole=False):
 
 def until(what, seconds=10.0):
     """Waits for something to become true. The app draws by itself meanwhile, as a window on the screen would."""
-    end = time.time() + seconds
+    end = time.time() + seconds * ui.PATIENCE
     while time.time() < end:
         r = what()
         if r:
