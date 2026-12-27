@@ -10,13 +10,14 @@ use std::ffi::{c_char, c_int, c_void, CString, OsStr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 const PATIENCE: Duration = Duration::from_secs(5);
-/// Loading a proxy file from a company's server can take a while.
-const PROXY_FILE_SECS: f64 = 10.0;
+const PROXY_FILE_SECS: f64 = if cfg!(test) { 1.0 } else { 5.0 };
+/// How soon to try again if a proxy file couldn't be loaded.
+const PROXY_FILE_AGAIN: Duration = Duration::from_secs(60);
 
 type Ref = *const c_void;
 type Settings = NSDictionary<NSString, AnyObject>;
@@ -275,11 +276,24 @@ extern "C" fn on_list(found: *mut c_void, list: *mut List, _error: Ref) {
     }
 }
 
+/// The proxy file that couldn't be loaded, and when that was.
+static UNREACHABLE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// What couldn't be reached before may be there now.
+pub fn network_changed() {
+    *UNREACHABLE.lock().unwrap() = None;
+}
+
 /// What a company's proxy file says about a URL. macOS runs it, in a process of its own, and keeps it for a while.
 fn ask_proxy_file(file: &NSURL, url: &NSURL) -> Option<Retained<List>> {
     // It isn't safe to do this on two threads at once.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // Away from the company its server doesn't answer. That mustn't hold up every connection.
+    let name = file.absoluteString()?.to_string();
+    if UNREACHABLE.lock().unwrap().as_ref().is_some_and(|(f, at)| *f == name && at.elapsed() < PROXY_FILE_AGAIN) {
+        return None;
+    }
     let mut found: Option<Retained<List>> = None;
     let context = Context { version: 0, info: (&raw mut found).cast(), retain: None, release: None, describe: None };
     let mode = text("firdock.proxy-file");
@@ -292,6 +306,10 @@ fn ask_proxy_file(file: &NSURL, url: &NSURL) -> Option<Retained<List>> {
         CFRunLoopRunInMode(&mode, PROXY_FILE_SECS, 0);
         CFRunLoopSourceInvalidate(source);
     }
+    if found.is_none() {
+        eprintln!("the proxy file {name} can't be loaded, so nothing is sent through a proxy for now");
+        *UNREACHABLE.lock().unwrap() = Some((name, Instant::now()));
+    }
     found
 }
 
@@ -299,23 +317,26 @@ fn ask_proxy_file(file: &NSURL, url: &NSURL) -> Option<Retained<List>> {
 
 /// Posted by securityd when someone changes which certificates are trusted. macOS's own trustd relies on it.
 pub const CERTIFICATES_CHANGED: &str = "com.apple.security.certificatetrust";
-/// Posted by configd, also when the network's location changes or a VPN brings proxies along.
-pub const PROXIES_CHANGED: &str = "com.apple.system.config.proxy_change";
+/// Posted by configd, the first also when another network location or a VPN brings its own proxies.
+pub const PROXIES_CHANGED: [&str; 2] = ["com.apple.system.config.proxy_change", "com.apple.system.config.network_change"];
 
 extern "C" {
     fn notify_register_dispatch(name: *const c_char, token: *mut c_int, queue: &DispatchQueue, handler: &Block<dyn Fn(c_int)>) -> u32;
 }
 
-/// Is notified whenever macOS posts this. In a test it's the folder's name that has to be posted.
-pub fn changes(name: &str) -> Arc<Notify> {
+/// Is notified whenever macOS posts one of these. In a test it's the folder's name that has to be posted.
+pub fn changes(names: &[&str]) -> Arc<Notify> {
     let changed = Arc::new(Notify::new());
-    let name = test_folder().map_or(name.into(), |d| d.into_os_string().into_encoded_bytes());
-    let (Ok(name), tell) = (CString::new(name), changed.clone()) else { return changed };
-    let handler = RcBlock::new(move |_: c_int| tell.notify_one());
-    let mut token = 0;
-    let status = unsafe { notify_register_dispatch(name.as_ptr(), &mut token, &DispatchQueue::new("firdock.macos", None), &handler) };
-    if status != 0 {
-        eprintln!("changes to certificates or proxies on this Mac won't be noticed until Firdock restarts ({status})");
+    let queue = DispatchQueue::new("firdock.macos", None);
+    for name in names {
+        let name = test_folder().map_or((*name).into(), |d| d.into_os_string().into_encoded_bytes());
+        let (Ok(name), tell) = (CString::new(name), changed.clone()) else { continue };
+        let handler = RcBlock::new(move |_: c_int| tell.notify_one());
+        let mut token = 0;
+        let status = unsafe { notify_register_dispatch(name.as_ptr(), &mut token, &queue, &handler) };
+        if status != 0 {
+            eprintln!("changes to certificates or proxies on this Mac won't be noticed until Firdock restarts ({status})");
+        }
     }
     changed
 }
@@ -407,8 +428,13 @@ mod tests {
         let s = settings(&format!("<key>ProxyAutoConfigEnable</key><integer>1</integer><key>ProxyAutoConfigURLString</key><string>http://127.0.0.1:{port}/proxy.pac</string>"));
         assert_eq!(routes_by("https://a.com:443", &s), [Route::Http("p.corp".into(), 3128), Route::Socks("k.corp".into(), 1080), Route::Direct]);
         assert_eq!(routes_by("https://b.com:443", &s), [Route::Direct]);
-        let gone = settings("<key>ProxyAutoConfigEnable</key><integer>1</integer><key>ProxyAutoConfigURLString</key><string>http://127.0.0.1:1/proxy.pac</string>");
-        assert_eq!(routes_by("https://a.com:443", &gone), [Route::Direct]);
+        // A server that takes connections and never answers only holds up the first who asks.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let silent = settings(&format!("<key>ProxyAutoConfigEnable</key><integer>1</integer><key>ProxyAutoConfigURLString</key><string>http://127.0.0.1:{port}/proxy.pac</string>"));
+        let begin = Instant::now();
+        assert!((0..20).all(|_| routes_by("https://a.com:443", &silent) == [Route::Direct]));
+        assert!(begin.elapsed() < 2 * Duration::from_secs_f64(PROXY_FILE_SECS));
     }
 
     #[tokio::test]
@@ -417,9 +443,11 @@ mod tests {
             fn notify_post(name: *const c_char) -> u32;
         }
         let name = format!("dev.firdock.test.{}", std::process::id());
-        let changed = changes(&name);
+        let changed = changes(&["dev.firdock.test.other", &name]);
         // Several at once are one.
-        (0..3).for_each(|_| drop(unsafe { notify_post(CString::new(name.clone()).unwrap().as_ptr()) }));
+        for _ in 0..3 {
+            unsafe { notify_post(CString::new(name.clone()).unwrap().as_ptr()) };
+        }
         tokio::time::timeout(PATIENCE, changed.notified()).await.unwrap();
     }
 

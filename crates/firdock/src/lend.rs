@@ -16,6 +16,7 @@ use tokio::sync::watch;
 
 const PORT_LEND: u32 = 1030;
 const RETRY: Duration = Duration::from_secs(1);
+const CONNECT: Duration = Duration::from_secs(5);
 
 type Certificates = watch::Receiver<Option<Arc<str>>>;
 type Link = BufReader<UnixStream>;
@@ -29,7 +30,7 @@ pub struct Lender {
 /// Starts to read what macOS has, and follows it from then on.
 pub fn start() -> Lender {
     let (tell_certificates, certificates) = watch::channel(None::<Arc<str>>);
-    let changed = macos::changes(macos::CERTIFICATES_CHANGED);
+    let changed = macos::changes(&[macos::CERTIFICATES_CHANGED]);
     tokio::spawn(async move {
         loop {
             let now = macos::read_certificates().await;
@@ -41,11 +42,12 @@ pub fn start() -> Lender {
             changed.notified().await;
         }
     });
-    let changed = macos::changes(macos::PROXIES_CHANGED);
+    let changed = macos::changes(&macos::PROXIES_CHANGED);
     let (tell_proxies, proxies) = watch::channel(macos::proxies_on());
     tokio::spawn(async move {
         loop {
             changed.notified().await;
+            macos::network_changed();
             let now = macos::proxies_on();
             tell_proxies.send_if_modified(|on| std::mem::replace(on, now) != now);
         }
@@ -110,8 +112,10 @@ fn on_this_mac(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
-/// Says how macOS would get to a URL, the best way first: `http:proxy.corp:3128 socks:10.0.0.1:1080 direct`. The
-/// VM can't get to a proxy that listens on this Mac only, so then this connection leads there, and is called `http:`.
+/// Says how macOS would get to a URL, the best way first, like `http: direct`. If that's a proxy, this connection
+/// then leads to it. VPNs often let the Mac's own programs through but not a VM, and a proxy can listen on this Mac only.
+/// But macOS keeps us from the local network until its user allows it, so what we can't reach the VM can try:
+/// `http:proxy.corp:3128`.
 async fn lend_proxy(mut link: Link, url: String) -> Option<()> {
     let routes = tokio::task::spawn_blocking(move || macos::routes(&url)).await.ok()?;
     let (mut ways, mut here) = (Vec::new(), None);
@@ -124,16 +128,13 @@ async fn lend_proxy(mut link: Link, url: String) -> Option<()> {
             Route::Http(host, port) => ("http", host, port),
             Route::Socks(host, port) => ("socks", host, port),
         };
-        if !on_this_mac(&host) {
-            ways.push(format!("{kind}:{host}:{port}"));
-        } else if let Ok(s) = TcpStream::connect((host.as_str(), port)).await {
+        if let Ok(Ok(s)) = tokio::time::timeout(CONNECT, TcpStream::connect((host.as_str(), port))).await {
             ways.push(format!("{kind}:"));
             here = Some(s);
             // There's only one connection to lend.
             break;
-        } else {
-            ways.push(format!("off:{host}:{port}"));
         }
+        ways.push(if on_this_mac(&host) { format!("off:{host}:{port}") } else { format!("{kind}:{host}:{port}") });
     }
     link.write_all(format!("{}\n", ways.join(" ")).as_bytes()).await.ok()?;
     relay::tunnel(here?, link, relay::at_once, relay::as_is).await.ok()
