@@ -4,6 +4,9 @@ use super::*;
 use crate::cleanup::{self, Item, Kind, Usage, KINDS};
 use crate::work::{Stage, State};
 
+/// How tall the bar with the button is.
+pub(super) const FOOT: f32 = 60.;
+
 #[derive(Default)]
 pub(super) struct CleanUp {
     usage: Option<Usage>,
@@ -239,9 +242,10 @@ impl Root {
         let foot = div()
             .flex()
             .flex_none()
+            .items_center()
             .justify_center()
+            .h(px(FOOT))
             .px_4()
-            .py_3()
             .border_t_1()
             .border_color(border())
             .child(

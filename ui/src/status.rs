@@ -409,7 +409,7 @@ pub fn install(cx: &mut App) {
                     });
                 }
                 "quit" => {
-                    let _ = cx.update(|cx| cx.quit());
+                    let _ = cx.update(crate::ui::quit);
                 }
                 _ => {
                     let (v, a) = (verb.to_string(), arg.to_string());

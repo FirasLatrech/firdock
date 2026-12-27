@@ -487,6 +487,21 @@ pub fn docker_run(c: &Value, image: &Value) -> Vec<Vec<String>> {
     out
 }
 
+/// A folder inside a container as Docker writes it down: "/data/" is "/data".
+fn clean(path: &str) -> String {
+    let mut parts = Vec::new();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// What `POST /containers/create` needs to make this container again. What it got from its image is left out,
 /// so that a newer image brings its own.
 pub fn create_again(c: &Value, image: &Value) -> Value {
@@ -509,18 +524,25 @@ pub fn create_again(c: &Value, image: &Value) -> Value {
     }
     let mut host = c["HostConfig"].clone();
     host["ContainerIDFile"] = json!("");
-    // Volumes without a name are only known from what's mounted. The new container has to get the same ones.
-    if host["VolumesFrom"].is_null() {
-        let mut binds = strs(&host["Binds"]);
-        let there: Vec<String> = binds.iter().filter_map(|b| b.split(':').nth(1).map(String::from)).chain(host["Mounts"].as_array().into_iter().flatten().map(|m| s(&m["Target"]).to_string())).collect();
-        for m in c["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "volume") {
-            let to = s(&m["Destination"]);
-            if !there.iter().any(|t| t == to) {
-                binds.push(format!("{}:{to}{}", s(&m["Name"]), if m["RW"] == false { ":ro" } else { "" }));
+    // Volumes without a name are only known from what's mounted. The new container has to get the same ones, or it
+    // would start with empty ones.
+    let mounted: Vec<&Value> = c["Mounts"].as_array().into_iter().flatten().filter(|m| m["Type"] == "volume").collect();
+    for m in host.get_mut("Mounts").and_then(Value::as_array_mut).into_iter().flatten() {
+        if m["Type"] == "volume" && s(&m["Source"]).is_empty() {
+            if let Some(v) = mounted.iter().find(|v| clean(s(&v["Destination"])) == clean(s(&m["Target"]))) {
+                m["Source"] = v["Name"].clone();
             }
         }
-        host["Binds"] = json!(binds);
     }
+    let mut binds = strs(&host["Binds"]);
+    let there: Vec<String> = binds.iter().filter_map(|b| b.split(':').nth(1).map(clean)).chain(host["Mounts"].as_array().into_iter().flatten().map(|m| clean(s(&m["Target"])))).collect();
+    for m in mounted {
+        let to = s(&m["Destination"]);
+        if !there.contains(&clean(to)) {
+            binds.push(format!("{}:{to}{}", s(&m["Name"]), if m["RW"] == false { ":ro" } else { "" }));
+        }
+    }
+    host["Binds"] = json!(binds);
     body["HostConfig"] = host;
     let mode = s(&c["HostConfig"]["NetworkMode"]);
     if !(mode == "host" || mode == "none" || mode.starts_with("container:")) {
@@ -630,6 +652,26 @@ mod tests {
         c["Config"]["Cmd"] = json!(["echo hi"]);
         let text = as_text(&docker_run(&c, &image()));
         assert!(text.ends_with("--entrypoint sh \\\n  nginx:1 -c 'echo hi'"), "{text}");
+    }
+
+    /// A new container with an empty volume, and the old one deleted, looks like all data is lost.
+    #[test]
+    fn made_again_it_has_the_same_volumes_even_those_without_a_name() {
+        let mut c = container();
+        c["HostConfig"]["Mounts"] = json!([
+            {"Type": "volume", "Target": "/db/"},
+            {"Type": "volume", "Source": "named", "Target": "/named"},
+            {"Type": "tmpfs", "Target": "/fast"},
+        ]);
+        let volume = |name: &str, to: &str| json!({"Type": "volume", "Name": name, "Destination": to, "RW": true});
+        c["Mounts"] = json!([volume("aaa", "/db"), volume("named", "/named"), volume("bbb", "/data"), volume("ccc", "/site")]);
+        for from in [Value::Null, json!(["other"])] {
+            c["HostConfig"]["VolumesFrom"] = from;
+            let host = &create_again(&c, &image())["HostConfig"];
+            assert_eq!(host["Mounts"], json!([{"Type": "volume", "Source": "aaa", "Target": "/db/"}, {"Type": "volume", "Source": "named", "Target": "/named"}, {"Type": "tmpfs", "Target": "/fast"}]));
+            assert_eq!(host["Binds"], json!(["/Users/me/site:/site:ro", "bbb:/data"]));
+        }
+        assert_eq!((clean("/a//b/./c/.."), clean("/")), ("/a/b".into(), "/".into()));
     }
 
     #[test]

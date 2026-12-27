@@ -51,6 +51,7 @@ mod updates;
 mod volume_actions;
 mod volumes;
 mod welcome;
+pub use actions::quit;
 use log_view::{LogEvent, LogView};
 use parts::*;
 use rows::Row;
@@ -1197,7 +1198,8 @@ impl Render for Root {
             .child(sidebar)
             .child(div().flex().flex_1().min_w_0().h_full().bg(bg()).children(pages))
             .children(resources)
-            .child(div().absolute().bottom_4().right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast))
+            // Over the clean-up page's bar, not on it: a message there would take the clicks meant for its button.
+            .child(div().absolute().bottom(px(if self.section == Section::CleanUp { tidying::FOOT + 16. } else { 16. })).right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast))
             .children(confirm)
             .children(sheet)
             .children(import)
