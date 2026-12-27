@@ -7,14 +7,15 @@
 // starts the program as it would without a cache, and what's used again gets translated in the background.
 use crate::emulators::ROSETTA;
 use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{Error, ErrorKind, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{chown, fchown, symlink, DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, symlink, DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
@@ -28,6 +29,8 @@ const CACHE: &str = "/data/firdock/rosetta";
 // The translations again, where nobody can write. A program is given the file its own is in, and could
 // otherwise change it for all others.
 const SHOWN: &str = "/run/firdock/rosetta";
+/// All that the translator sees of the VM: itself, and /proc for what it's given.
+const CELL: &str = "/run/firdock/translator";
 const MAX_CLIENTS: usize = 256;
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_WAITING: usize = 256;
@@ -70,12 +73,12 @@ fn identity(m: &Metadata) -> String {
     format!("{:x}-{:x}-{:x}.{:x}-{:x}.{:x}", m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 
-/// Whether its file system can be believed. With one of its own a container could pass one file off as another.
-fn believable(f: &File, m: &Metadata) -> bool {
-    static MAC: LazyLock<Option<u64>> = LazyLock::new(|| fs::metadata("/mnt/mac").ok().map(|m| m.dev()));
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    let known = unsafe { libc::fstatfs(f.as_raw_fd(), &mut s) } == 0 && matches!(s.f_type as i64, 0xef53 | 0x794c7630);
-    m.is_file() && (known || Some(m.dev()) == *MAC)
+/// Whether the VM itself has mounted the file system: Docker for a container, its own disk, or the Mac's folders.
+/// One that a container brings could pass a file off as another, whose translation all others then get.
+fn believable(mountinfo: &str, dev: u64) -> bool {
+    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let ours = |kind: &str| ["overlay ", "ext4 ", "virtiofs mac "].iter().any(|k| kind.starts_with(k));
+    mountinfo.lines().any(|l| l.split(' ').nth(2) == Some(&dev) && l.split_once(" - ").is_some_and(|(_, kind)| ours(kind)))
 }
 
 /// The memory it takes to translate a program. None if it isn't one for x86-64.
@@ -115,15 +118,13 @@ enum Found {
 struct Cache {
     files: PathBuf,
     translations: PathBuf,
-    /// Where the translator writes. Nothing else belongs to it.
-    fresh: PathBuf,
     shown: PathBuf,
 }
 
 impl Cache {
     fn at(dir: &str, shown: &str) -> Cache {
         let sub = |name| Path::new(dir).join(name);
-        Cache { files: sub("files"), translations: sub("translations"), fresh: sub("fresh"), shown: shown.into() }
+        Cache { files: sub("files"), translations: sub("translations"), shown: shown.into() }
     }
 
     fn find(&self, id: &str) -> Found {
@@ -147,18 +148,17 @@ impl Cache {
     }
 
     /// Takes over what the translator has written. Returns its size.
-    fn keep(&self, new: &Path, digest: &str) -> Result<u64> {
-        let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(new)?;
-        let m = f.metadata()?;
-        if !m.is_file() || m.len() == 0 || m.nlink() != 1 {
+    fn keep(&self, new: &Path, f: &File, digest: &str) -> Result<u64> {
+        let size = f.metadata()?.len();
+        if size == 0 {
             return Err(ErrorKind::InvalidData.into());
         }
-        fchown(&f, Some(0), Some(0))?;
+        fchown(f, Some(0), Some(0))?;
         f.set_permissions(Permissions::from_mode(0o444))?;
         // A power cut must not leave half a translation behind.
         f.sync_all()?;
         fs::rename(new, self.translations.join(digest))?;
-        Ok(m.len())
+        Ok(size)
     }
 
     /// Forgets what hasn't been used for long, and more of it when the disk space is used up. Returns how much of
@@ -192,9 +192,9 @@ fn made_for() -> Result<String> {
     Ok(version(ROSETTA)? + &version(TRANSLATOR)? + processors.split("\n\n").next().unwrap_or_default())
 }
 
-fn mount(from: &str, to: &str, flags: libc::c_ulong) -> Result<()> {
-    let c = |s: &str| std::ffi::CString::new(s).map_err(Error::other);
-    match unsafe { libc::mount(c(from)?.as_ptr(), c(to)?.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } {
+fn mount(from: &str, to: &str, kind: &CStr, flags: libc::c_ulong, options: &CStr) -> Result<()> {
+    let c = |s: &str| CString::new(s).map_err(Error::other);
+    match unsafe { libc::mount(c(from)?.as_ptr(), c(to)?.as_ptr(), kind.as_ptr(), flags, options.as_ptr().cast()) } {
         0 => Ok(()),
         _ => Err(Error::last_os_error()),
     }
@@ -208,16 +208,20 @@ fn open_cache() -> Result<Cache> {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        DirBuilder::new().mode(0o711).create(CACHE)?;
-        for dir in [&cache.files, &cache.translations, &cache.fresh] {
+        for dir in [Path::new(CACHE), &cache.files, &cache.translations] {
             DirBuilder::new().mode(0o700).create(dir)?;
         }
-        chown(&cache.fresh, Some(USER), Some(USER))?;
         fs::write(note, made_for)?;
     }
+    let safe = libc::MS_NOSUID | libc::MS_NODEV;
     fs::create_dir_all(SHOWN)?;
-    mount(&cache.translations.to_string_lossy(), SHOWN, libc::MS_BIND)?;
-    mount("", SHOWN, libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV)?;
+    mount(&cache.translations.to_string_lossy(), SHOWN, c"", libc::MS_BIND, c"")?;
+    mount("", SHOWN, c"", libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | safe, c"")?;
+    let (program, proc) = (format!("{CELL}/rosettad"), format!("{CELL}/proc"));
+    fs::create_dir_all(&proc)?;
+    File::create(&program)?;
+    mount(TRANSLATOR, &program, c"", libc::MS_BIND, c"")?;
+    mount("proc", &proc, c"proc", libc::MS_NOEXEC | safe, c"subset=pid,hidepid=invisible")?;
     Ok(cache)
 }
 
@@ -246,12 +250,13 @@ pub fn stop() {
     }
 }
 
-/// Runs Apple's translator. It reads whatever a container hands it, so it may do nothing else: not even start
-/// another process.
-async fn run_translator(f: &File, need: u64, to: &Path) -> Result<()> {
-    let mut c = Command::new(TRANSLATOR);
-    c.args(["translate", "/proc/self/fd/0"]).arg(to).env_clear().current_dir("/");
-    c.stdin(f.try_clone()?).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+/// Runs Apple's translator. It reads whatever a container hands it. Should one take it over that way, there's
+/// nothing it can reach but this file and its own translation: no other files, no network, no second process.
+async fn run_translator(f: &File, need: u64, to: &File) -> Result<()> {
+    let mut c = Command::new("/rosettad");
+    c.args(["translate", "/proc/self/fd/0", "/proc/self/fd/1"]).env_clear();
+    c.stdin(f.try_clone()?).stdout(to.try_clone()?).stderr(Stdio::null()).kill_on_drop(true);
+    let cell = CString::new(CELL)?;
     unsafe {
         c.pre_exec(move || {
             let limit = |what, n| libc::setrlimit(what, &libc::rlimit { rlim_cur: n, rlim_max: n });
@@ -261,9 +266,11 @@ async fn run_translator(f: &File, need: u64, to: &Path) -> Result<()> {
                 && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
                 && limit(libc::RLIMIT_AS, need + need / 4) == 0
                 && limit(libc::RLIMIT_FSIZE, FULL / 2) == 0
-                && limit(libc::RLIMIT_CPU, 600) == 0
+                && limit(libc::RLIMIT_CPU, 120) == 0
                 && limit(libc::RLIMIT_CORE, 0) == 0
                 && limit(libc::RLIMIT_NPROC, 1) == 0
+                && libc::chroot(cell.as_ptr()) == 0
+                && libc::chdir(c"/".as_ptr()) == 0
                 && libc::setgroups(0, std::ptr::null()) == 0
                 && libc::setgid(USER) == 0
                 && libc::setuid(USER) == 0
@@ -289,9 +296,11 @@ async fn translate(cache: &Cache, f: &Arc<File>, need: u64) -> Result<(String, u
     if cache.translations.join(&digest).exists() {
         return Ok((digest, 0));
     }
-    let new = cache.fresh.join("new");
+    let new = cache.translations.join("new");
     let _ = fs::remove_file(&new);
-    let made = run_translator(f, need, &new).await.and_then(|_| cache.keep(&new, &digest));
+    let to = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&new)?;
+    fchown(&to, Some(USER), Some(USER))?;
+    let made = run_translator(f, need, &to).await.and_then(|_| cache.keep(&new, &to, &digest));
     let _ = fs::remove_file(&new);
     Ok((digest, made?))
 }
@@ -337,7 +346,10 @@ impl Server {
         };
         if uses == 0 || !worth_it(uses, need, || crate::available().unwrap_or(0) << 10, all_memory()) {
             let _ = self.cache.remember(&id, &format!("{USED}{}", uses.saturating_add(1)));
-        } else if self.waiting.lock().unwrap().insert(id.clone()) {
+            return;
+        }
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        if file.metadata().is_ok_and(|m| believable(&mounts, m.dev())) && self.waiting.lock().unwrap().insert(id.clone()) {
             if let Err(e) = self.queue.try_send(Job { id, file, need }) {
                 self.waiting.lock().unwrap().remove(&e.into_inner().id);
             }
@@ -353,8 +365,7 @@ impl Server {
         let (_, Some(f)) = client.hear().await? else { return Ok(()) };
         let m = f.metadata()?;
         let id = identity(&m);
-        let found = if believable(&f, &m) { self.cache.find(&id) } else { Found::Never };
-        match found {
+        match if m.is_file() { self.cache.find(&id) } else { Found::Never } {
             Found::Translation(digest, translation) => {
                 client.say(&[1], None)?;
                 client.say(&digest, None)?;
@@ -503,7 +514,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("firdock-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let c = Cache::at(&dir.to_string_lossy(), &dir.join("translations").to_string_lossy());
-        for d in [&c.files, &c.translations, &c.fresh] {
+        for d in [&c.files, &c.translations] {
             fs::create_dir_all(d).unwrap();
         }
         c
@@ -559,18 +570,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_file_is_kept() {
+    fn a_translation_is_kept_and_nobody_can_write_to_it() {
         let c = cache("keep");
-        let secret = write(c.fresh.join("secret"), "x", 0);
-        symlink(&secret, c.fresh.join("link")).unwrap();
-        fs::hard_link(&secret, c.fresh.join("hard")).unwrap();
-        write(c.fresh.join("empty"), "", 0);
-        for bad in ["link", "hard", "empty", "missing"] {
-            assert!(c.keep(&c.fresh.join(bad), "d").is_err(), "{bad}");
-        }
-        write(c.fresh.join("good"), "code", 0);
-        assert_eq!(c.keep(&c.fresh.join("good"), "d").unwrap(), 4);
+        let new = write(c.translations.join("new"), "", 0);
+        assert!(c.keep(&new, &File::open(&new).unwrap(), "d").is_err(), "nothing was written");
+        write(new.clone(), "code", 0);
+        assert_eq!(c.keep(&new, &File::open(&new).unwrap(), "d").unwrap(), 4);
         assert_eq!(fs::metadata(c.translations.join("d")).unwrap().mode() & 0o777, 0o444);
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn only_the_vms_own_file_systems_are_believed() {
+        let mountinfo = "66 1 254:16 / /data rw,noatime - ext4 /dev/vdb rw\n\
+            70 1 0:42 / /mnt/mac rw,relatime - virtiofs mac rw\n\
+            71 1 0:43 / /mnt/rosetta rw,relatime - virtiofs rosetta rw\n\
+            90 1 0:57 / /run/docker/x/rootfs rw,relatime shared:9 - overlay overlay rw,lowerdir=/x\n\
+            91 1 0:58 / /run/y rw,relatime - tmpfs overlay rw\n";
+        let known = |major, minor| believable(mountinfo, libc::makedev(major, minor));
+        assert!(known(254, 16) && known(0, 42) && known(0, 57));
+        assert!(!known(0, 43) && !known(0, 58) && !known(0, 5) && !known(0, 99) && !known(254, 1));
     }
 
     #[test]
