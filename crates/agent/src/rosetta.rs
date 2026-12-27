@@ -73,11 +73,12 @@ fn identity(m: &Metadata) -> String {
     format!("{:x}-{:x}-{:x}.{:x}-{:x}.{:x}", m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
 }
 
-/// Whether the VM itself has mounted the file system: Docker for a container, its own disk, or the Mac's folders.
-/// One that a container brings could pass a file off as another, whose translation all others then get.
+/// Whether the VM itself has mounted the file system: Docker for a container, or its own disk. One that a
+/// container brings could pass a file off as another, whose translation all others then get. And what the VM
+/// knows about a file in a Mac folder can be older than the file.
 fn believable(mountinfo: &str, dev: u64) -> bool {
     let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
-    let ours = |kind: &str| ["overlay ", "ext4 ", "virtiofs mac "].iter().any(|k| kind.starts_with(k));
+    let ours = |kind: &str| ["overlay ", "ext4 "].iter().any(|k| kind.starts_with(k));
     mountinfo.lines().any(|l| l.split(' ').nth(2) == Some(&dev) && l.split_once(" - ").is_some_and(|(_, kind)| ours(kind)))
 }
 
@@ -107,6 +108,12 @@ fn all_memory() -> u64 {
 /// Whether to translate a program now that it's used again. `spare` is what the VM has without growing.
 fn worth_it(uses: u32, need: u64, spare: impl Fn() -> u64, all: u64) -> bool {
     need <= LITTLE || need <= spare() || (uses >= OFTEN && need <= all / 2)
+}
+
+/// Who may only run a program, but not read it, mustn't get to read its translation either.
+fn may_be_read(f: &File) -> bool {
+    let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) };
+    flags >= 0 && flags & libc::O_PATH == 0 && flags & libc::O_ACCMODE != libc::O_WRONLY
 }
 
 enum Found {
@@ -365,7 +372,7 @@ impl Server {
         let (_, Some(f)) = client.hear().await? else { return Ok(()) };
         let m = f.metadata()?;
         let id = identity(&m);
-        match if m.is_file() { self.cache.find(&id) } else { Found::Never } {
+        match if m.is_file() && may_be_read(&f) { self.cache.find(&id) } else { Found::Never } {
             Found::Translation(digest, translation) => {
                 client.say(&[1], None)?;
                 client.say(&digest, None)?;
@@ -588,8 +595,16 @@ mod tests {
             90 1 0:57 / /run/docker/x/rootfs rw,relatime shared:9 - overlay overlay rw,lowerdir=/x\n\
             91 1 0:58 / /run/y rw,relatime - tmpfs overlay rw\n";
         let known = |major, minor| believable(mountinfo, libc::makedev(major, minor));
-        assert!(known(254, 16) && known(0, 42) && known(0, 57));
-        assert!(!known(0, 43) && !known(0, 58) && !known(0, 5) && !known(0, 99) && !known(254, 1));
+        assert!(known(254, 16) && known(0, 57));
+        assert!(!known(0, 42) && !known(0, 43) && !known(0, 58) && !known(0, 5) && !known(0, 99) && !known(254, 1));
+    }
+
+    #[test]
+    fn a_program_that_can_only_be_run_stays_unread() {
+        let open = |flags| unsafe { File::from_raw_fd(libc::open(c"/proc/self/exe".as_ptr(), flags)) };
+        assert!(may_be_read(&open(libc::O_RDONLY)) && !may_be_read(&open(libc::O_PATH)));
+        let path = write(cache("read").files.join("x"), "x", 0);
+        assert!(!may_be_read(&OpenOptions::new().write(true).open(path).unwrap()));
     }
 
     #[test]

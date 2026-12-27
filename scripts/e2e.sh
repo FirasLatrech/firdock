@@ -50,6 +50,7 @@ check "privileged" "vda" docker run --rm --privileged alpine:3.23 ls /dev
 check "memory limit" "67108864" docker run --rm -m 64m alpine:3.23 cat /sys/fs/cgroup/memory.max
 check "read-only root" "Read-only" docker run --rm --read-only alpine:3.23 touch /x
 
+check "x86 container" "x86_64" docker run --rm --platform linux/amd64 alpine:3.23 uname -m
 check "a container can use Docker" "OK" docker run --rm -v /var/run/docker.sock:/var/run/docker.sock nginx:alpine curl -s --unix-socket /var/run/docker.sock http://d/_ping
 
 vm() { docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c "$1"; }
