@@ -1721,6 +1721,7 @@ dependencies = [
  "block",
  "futures",
  "gpui",
+ "image",
  "libc",
  "objc",
  "portable-pty",

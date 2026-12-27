@@ -1523,6 +1523,11 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
+    #[cfg(feature = "drive")]
+    fn snapshot(&self, scene: &crate::Scene, size: Size<crate::DevicePixels>) -> Option<Vec<u8>> {
+        self.0.lock().renderer.snapshot(scene, size)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

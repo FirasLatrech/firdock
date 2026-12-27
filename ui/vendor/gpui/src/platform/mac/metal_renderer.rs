@@ -371,7 +371,7 @@ impl MetalRenderer {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
 
             let command_buffer =
-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
+                self.draw_primitives(scene, &mut instance_buffer, drawable.texture(), viewport_size);
 
             match command_buffer {
                 Ok(command_buffer) => {
@@ -416,11 +416,50 @@ impl MetalRenderer {
         }
     }
 
+    /// Firdock patch: draws the scene into memory instead of the window, for tests. The pixels are
+    /// premultiplied BGRA.
+    #[cfg(feature = "drive")]
+    pub fn snapshot(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Option<Vec<u8>> {
+        self.update_drawable_size(size);
+        let (width, height) = (i32::from(size.width) as u64, i32::from(size.height) as u64);
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(width);
+        descriptor.set_height(height);
+        descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Shared);
+        descriptor.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        let texture = self.device.new_texture(&descriptor);
+        loop {
+            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            let drawn = self.draw_primitives(scene, &mut instance_buffer, &texture, size);
+            if let Ok(command_buffer) = drawn {
+                command_buffer.commit();
+                command_buffer.wait_until_completed();
+                self.instance_buffer_pool.lock().release(instance_buffer);
+                break;
+            }
+            let mut pool = self.instance_buffer_pool.lock();
+            let buffer_size = pool.buffer_size;
+            if buffer_size >= 256 * 1024 * 1024 {
+                return None;
+            }
+            pool.reset(buffer_size * 2);
+        }
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        texture.get_bytes(
+            pixels.as_mut_ptr() as *mut _,
+            width * 4,
+            metal::MTLRegion::new_2d(0, 0, width, height),
+            0,
+        );
+        Some(pixels)
+    }
+
     fn draw_primitives(
         &mut self,
         scene: &Scene,
         instance_buffer: &mut InstanceBuffer,
-        drawable: &metal::MetalDrawableRef,
+        target: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
         let command_queue = self.command_queue.clone();
@@ -430,7 +469,7 @@ impl MetalRenderer {
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
-            drawable,
+            target,
             viewport_size,
             |color_attachment| {
                 color_attachment.set_load_action(metal::MTLLoadAction::Clear);
@@ -467,7 +506,7 @@ impl MetalRenderer {
 
                     command_encoder = new_command_encoder(
                         command_buffer,
-                        drawable,
+                        target,
                         viewport_size,
                         |color_attachment| {
                             color_attachment.set_load_action(metal::MTLLoadAction::Load);
@@ -1158,7 +1197,7 @@ impl MetalRenderer {
 
 fn new_command_encoder<'a>(
     command_buffer: &'a metal::CommandBufferRef,
-    drawable: &'a metal::MetalDrawableRef,
+    target: &'a metal::TextureRef,
     viewport_size: Size<DevicePixels>,
     configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
 ) -> &'a metal::RenderCommandEncoderRef {
@@ -1167,7 +1206,7 @@ fn new_command_encoder<'a>(
         .color_attachments()
         .object_at(0)
         .unwrap();
-    color_attachment.set_texture(Some(drawable.texture()));
+    color_attachment.set_texture(Some(target));
     color_attachment.set_store_action(metal::MTLStoreAction::Store);
     configure_color_attachment(color_attachment);
 

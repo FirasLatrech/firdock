@@ -881,6 +881,8 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    #[cfg(feature = "drive")]
+    painted_text: Vec<(String, Bounds<Pixels>)>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
@@ -1265,6 +1267,8 @@ impl Window {
             active,
             hovered,
             needs_present,
+            #[cfg(feature = "drive")]
+            painted_text: Vec::new(),
             last_input_timestamp,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
@@ -1938,6 +1942,8 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        #[cfg(feature = "drive")]
+        self.painted_text.clear();
 
         // Restore the previously-used input handler.
         if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -2000,6 +2006,38 @@ impl Window {
         self.invalidator.wake();
 
         ArenaClearNeeded
+    }
+
+    /// Firdock patch: hands the window an event as if macOS had sent it, for tests.
+    #[cfg(feature = "drive")]
+    pub fn simulate_event(&mut self, event: PlatformInput, cx: &mut App) {
+        self.dispatch_event(event, cx);
+    }
+
+    /// Firdock patch: everything written in the last frame and where, for tests.
+    #[cfg(feature = "drive")]
+    pub fn painted_text(&self) -> &[(String, Bounds<Pixels>)] {
+        &self.painted_text
+    }
+
+    /// Notes a painted text, unless it's scrolled or cut out of sight.
+    #[cfg(feature = "drive")]
+    pub(crate) fn note_text(&mut self, text: &str, bounds: Bounds<Pixels>) {
+        let seen = bounds.intersect(&self.content_mask().bounds);
+        if seen.size.width > px(1.) && seen.size.height > px(1.) {
+            self.painted_text.push((text.to_string(), seen));
+        }
+    }
+
+    /// Firdock patch: draws the window as it is now into memory, whether it's on screen or not, for
+    /// tests. Returns the width, the height and premultiplied BGRA pixels.
+    #[cfg(feature = "drive")]
+    pub fn snapshot(&mut self, cx: &mut App) -> Option<(u32, u32, Vec<u8>)> {
+        self.refresh();
+        self.draw(cx).clear();
+        let size = self.viewport_size.to_device_pixels(self.scale_factor);
+        let pixels = self.platform_window.snapshot(&self.rendered_frame.scene, size)?;
+        Some((i32::from(size.width) as u32, i32::from(size.height) as u32, pixels))
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {

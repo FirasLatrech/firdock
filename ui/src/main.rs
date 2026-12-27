@@ -1,5 +1,7 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
 mod data;
+#[cfg(feature = "drive")]
+mod drive;
 mod input;
 mod keys;
 mod logos;
@@ -57,6 +59,8 @@ pub fn open_window(cx: &mut App) {
             titlebar: Some(TitlebarOptions { title: Some(channel::name().into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
             window_background: WindowBackgroundAppearance::Blurred,
             window_min_size: Some(size(px(760.), px(460.))),
+            show: !cfg!(feature = "drive"),
+            focus: !cfg!(feature = "drive"),
             ..Default::default()
         },
         |window, cx| cx.new(|cx| ui::Root::new(window, cx)),
@@ -86,7 +90,11 @@ fn main() {
             }
         });
         cx.set_menus(vec![Menu { name: channel::name().into(), items: vec![MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {}", channel::name()), Quit)] }]);
-        status::install(cx);
+        if !cfg!(feature = "drive") {
+            status::install(cx);
+        }
         open_window(cx);
+        #[cfg(feature = "drive")]
+        drive::install(cx);
     });
 }
