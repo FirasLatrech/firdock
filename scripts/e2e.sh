@@ -175,7 +175,7 @@ def serve(name, at, port):
 for a in sys.argv[2:]: threading.Thread(target=serve, args=a.split(",")).start()
 PY
 on_mac() { python3 "$T/mac.py" "$T/big" "$@" & sleep 0.5; }
-on_mac only4,127.0.0.1,18091 only6,::1,18092 all,0.0.0.0,18093 udp4,127.0.0.1,18091 udpall,0.0.0.0,18093
+on_mac only4,127.0.0.1,18091 only6,::1,18092 all,0.0.0.0,18093 udp4,127.0.0.1,18091 udpall,0.0.0.0,18093; mac=$!
 # Nobody has the last port.
 ASK='for p in 18091 18092 18093; do echo hi | nc -w 5 $MAC $p; done | sed "s/ [0-9a-f]*$//" | tr "\n" " "; wget -T 5 -O- http://$MAC:18094 2>&1 | grep -o refused'
 ALL="only4 got 3 only6 got 3 all got 3 refused"
@@ -305,6 +305,7 @@ if [ -e "$OURS" ]; then OURS=; echo "skipped: there is a daemon.json already"; e
     check "other machines only get to what's published for everyone" "$NO_WAY" no_way
     rm -f "$OURS"; OURS=; $D stop >/dev/null; $D start >/dev/null
 fi
+kill $mac
 
 echo "== sleep"
 status() { $D status | cut -d' ' -f1; }
