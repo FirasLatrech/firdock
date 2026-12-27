@@ -60,16 +60,22 @@ The apps aren't signed by Apple. The first open from the DMG needs "Open Anyway"
 
 ## Use
 
-Open Firdock from Applications, or use the CLI inside it. The examples below use the daily app's CLI: for Dev, use `"Firdock Dev.app/Contents/MacOS/firdock-cli"` or `target/release/firdock`, and the `firdock-dev` context.
+Open Firdock from Applications and follow the first sheet. It asks before each step, shows whether it worked, and Settings (⌘,) can undo all of it: the Docker context, the commands in your terminal, `*.firdock.local` with trusted HTTPS, and starting on login. Then `docker` works in every terminal.
+
+From a terminal the same is `firdock setup`, and `firdock setup --undo` puts everything back. The CLI is inside the app: `/Applications/Firdock.app/Contents/MacOS/firdock-cli`, and `"Firdock Dev.app/Contents/MacOS/firdock-cli"` or `target/release/firdock` for Dev, with the `firdock-dev` context.
 
 ```bash
-alias firdock=/Applications/Firdock.app/Contents/MacOS/firdock-cli
 firdock start
-firdock setup
 docker --context firdock run --rm -p 8080:80 nginx:alpine
 ```
 
-`setup` adds a `firdock` context and leaves your current context unchanged. `firdock stop` shuts down cleanly. `firdock version` shows which app, data folder and VM image are used.
+`firdock status` says how it is, what's wrong and what to do. `firdock stop` shuts down cleanly, `firdock restart` starts again, and `firdock repair` repairs a damaged Docker disk and keeps the old one. `firdock version` shows which app, data folder and VM image are used.
+
+What your Mac knows works in Docker too:
+
+- **Services on your Mac's `localhost`** are at `host.docker.internal`, over TCP and UDP, from containers, builds and machines.
+- **SSH keys:** mount `/run/host-services/ssh-auth.sock` to use your Mac's SSH agent. Machines have it already.
+- **Certificates** you've added to macOS, and your Mac's **proxy**, count for pulls, pushes and builds. Containers' connections to web servers go through the proxy as well. `proxies` in `daemon.json` replaces the Mac's.
 
 Linux machines are full distros that share your Mac folders:
 
@@ -78,7 +84,7 @@ firdock machine create ubuntu
 firdock shell ubuntu
 ```
 
-Add `--arch amd64` for an x86 machine through Rosetta, and `--platform linux/amd64` for x86 containers.
+Add `--arch amd64` for an x86 machine through Rosetta, and `--platform linux/amd64` for x86 containers. arm/v7, arm/v6, 386, ppc64le, riscv64 and s390x run through QEMU, much slower.
 
 Copy your work from OrbStack or Docker Desktop. See the sizes first, because a selection that doesn't fit the Mac's free disk with a 5 GB margin is refused:
 
@@ -92,21 +98,19 @@ firdock import --only myproject --start
 - Containers are created but not started. `--start` starts the newly imported ones that are running on the source. Files written inside a container, outside any volume, aren't copied.
 - A volume in use by a running container can copy inconsistently. You get a warning, and nothing is stopped for you.
 
-To enable `*.firdock.local` in browsers, run the commands printed by:
-
-```bash
-firdock setup-domains
-```
-
 ## Settings
 
-| Setting | Default |
-| --- | --- |
-| `FIRDOCK_CPUS` | All cores |
-| `FIRDOCK_MEMORY_GIB` (maximum) | Half of RAM, up to 8 |
-| `FIRDOCK_DISK_GIB` (sparse, set on first start) | 128 |
-| `FIRDOCK_DISK_SYNC` (`full` or `fsync`, see [Speed](#speed)) | `full` |
-| `~/.firdock/config/daemon.json` (replaces the built-in `image/daemon.json`) | Not set |
+They're in the app (⌘,), or `firdock config`. A `FIRDOCK_*` variable wins over the file, `~/.firdock/config.json`. A setting that makes no sense never keeps the VM from starting: it falls back to the default, and `firdock status` says so.
+
+| Setting | Variable | Default |
+| --- | --- | --- |
+| `cpus` | `FIRDOCK_CPUS` | All cores |
+| `memory_gib` (maximum) | `FIRDOCK_MEMORY_GIB` | Half of RAM, up to 8 |
+| `disk_gib` (sparse, can be made bigger later) | `FIRDOCK_DISK_GIB` | 128 |
+| `disk_sync` (`full` or `fsync`, see [Speed](#speed)) | `FIRDOCK_DISK_SYNC` | `full` |
+| `idle_secs` (0 never sleeps) | `FIRDOCK_IDLE_SECS` | 90 |
+
+Docker's own settings replace the built-in `image/daemon.json`. The app and `firdock config docker` check them before they count, and restart only Docker.
 
 ## Domains
 
@@ -147,7 +151,7 @@ This one builds a VM of its own, records every write to its disk, and cuts the p
 
 ## Speed
 
-Measured on an M2 Pro at default settings, November's build against December's, with the app closed. CPU is a share of one core. Idle and health check rows are the average of two 15-second samples with nginx, Postgres and Redis running. They were taken before the VM got its own kernel, which used slightly less in a direct comparison. The last five rows compare the morning and the evening of December 26.
+Measured on an M2 Pro at default settings, November's build against December's, with the app closed. CPU is a share of one core. Idle and health check rows are the average of two 15-second samples with nginx, Postgres and Redis running. They were taken before the VM got its own kernel, which used slightly less in a direct comparison. The last seven rows compare the morning of December 26 with the evening of December 27.
 
 | | Before | Now |
 | --- | --- | --- |
@@ -162,10 +166,12 @@ Measured on an M2 Pro at default settings, November's build against December's, 
 | VM ready | 0.5 s | 0.36 s |
 | Reading from a published port | 5 Gb/s | 41 Gb/s straight to the VM (see below), 5.6 Gb/s otherwise |
 | Another client's paused download | Froze Docker and every port | No effect |
-| `docker run --rm alpine true` | 558 ms | 56 ms |
-| `docker run -d` and `docker rm -f` | 586 ms | 105 ms |
-| `docker compose up` with three services | 956 ms | 244 ms |
-| `docker build` with four steps | 3.5 s | 0.76 s |
+| `docker run --rm alpine true` | 558 ms | 34 ms |
+| `docker run -d` and `docker rm -f` | 586 ms | 89 ms |
+| `docker run -p` with nginx, and `docker rm -f` | 783 ms | 99 ms |
+| `docker compose up` with three services | 956 ms | 212 ms |
+| `docker compose down` | 578 ms | 170 ms |
+| `docker build` with four steps | 3.5 s | 0.77 s |
 | Written to the disk per `docker run --rm` | 1.8 MB, 88 flushes | 80 KB, next to no flushes |
 
 - **Sleep.** After 90 seconds with nothing running, nobody connected and no machine on, the VM stops and only the daemon stays, with about 2 MB. The next request starts it again. While asleep, `docker ps` and `docker ps -a` are answered from what's known, and an open event stream just waits. `FIRDOCK_IDLE_SECS` changes the wait, and 0 turns sleeping off.
@@ -174,6 +180,7 @@ Measured on an M2 Pro at default settings, November's build against December's, 
 - **Boot.** Every driver a start needs is part of the kernel (`image/kernel/firdock.config`), so there's no first boot stage and nothing to load. The tests check that no device is left without a driver.
 - **Docker waits for the disk once per answer.** It flushes after every step of its bookkeeping, about 90 times for one `docker run`, at 4 to 5 ms each. The VM's kernel only keeps those steps in order (`image/kernel/patches/21`), and the agent holds back whatever Docker says until everything before it is on disk (`crates/agent/src/late.rs`). So what Docker has confirmed survives a power cut: in 800 simulated ones (`scripts/e2e-power-cut.sh`) nothing was lost. With a flush at every step it was 100 of 200, because Docker doesn't flush the folders it renames files in. What containers flush themselves is flushed right away, as before. If your own `daemon.json` opens another way to Docker (`hosts` or `containerd`), nothing is held back and every step waits again.
 - **`docker run --rm` doesn't wait for what nobody will miss** (`crates/agent/src/door.rs`). Docker deletes such a container when it ends, and also when it finds one after a power cut. So answers about it don't wait for the disk, unless it can write to a volume. And the command returns when the container has ended: removing it takes some 15 ms more, and only requests that could notice wait for that.
+- **Docker's engine is our own build** (`image/moby`), version 29.5.2 with 17 small patches, and containerd 2.2.0 with two. Docker asked containerd 164 things for one `docker run --rm alpine true` and did most of its work twice. That takes 15 ms and half of its CPU time off a run, and 40 MB of memory off an idle engine. Nothing in it remembers an old answer. `scripts/e2e-engine.sh` looks for what this could break.
 - **crun starts the containers**, in a third of the time `runc` needs. That's about 18 ms less for a `docker run`, 10 ms less for a `docker exec`, and half the CPU for every health check. Of 105 cases compared side by side, 94 were identical and the others differed only in wording or in how `/dev` looks. We build version 1.32 ourselves (`image/Dockerfile`), because older ones gave `--pid=host` containers a process namespace of their own, and patch it so `docker run` ends with 126 and 127 when it should. `--runtime runc` still works, containers made with `runc` keep it, and so does everyone with a `daemon.json` of their own that doesn't name crun.
 - **A shim is always waiting** (`crates/shim`). containerd runs one next to each container, a Go program that needs 3 ms to get going, and once more after the container's end. The spare one takes about 3.5 MB.
 - **A container's network goes without a wait.** Linux waited twice, 5 to 30 ms each, until nothing could use the network device any more (`image/kernel/patches/22`).
@@ -213,8 +220,8 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 | Part | Memory |
 | --- | --- |
 | VM asleep | 0 MB |
-| VM, before Docker is first used | 160 MB |
-| VM, after Docker has started | 295 MB |
+| VM, before Docker is first used | 163 MB |
+| VM, after Docker has started | 252 MB |
 | VM, with nginx, Postgres and Redis running | 395 MB |
 | `firdock daemon` | 14 MB, or 2 MB asleep |
 | App, window open (November's build) | 74 MB |
@@ -230,18 +237,20 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 
 ## Known gaps
 
-- **Bind mount ownership:** files in Mac folders belong to whichever user asks. `chown` works, but only until the VM stops, because macOS's file server doesn't store it.
-- **File watching:** a file or folder moved on the Mac shows up as deleted and created, not as moved.
-- **Small files on bind mounts:** creating files, and reading them for the first time, still takes several trips to macOS. November's comparison had OrbStack 2.4x and 5x faster at those; both have become about twice as fast since, and the comparison hasn't been repeated.
-- **Domains:** HTTP and HTTPS only. Containers aren't reachable by IP from macOS, and raw TCP ports need `-p`. If the VM's DHCP address changes, restart Firdock.
-- **`host.docker.internal`:** resolves to the Mac's gateway address, so services bound only to `127.0.0.1` on the Mac aren't reachable.
+- **Small files in Mac folders:** creating files still takes three trips to macOS each. November's comparison had OrbStack 2.4x faster at that, and it hasn't been repeated.
+- **Owners in Mac folders** last: `chown` is kept with the file. But if a file is changed with `chmod`, `ditto` or a plain `cp` on the Mac while the VM is off, its owner is lost. `ls -l` on the Mac shows a `T` on files with a stored owner.
+- **Domains:** HTTP and HTTPS only. Containers aren't reachable by IP from macOS, and raw TCP ports need `-p`.
+- **Ports 28080 and 28443** can't be published, because Firdock's own proxy uses them in the VM.
 - **Kernel:** there's no fentry tracing and no `/dev/kvm`.
-- **Emulation:** only x86-64 runs, through Rosetta. arm/v7, 386 and riscv64 builds fail. Elasticsearch x86's seccomp check fails under Rosetta.
+- **Emulation:** x86 Elasticsearch from 8.15 doesn't start under Rosetta. Use its arm64 image.
 - **Machines:** NixOS isn't supported, cloning copies every file, and there's no built-in SSH server yet.
-- **Not built yet:** first-run setup in the app (context, domains, CA), macOS proxy and certificate sync, a bundled `docker` client, start on login, Kubernetes, and an integrated terminal and file manager in the app.
+- **App:** VoiceOver can't read it yet.
+- **Not built yet:** Kubernetes.
+
+What was tried with real projects is in [docs/compatibility.md](docs/compatibility.md), and what was broken on purpose in [docs/robustness.md](docs/robustness.md).
 
 ## Credits
 
-The VM runs Linux (GPL-2.0-only) with patches from [Kiri](https://github.com/libracoder/kiri), whose rules for reporting file changes (Apache-2.0) `watch.rs` follows, and with our own. See [image/kernel](image/kernel/README.md). Containers are started by [crun](https://github.com/containers/crun) (GPL-2.0-or-later) with a small patch.
+The VM runs Linux (GPL-2.0-only) with patches from [Kiri](https://github.com/libracoder/kiri), whose rules for reporting file changes (Apache-2.0) `watch.rs` follows, and with our own. See [image/kernel](image/kernel/README.md). Containers are started by [crun](https://github.com/containers/crun) (GPL-2.0-or-later) with small patches. Docker's engine and containerd (Apache-2.0) are built with the changes in [image/moby](image/moby/README.md). [QEMU](https://www.qemu.org) (GPL-2.0) runs programs for other processors.
 
 The app uses GPUI (Apache-2.0) with Firkit's fixes, Cal Sans (OFL), Solar icons (CC BY 4.0), and brand logos from SVG Logos (CC0), Devicon (MIT) and Simple Icons (CC0), regenerated with `scripts/gen-logos.py`. Brand names and logos belong to their owners. Licenses are in `ui/assets` and `ui/vendor/gpui`.

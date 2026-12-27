@@ -479,6 +479,8 @@ impl TextLayout {
             .bounds
             .with_context(|| format!("prepaint has not been performed on {text}"))
             .unwrap();
+        #[cfg(feature = "drive")]
+        window.note_text(text, bounds);
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;

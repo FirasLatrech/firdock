@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:29 +0000
+Subject: [PATCH] gc: Schedule nothing while there's nothing to collect
+
+After every collection the next one was scheduled, and when there was nothing to
+do then, another one, for ever. That wakes an idle machine every few seconds.
+Now the next deletion schedules it.
+
+diff --git a/plugins/gc/scheduler.go b/plugins/gc/scheduler.go
+index 65fc5d9..48bcd0d 100644
+--- a/plugins/gc/scheduler.go
++++ b/plugins/gc/scheduler.go
+@@ -256,11 +256,12 @@ func (s *gcScheduler) run(ctx context.Context) {
+ 		select {
+ 		case <-schedC:
+ 			// Check if garbage collection can be skipped because
+-			// it is not needed or was not requested and reschedule
+-			// it to attempt again after another time interval.
++			// it is not needed or was not requested. Nothing is
++			// scheduled then until an event asks for it, so an idle
++			// system isn't woken up.
+ 			if !triggered && lastCollection != nil && deletions == 0 &&
+ 				(s.mutationThreshold == 0 || mutations < s.mutationThreshold) {
+-				schedC, nextCollection = schedule(interval)
++				schedC, nextCollection = nil, nil
+ 				continue
+ 			}
+ 		case e := <-s.eventC:
+@@ -286,6 +287,9 @@ func (s *gcScheduler) run(ctx context.Context) {
+ 					// TODO(dmcg): track re-schedules for tuning schedule config
+ 					schedC, nextCollection = schedule(s.scheduleDelay)
+ 				}
++			} else if nextCollection == nil && lastCollection != nil && deletions > 0 {
++				// Fewer than the threshold, but they mustn't wait forever.
++				schedC, nextCollection = schedule(interval)
+ 			}
+ 
+ 			continue
+diff --git a/plugins/gc/scheduler_test.go b/plugins/gc/scheduler_test.go
+index 643d376..79bf7f4 100644
+--- a/plugins/gc/scheduler_test.go
++++ b/plugins/gc/scheduler_test.go
+@@ -147,6 +147,36 @@ func TestTrigger(t *testing.T) {
+ 	}
+ }
+ 
++func TestDeletionAfterQuietTime(t *testing.T) {
++	for _, threshold := range []int{0, 5} {
++		cfg := &config{
++			// Schedules every 5ms after the first collection
++			PauseThreshold:    0.5,
++			DeletionThreshold: threshold,
++			StartupDelay:      tomlext.Duration(time.Millisecond),
++		}
++		tc := &testCollector{
++			d: time.Millisecond,
++		}
++		ctx, cancel := context.WithCancel(context.Background())
++		scheduler := newScheduler(tc, cfg)
++		go scheduler.run(ctx)
++
++		// Long enough for the scheduler to find nothing to do
++		time.Sleep(100 * time.Millisecond)
++		if c := tc.runCount(); c != 1 {
++			t.Errorf("threshold %d: unexpected gc run count %d, expected 1", threshold, c)
++		}
++
++		tc.trigger(true)
++		time.Sleep(100 * time.Millisecond)
++		if c := tc.runCount(); c != 2 {
++			t.Errorf("threshold %d: unexpected gc run count %d after a deletion, expected 2", threshold, c)
++		}
++		cancel()
++	}
++}
++
+ func TestStartupDelay(t *testing.T) {
+ 	var (
+ 		startupDelay = time.Millisecond * 20

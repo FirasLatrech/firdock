@@ -2,8 +2,8 @@
 //
 // `docker run --rm` needn't. Docker deletes such a container when it ends, and also when it finds one after a
 // power cut, so nothing is lost if it never got to the disk, unless it writes to something that stays. And who
-// waits for its removal is told when it has ended. The removal itself takes some 15 ms more, and only requests
-// that could notice wait for it.
+// waits for its removal is told when its process has ended (image/moby, patch 06). Taking down its network and
+// removing it takes some 20 ms more, and only requests that could notice wait for it.
 //
 // Whatever isn't a plain request like the docker command sends them takes the usual way.
 
@@ -26,6 +26,7 @@ const REMOVAL: Duration = Duration::from_secs(2);
 struct Brief {
     name: String,
     keeps: bool,
+    claims: bool,
     ended: Option<Instant>,
 }
 
@@ -46,6 +47,8 @@ pub fn forget() {
 }
 
 async fn until_removed() {
+    // Others may end in the meantime, all the time.
+    let asked = Instant::now();
     loop {
         let removed = GONE.notified();
         tokio::pin!(removed);
@@ -53,7 +56,7 @@ async fn until_removed() {
         let left = {
             let mut brief = BRIEF.lock().unwrap();
             brief.retain(|_, c| c.ended.is_none_or(|t| t.elapsed() < REMOVAL));
-            brief.values().filter_map(|c| c.ended).map(|t| REMOVAL.saturating_sub(t.elapsed())).max()
+            brief.values().filter_map(|c| c.ended).filter(|t| *t <= asked).map(|t| REMOVAL.saturating_sub(t.elapsed())).max()
         };
         let Some(left) = left else { return };
         let _ = tokio::time::timeout(left, removed).await;
@@ -77,10 +80,14 @@ struct Talk {
     asked: bool,
     at_once: bool,
     create: Option<String>,
+    login: bool,
     keeps: bool,
+    claims: bool,
     ends: Option<String>,
     /// Output, a log or files, which confirm nothing once they've begun.
     stream: bool,
+    /// The request may take over the connection. The answer tells whether it has.
+    offered: bool,
 }
 
 fn find(data: &[u8], what: &[u8]) -> Option<usize> {
@@ -97,7 +104,7 @@ fn keeps(create: &Value) -> bool {
     let h = &create["HostConfig"];
     let stays = |path: &str| {
         let mac = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"].iter().any(|r| path.strip_prefix(r).is_some_and(|p| p.is_empty() || p.starts_with('/')));
-        let sock = path == "/var/run/docker.sock" || path == "/run/docker.sock";
+        let sock = ["/var/run/docker.sock", "/run/docker.sock", crate::mac::SSH_SOCK].contains(&path);
         !(mac || sock) || path.split('/').any(|p| p == "..")
     };
     let any = |v: &Value, f: &dyn Fn(&Value) -> bool| match v {
@@ -116,6 +123,22 @@ fn keeps(create: &Value) -> bool {
                 _ => true,
             }
         })
+}
+
+/// Whether a container has something that others could want, or see, right after its process has ended: a published
+/// port, an address or a name of its own in a network, or other processes, which aren't stopped along with it.
+fn claims(create: &Value) -> bool {
+    let h = &create["HostConfig"];
+    let some = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    let mut networks = create["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flat_map(|e| e.values());
+    ["PortBindings", "PublishAllPorts", "PidMode"].iter().any(|k| some(&h[k])) || networks.any(|n| some(&n["IPAMConfig"]) || some(&n["Aliases"]))
 }
 
 impl Talk {
@@ -154,7 +177,7 @@ impl Talk {
             // More than one request at once: answers can't be told apart any more.
             return self.give_up();
         }
-        if self.create.is_some() {
+        if self.create.is_some() || self.login {
             self.buf.extend(data);
         }
         self.reading = Reading::Body(left - data.len());
@@ -163,10 +186,14 @@ impl Talk {
         }
         self.reading = Reading::Head;
         let body = std::mem::take(&mut self.buf);
+        if std::mem::take(&mut self.login) {
+            crate::mac::before_login(&body);
+        }
         if self.create.is_some() {
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
             if v["HostConfig"]["AutoRemove"] == true {
                 self.keeps = keeps(&v);
+                self.claims = claims(&v);
                 self.at_once = !self.keeps;
             } else {
                 self.create = None;
@@ -176,7 +203,7 @@ impl Talk {
 
     fn head(&mut self, all: &mut Vec<u8>, end: usize) -> bool {
         let unanswered = std::mem::replace(&mut self.asked, true);
-        (self.at_once, self.create, self.ends, self.stream) = (false, None, None, false);
+        (self.at_once, self.create, self.ends, self.stream, self.offered) = (false, None, None, false, false);
         let Some(head) = std::str::from_utf8(&all[..end]).ok().filter(|_| !unanswered) else {
             self.give_up();
             return true;
@@ -199,10 +226,13 @@ impl Talk {
         if parts.first().is_some_and(|v| v.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))) {
             parts.remove(0);
         }
-        self.stream = matches!((method, &parts[..]), ("POST", ["containers", _, "attach"] | ["exec", _, "start"]) | ("GET", ["containers", _, "logs" | "stats" | "archive" | "export"] | ["images", .., "get"]));
+        let raw = matches!((method, &parts[..]), ("POST", ["containers", _, "attach"] | ["exec", _, "start"]));
+        self.stream = raw || matches!((method, &parts[..]), ("GET", ["containers", _, "logs" | "stats" | "archive" | "export"] | ["images", .., "get"]));
+        // For these two Docker needs no `Upgrade`.
+        upgrade |= raw;
         let mut brief = BRIEF.lock().unwrap();
         let mut hold = true;
-        let mut early = false;
+        let mut early = None;
         match parts[..] {
             ["_ping"] | ["version"] => (self.at_once, hold) = (true, false),
             ["containers", "create"] if method == "POST" => {
@@ -222,7 +252,8 @@ impl Talk {
                         self.at_once = !c.keeps;
                         hold = c.ended.is_some();
                         if *what == ["wait"] && param("condition") == "removed" {
-                            early = true;
+                            // What it wrote to something that stays goes to the disk with Docker's last steps.
+                            early = Some(if c.keeps || c.claims { "condition=next-exit" } else { "condition=firdock-ended" });
                             self.ends = Some(id);
                         }
                     }
@@ -230,14 +261,15 @@ impl Talk {
                 }
             }
             ["images", ..] => hold = method == "DELETE" || parts == ["images", "prune"],
-            ["build" | "session" | "grpc" | "events" | "exec" | "auth" | "distribution", ..] => hold = false,
+            ["auth"] => (self.login, hold) = (length <= MAX_CREATE, false),
+            ["build" | "session" | "grpc" | "events" | "exec" | "distribution", ..] => hold = false,
             _ => {}
         }
         hold &= brief.values().any(|c| c.ended.is_some());
         drop(brief);
-        if early {
+        if let Some(condition) = early {
             let line = find(all, b"\r\n").unwrap_or(0);
-            let first = String::from_utf8_lossy(&all[..line]).replace("condition=removed", "condition=next-exit");
+            let first = String::from_utf8_lossy(&all[..line]).replace("condition=removed", condition);
             let shift = first.len() - line;
             all.splice(..line, first.into_bytes());
             return self.rest(all, end + shift, length, upgrade, chunked, hold);
@@ -249,6 +281,7 @@ impl Talk {
         if upgrade && !chunked {
             // What follows belongs to this request.
             self.reading = Reading::Stream;
+            self.offered = true;
         } else if chunked {
             self.give_up();
         } else {
@@ -260,6 +293,11 @@ impl Talk {
     /// Takes what Docker sends. Returns whether that may go on before everything is on disk.
     fn answer(&mut self, data: &[u8]) -> bool {
         self.asked = false;
+        if std::mem::take(&mut self.offered) && !data.starts_with(b"HTTP/1.1 101") && find(data, b"application/vnd.docker.").is_none() {
+            // Refused, or done already. What comes next is a request like any other.
+            self.reading = Reading::Head;
+            self.stream = false;
+        }
         if let Some(name) = &self.create {
             self.buf.extend(data);
             let id = find(&self.buf, b"\"Id\":\"").and_then(|at| std::str::from_utf8(self.buf.get(at + 6..at + 70)?).ok()).filter(|id| is_id(id));
@@ -268,7 +306,7 @@ impl Talk {
                 if brief.len() >= MAX_BRIEF {
                     brief.clear();
                 }
-                brief.insert(id.to_string(), Brief { name: name.clone(), keeps: self.keeps, ended: None });
+                brief.insert(id.to_string(), Brief { name: name.clone(), keeps: self.keeps, claims: self.claims, ended: None });
             }
             // Refused, or not like Docker answers.
             if id.is_some() || !self.buf.starts_with(b"HTTP/1.1 201") || self.buf.len() > MAX_HEAD {
@@ -332,7 +370,7 @@ mod tests {
         assert!(t.answer(&created(ID)), "nothing of it has to be on disk");
         // The same connection goes on with the wait.
         let (sent, hold) = t.ask(post(&format!("/containers/{ID}/wait?condition=removed"), ""));
-        assert!(String::from_utf8(sent).unwrap().starts_with(&format!("POST /v1.47/containers/{ID}/wait?condition=next-exit HTTP/1.1\r\n")) && !hold);
+        assert!(String::from_utf8(sent).unwrap().starts_with(&format!("POST /v1.47/containers/{ID}/wait?condition=firdock-ended HTTP/1.1\r\n")) && !hold);
         assert!(t.answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
         assert!(!other.ask(post("/containers/job/start", "")).1 && other.answer(b"HTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!other.ask(b"GET /v1.47/containers/json?all=1 HTTP/1.1\r\n\r\n".to_vec()).1, "it still runs");
@@ -382,6 +420,31 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_takes_over_the_connection() {
+        let exec = |head: &str| format!("POST /v1.47/exec/abc/start HTTP/1.1\r\n{head}Content-Length: 2\r\n\r\n{{}}").into_bytes();
+        for head in ["Upgrade: tcp\r\n", ""] {
+            let mut t = Talk::default();
+            t.ask(exec(head));
+            // A client may send input before it has seen the answer.
+            assert_eq!(t.ask(b"early".to_vec()), (b"early".to_vec(), false));
+            assert!(!t.answer(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n"));
+            assert_eq!(t.ask(b"no line end".to_vec()), (b"no line end".to_vec(), false), "input goes on at once");
+            assert!(t.answer(b"output"));
+            // Refused, or nothing to stream: the connection is used for the next request.
+            for refused in ["HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"] {
+                let mut t = Talk::default();
+                t.ask(exec(head));
+                assert!(!t.answer(refused.as_bytes()));
+                t.ask(post("/volumes/create", "{}"));
+                assert!(!t.answer(b"HTTP/1.1 201 Created\r\n\r\n") && !t.answer(b"{}"), "this has to be on disk");
+                t.ask(post("/containers/create", r#"{"HostConfig":{"AutoRemove":true}}"#));
+                assert!(t.answer(&created(&"d".repeat(64))));
+            }
+        }
+        gone(&"d".repeat(64));
+    }
+
+    #[test]
     fn requests_can_come_in_pieces() {
         let whole = post("/containers/create", r#"{"HostConfig":{"AutoRemove":true}}"#);
         let id = "c".repeat(64);
@@ -399,10 +462,42 @@ mod tests {
     }
 
     #[test]
+    fn what_others_could_want_is_given_back_first() {
+        let c = |v: Value| claims(&v);
+        let usual = json!({"HostConfig": {"PortBindings": {}, "PublishAllPorts": false, "PidMode": ""}, "NetworkingConfig": {"EndpointsConfig": {"default": {"IPAMConfig": null, "Aliases": null}}}});
+        assert!(!c(json!({})) && !c(usual));
+        assert!(c(json!({"HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}})) && c(json!({"HostConfig": {"PublishAllPorts": true}})));
+        assert!(c(json!({"HostConfig": {"PidMode": "host"}})));
+        assert!(c(json!({"NetworkingConfig": {"EndpointsConfig": {"n": {"IPAMConfig": {"IPv4Address": "10.0.0.5"}}}}})));
+        assert!(c(json!({"NetworkingConfig": {"EndpointsConfig": {"n": {"Aliases": ["db"]}}}})));
+        // It's told that it can go when it has stopped, not when its process has ended.
+        let id = "d".repeat(64);
+        let mut t = Talk::default();
+        t.ask(post("/containers/create", r#"{"HostConfig":{"AutoRemove":true,"PublishAllPorts":true}}"#));
+        t.answer(&created(&id));
+        let (sent, _) = t.ask(post(&format!("/containers/{id}/wait?condition=removed"), ""));
+        assert!(String::from_utf8(sent).unwrap().contains("condition=next-exit HTTP/1.1"));
+        gone(&id);
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_what_ends_later() {
+        let (first, later) = ("e".repeat(64), "f".repeat(64));
+        let ended = |id: &str| BRIEF.lock().unwrap().insert(id.to_string(), Brief { name: String::new(), keeps: false, claims: false, ended: Some(Instant::now()) });
+        ended(&first);
+        let wait = tokio::spawn(until_removed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ended(&later);
+        gone(&first);
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait).await.is_ok());
+        gone(&later);
+    }
+
+    #[test]
     fn what_stays_is_kept() {
         let k = |h: Value| keeps(&json!({"HostConfig": h}));
         assert!(!k(json!({})) && !k(json!({"Binds": null, "Mounts": [], "VolumesFrom": null})));
-        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock"]})));
+        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock", "/run/host-services/ssh-auth.sock:/agent"]})));
         assert!(k(json!({"Binds": ["data:/w"]})) && k(json!({"Binds": ["/data/x:/w"]})) && k(json!({"Binds": ["/Users/../data:/w"]})) && k(json!({"Binds": ["/Usersx:/w"]})));
         assert!(!k(json!({"Mounts": [{"Type": "bind", "Source": "/Users/me"}, {"Type": "tmpfs"}, {"Type": "volume"}]})));
         assert!(k(json!({"Mounts": [{"Type": "volume", "Source": "data"}]})) && k(json!({"Mounts": [{"Type": "cluster"}]})));

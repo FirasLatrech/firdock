@@ -516,6 +516,7 @@ impl MacWindowState {
         }
     }
 
+    #[cfg_attr(feature = "drive", allow(dead_code))]
     fn resume_display_link(&mut self) {
         if let Some(display_link) = self.display_link.as_mut() {
             display_link.start().log_err();
@@ -1240,6 +1241,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn activate(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let window = self.0.lock().native_window;
         let executor = self.0.lock().executor.clone();
         executor
@@ -1365,6 +1370,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn minimize(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let window = self.0.lock().native_window;
         unsafe {
             window.miniaturize_(nil);
@@ -1372,6 +1381,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn zoom(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let this = self.0.lock();
         let window = this.native_window;
         this.executor
@@ -1384,6 +1397,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn toggle_fullscreen(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         let this = self.0.lock();
         let window = this.native_window;
         this.executor
@@ -1406,6 +1423,34 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    // Firdock patch: a hidden window has no display link. It draws a moment after something changed, so a
+    // script sees what a visible one would show, and it costs about the same.
+    #[cfg(feature = "drive")]
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        use crate::dispatch_sys::{DISPATCH_TIME_NOW, dispatch_after_f, dispatch_time};
+        unsafe extern "C" fn tick(view: *mut c_void) {
+            unsafe {
+                get_window_state(&*(view as id)).lock().pacer.paused.store(true, Ordering::SeqCst);
+                step(view);
+                let _: () = msg_send![view as id, release];
+            }
+        }
+        let lock = self.0.as_ref().lock();
+        let (pacer, view) = (lock.pacer.clone(), lock.native_view.as_ptr());
+        pacer.paused.store(true, Ordering::SeqCst);
+        Some(Rc::new(move || {
+            *pacer.wanted.lock() = Instant::now();
+            if pacer.paused.swap(false, Ordering::SeqCst) {
+                unsafe {
+                    let _: id = msg_send![view, retain];
+                    let soon = dispatch_time(DISPATCH_TIME_NOW as u64, 16_000_000);
+                    dispatch_after_f(soon, crate::dispatch_get_main_queue(), view as *mut c_void, Some(tick));
+                }
+            }
+        }))
+    }
+
+    #[cfg(not(feature = "drive"))]
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         let lock = self.0.as_ref().lock();
         let (pacer, executor, state) = (lock.pacer.clone(), lock.executor.clone(), Arc::downgrade(&self.0));
@@ -1521,6 +1566,11 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &crate::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+    }
+
+    #[cfg(feature = "drive")]
+    fn snapshot(&self, scene: &crate::Scene, size: Size<crate::DevicePixels>) -> Option<Vec<u8>> {
+        self.0.lock().renderer.snapshot(scene, size)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

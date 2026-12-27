@@ -1,0 +1,51 @@
+--- a/src/libcrun/container.c
++++ b/src/libcrun/container.c
+@@ -1867,10 +1867,7 @@
+ 
+   TEMP_FAILURE_RETRY (execv (exec_path, def->process->args));
+ 
+-  if (errno == ENOENT)
+-    return crun_make_error (err, errno, "exec container process (missing dynamic library?) `%s`", exec_path);
+-
+-  return crun_make_error (err, errno, "exec container process `%s`", exec_path);
++  libcrun_exec_failed (exec_path);
+ }
+ 
+ static int
+@@ -4381,7 +4378,7 @@
+     crun_error_release (err);
+ 
+   TEMP_FAILURE_RETRY (execv (exec_path, process->args));
+-  libcrun_fail_with_error (errno, "exec `%s`", exec_path);
++  libcrun_exec_failed (exec_path);
+ }
+ 
+ /* Close the file descriptors inherited from the caller, other than those
+--- a/src/libcrun/error.c
++++ b/src/libcrun/error.c
+@@ -563,6 +563,14 @@
+   exit (EXIT_FAILURE);
+ }
+ 
++/* Like runc, whose text people know and search for, and whose status "docker run" ends with.  */
++void
++libcrun_exec_failed (const char *path)
++{
++  dprintf (STDERR_FILENO, "exec %s: %s\n", path, error_text (errno));
++  _exit (255);
++}
++
+ int
+ libcrun_set_log_format (const char *format, libcrun_error_t *err)
+ {
+--- a/src/libcrun/error.h
++++ b/src/libcrun/error.h
+@@ -105,6 +105,8 @@
+ 
+ LIBCRUN_PUBLIC void libcrun_error_report_and_release (libcrun_error_t *err);
+ 
++LIBCRUN_PUBLIC void libcrun_exec_failed (const char *path) __attribute__ ((noreturn));
++
+ LIBCRUN_PUBLIC void libcrun_fail_with_error (int errno_, const char *msg, ...) __attribute__ ((noreturn)) __attribute__ ((format (printf, 2, 3)));
+ 
+ LIBCRUN_PUBLIC int libcrun_set_log_format (const char *format, libcrun_error_t *err);

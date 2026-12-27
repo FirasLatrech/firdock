@@ -26,10 +26,11 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null && echo 4096 > /sys/kerne
 # Every driver used from here on is part of the kernel (image/kernel/firdock.config). Nothing scans for
 # hardware, so what is a module gets loaded only when something asks for it by name.
 ip link set lo up
-ip addr add 198.19.249.1/32 dev lo
 ip link set eth0 up
+# Nothing else would start these two again if they ended.
+keep() { while :; do "$@"; sleep 2; done; }
 # Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
-udhcpc -i eth0 -b -S -s /usr/share/udhcpc/firdock.script &
+keep udhcpc -f -i eth0 -S -s /usr/share/udhcpc/firdock.script &
 # Compressed swap: cold memory shrinks inside the VM instead of making the VM grow, which macOS
 # never takes back. 2 GiB of swap space costs about 8 MB of tables and holds up to 768 MB compressed.
 {
@@ -58,39 +59,62 @@ ulimit -n 1048576
 
 # Bridge for Linux machines. They get fixed addresses from dnsmasq once the data disk is up.
 ip link add firdock0 type bridge
+# Leads containers and machines to the Mac (crates/agent/src/localhost.rs).
+ip addr add 198.19.249.2/32 dev firdock0
 ip addr add 198.19.250.1/24 dev firdock0
+# The containers' DNS server. On lo it would count as an address of this machine, and `docker swarm init` couldn't
+# tell which one to use.
+ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
-# The container DNS isn't for other VMs on the Mac's virtual network.
+# The container DNS isn't for other VMs on the Mac's virtual network, and a container that publishes port 53
+# doesn't replace it. FIRDOCK-GATEWAY is for containers only (crates/agent/src/gateway.rs).
 iptables-restore <<RULES
 *nat
+:FIRDOCK-GATEWAY - [0:0]
+-A PREROUTING -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A PREROUTING -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A PREROUTING ! -i eth0 -m addrtype --dst-type LOCAL -j FIRDOCK-GATEWAY
 -A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
 COMMIT
 *filter
-:FORWARD DROP
--A FORWARD -i firdock0 -j ACCEPT
--A FORWARD -o firdock0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+# For other VMs this one is no way to anywhere: from there only answers, and what's meant for a published port, go
+# on. All else is allowed here, because Docker can keep its own rules in nftables, and then a packet has to pass both.
+-A FORWARD -i eth0 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP
 -A INPUT -i eth0 -d 198.19.249.1 -j DROP
 COMMIT
 RULES
 
 # Data disk: formatted on first boot, checked on every boot.
-# Data disk. Only the host may ask for a format, and only for a disk it has just created:
-# a read error here must never wipe someone's data.
+# Only the host may ask for a format, and only for a disk it has just created. It goes on asking for as long as
+# this VM lives, also after Linux has crashed and started over with data on that disk. So it must be blank too:
+# neither a disk in use nor a read error may ever wipe someone's data.
 halt_boot() {
-    echo "firdock-init: $1. Your data has not been changed." >&2
+    echo "firdock-init: $1" >&2
     sync
     poweroff -f
 }
-if grep -qw firdock.format /proc/cmdline; then
-    mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "formatting the data disk failed"
+if grep -qw firdock.format /proc/cmdline && cmp -s -n 1048576 /dev/vdb /dev/zero; then
+    mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "Docker's disk couldn't be formatted"
+elif grep -qw firdock.repair /proc/cmdline; then
+    # The first go may only get at the journal.
+    for go in 1 2 3; do e2fsck -fy /dev/vdb && break; done
+    [ $? -lt 4 ] || halt_boot "Docker's disk couldn't be repaired. The copy from before is as it was"
 else
     e2fsck -p /dev/vdb
-    [ $? -lt 4 ] || halt_boot "the data disk has errors that need manual repair"
+    [ $? -lt 4 ] || halt_boot "Docker's disk is damaged. Nothing on it has been changed. To repair it: firdock repair"
 fi
-mount -o noatime,discard,errors=remount-ro /dev/vdb /data || halt_boot "the data disk could not be mounted"
-mkdir -p /data/docker /data/containerd /data/firdock /data/machines/.dhcp
+# Without `discard`: the agent gives deleted space back to the Mac (crates/agent/src/space.rs).
+mount -o noatime,errors=remount-ro /dev/vdb /data || halt_boot "Docker's disk can't be opened. Nothing on it has been changed. To repair it: firdock repair"
+mkdir -p /data/docker /data/containerd /data/firdock/tmp /data/machines/.dhcp
 mount --bind /data/docker /var/lib/docker
 mount --bind /data/containerd /var/lib/containerd
+# Docker's builder tries all emulators before a build, by running a little program with each in Docker's folder
+# for temporary files. That takes time and the emulators' memory, and it knows them already (containerd.toml).
+# So nothing can be run there.
+mount -o bind,noexec /data/firdock/tmp /data/firdock/tmp
+for f in /data/firdock/tmp/*; do [ -e "$f" ] && rm -rf "$f"; done
 
 # macOS paths appear at the same locations, so bind mounts just work.
 mount -t virtiofs mac /mnt/mac
@@ -101,15 +125,11 @@ done
 mount --bind /mnt/mac/private/tmp /tmp
 
 # In the background: it can wait a second for the bridge to settle, and only machines need it.
-dnsmasq --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
+keep dnsmasq --keep-in-foreground --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
     --dhcp-range=198.19.250.0,static,255.255.255.0,1h --dhcp-hostsdir=/data/machines/.dhcp \
     --dhcp-option=3,198.19.250.1 --dhcp-option=6,198.19.249.1 --dhcp-leasefile=/run/dnsmasq.leases &
 
-# x86 binaries run through Rosetta when macOS offers it.
-if mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null; then
-    mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-    printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF' \
-        > /proc/sys/fs/binfmt_misc/register
-fi
+# Apple's translator for x86 programs, if the Mac has it. The agent tells the kernel (crates/agent/src/emulators.rs).
+mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null
 
 exec /sbin/firdock-agent

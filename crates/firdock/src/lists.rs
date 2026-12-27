@@ -1,4 +1,4 @@
-// The containers, images and volumes the app shows. Asking Docker for them is expensive and would keep
+// The containers, images, volumes and networks the app shows. Asking Docker for them is expensive and would keep
 // the VM awake, so that's only done after the VM said something changed. While Docker isn't running
 // nothing can change, so the last lists are saved and stay right until it runs again.
 use crate::daemon::{docker_ask, docker_get};
@@ -17,11 +17,12 @@ struct Kind {
     max_age: Duration,
 }
 
-const KINDS: [Kind; 3] = [
+const KINDS: [Kind; 4] = [
     // Docker words a container's status by age ("Up 5 minutes"), so this list is only good for so long.
     Kind { name: "containers", counter: "changes", path: "/containers/json?all=1", max_age: Duration::from_secs(60) },
     Kind { name: "images", counter: "images", path: "/images/json", max_age: Duration::MAX },
     Kind { name: "volumes", counter: "volumes", path: "/volumes", max_age: Duration::MAX },
+    Kind { name: "networks", counter: "networks", path: "/networks", max_age: Duration::MAX },
 ];
 
 #[derive(Default)]
@@ -96,6 +97,10 @@ impl Lists {
         let all = KINDS.map(|k| k.name);
         let Some(mut lists) = self.get(Some(vm), guest, &all).await else { return };
         lists["machines"] = json!(guest["machines"]);
+        // What still runs stops with the VM.
+        for c in lists["containers"].as_array_mut().into_iter().flatten().filter(|c| ["running", "paused", "restarting"].iter().any(|s| c["State"] == *s)) {
+            (c["State"], c["Status"], c["Ports"]) = ("exited".into(), "Exited".into(), json!([]));
+        }
         // How Docker introduces itself, for `answer`.
         let kept = |h: &&str| ["api-version", "docker-experimental", "ostype", "server", "builder-version", "swarm"].iter().any(|k| h.to_lowercase().starts_with(&format!("{k}:")));
         if let Some((head, _)) = docker_ask(vm, "HEAD", "/_ping").await {

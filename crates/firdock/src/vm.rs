@@ -6,9 +6,7 @@ use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::*;
-use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
@@ -24,19 +22,29 @@ pub struct Config {
     pub memory: u64,
     pub format_data: bool,
     pub fast_disk: bool,
+    pub repair: bool,
     /// Someone is already waiting for Docker, so it starts along with the VM.
     pub docker: bool,
+    pub docker_sock: String,
+    /// macOS has a proxy.
+    pub proxies: bool,
 }
 
 // Linux starts with 384 MB, and the guest's agent adds the rest of the VM's memory when it's needed, each
 // block with its own bookkeeping (image/kernel/patches): macOS never gets back what the VM has once used.
 // `rcu_expedited` takes about 90 ms off Docker's start, which changes the network setup a hundred times.
 // Lower numbers here are measured savings.
+// Without `hugetlb`, for which Docker has no option: containerd can't read its counters, and says so in the log
+// four times whenever something asks for a container's statistics.
 const KERNEL_ARGS: &str = "console=hvc0 root=/dev/vda rootfstype=ext4 ro rootwait=5 init=/sbin/firdock-init quiet \
 panic=1 swiotlb=noforce transparent_hugepage=madvise init_on_alloc=0 mem=384M memory_hotplug.memmap_on_memory=1 \
-dhash_entries=131072 ihash_entries=65536 thash_entries=8192 rcupdate.rcu_expedited=1 nf_conntrack.hashsize=32768";
+dhash_entries=131072 ihash_entries=65536 thash_entries=8192 rcupdate.rcu_expedited=1 nf_conntrack.hashsize=32768 cgroup_disable=hugetlb";
 
 const SEND_BUFFER: libc::c_int = 256 * 1024;
+
+/// The socket where Rosetta asks for what it has translated before. The guest's agent answers there
+/// (crates/agent/src/rosetta.rs), and its kernel knows the name too.
+const ROSETTA_CACHE: &str = "firdock-rosetta";
 
 struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
@@ -121,6 +129,16 @@ fn share(tag: &str, share: &VZDirectoryShare) -> Retained<VZVirtioFileSystemDevi
     }
 }
 
+fn rosetta() -> Result<Retained<VZLinuxRosettaDirectoryShare>, Retained<NSError>> {
+    unsafe {
+        let r = VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc())?;
+        let name = NSString::from_str(ROSETTA_CACHE);
+        let cache = VZLinuxRosettaAbstractSocketCachingOptions::initWithName_error(VZLinuxRosettaAbstractSocketCachingOptions::alloc(), &name)?;
+        r.setOptions(Some(&cache));
+        Ok(r)
+    }
+}
+
 fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, String> {
     unsafe {
         let cfg = VZVirtualMachineConfiguration::new();
@@ -129,12 +147,16 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         // For tuning experiments: FIRDOCK_KERNEL_ARGS_EXTRA="mem=640M".
         let extra = std::env::var("FIRDOCK_KERNEL_ARGS_EXTRA").map(|e| format!(" {e}")).unwrap_or_default();
         let docker = if c.docker { " firdock.docker" } else { "" };
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{docker}{extra}")));
+        let repair = if c.repair { " firdock.repair" } else { "" };
+        // For containers that get Docker's socket by this path (crates/agent/src/macsock.rs).
+        let sock = c.docker_sock.replace('\\', "\\134").replace(' ', "\\040").replace('"', "\\042");
+        let proxies = if c.proxies { " firdock.proxies" } else { "" };
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{repair}{docker}{proxies}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);
 
-        let log = OpenOptions::new().create(true).write(true).truncate(true).open(&c.console_log).map_err(|e| e.to_string())?;
+        let log = crate::log::open(&c.console_log).map_err(|e| format!("{}: {e}", c.console_log))?;
         let null = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
         let read = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), null.into_raw_fd(), true);
         let write = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), log.into_raw_fd(), true);
@@ -184,12 +206,12 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
             share("firdock", config_share.as_super()).into_super(),
         ];
         if VZLinuxRosettaDirectoryShare::availability() == VZLinuxRosettaAvailability::Installed {
-            match VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc()) {
+            match rosetta() {
                 Ok(r) => shares.push(share("rosetta", r.as_super()).into_super()),
                 Err(e) => eprintln!("Rosetta unavailable: {}", err(&e)),
             }
         } else {
-            eprintln!("Rosetta is not installed, so x86 containers and machines won't run");
+            eprintln!("Rosetta is not installed, so x86 containers are slow and x86 machines won't run. Install it with: softwareupdate --install-rosetta");
         }
         cfg.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 
@@ -301,9 +323,5 @@ pub fn supported() -> bool {
 
 pub fn new_mac() -> String {
     unsafe { VZMACAddress::randomLocallyAdministeredAddress().string().to_string() }
-}
-
-pub fn exists(p: &str) -> bool {
-    Path::new(p).exists()
 }
 

@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 14:13:15 +0000
+Subject: [PATCH] daemon: Find what ended while containerd was away
+
+When containerd is restarted, dockerd's event stream breaks. What tells
+containerd that a container's process has ended tries again after a second or
+more, and dockerd subscribes again after a second or two. If it's the later one,
+it never hears of the end: the container seems to run for ever, and `docker run`
+waits for it. That was possible before, and likely with a containerd that starts
+in a tenth of a second.
+
+So look at the processes that should be running once there's a new stream.
+
+diff --git a/daemon/internal/libcontainerd/remote/client.go b/daemon/internal/libcontainerd/remote/client.go
+index af129df..3ac986f 100644
+--- a/daemon/internal/libcontainerd/remote/client.go
++++ b/daemon/internal/libcontainerd/remote/client.go
+@@ -594,6 +594,24 @@ func (c *client) waitServe(ctx context.Context) bool {
+ 	}
+ }
+ 
++// reportMissed lets the backend find the processes that have ended while there
++// was no event stream. The new one has to be there first, it reports the others.
++func (c *client) reportMissed(ctx context.Context) {
++	b, ok := c.backend.(interface {
++		MissedExits(ctx context.Context, report func(libcontainerdtypes.EventInfo))
++	})
++	if !ok {
++		return
++	}
++	select {
++	case <-ctx.Done():
++	case <-time.After(time.Second):
++		b.MissedExits(ctx, func(ei libcontainerdtypes.EventInfo) {
++			c.processEvent(ctx, libcontainerdtypes.EventExit, ei)
++		})
++	}
++}
++
+ func (c *client) processEventStream(ctx context.Context, ns string) {
+ 	// Create a new context specifically for this subscription.
+ 	// The context must be cancelled to cancel the subscription.
+@@ -618,6 +636,7 @@ func (c *client) processEventStream(ctx context.Context, ns string) {
+ 					c.logger.Info("Waiting for containerd to be ready to restart event processing")
+ 					if c.waitServe(ctx) {
+ 						go c.processEventStream(ctx, ns)
++						c.reportMissed(ctx)
+ 						return
+ 					}
+ 				}
+diff --git a/daemon/monitor.go b/daemon/monitor.go
+index 54f5db8..8720cf5 100644
+--- a/daemon/monitor.go
++++ b/daemon/monitor.go
+@@ -348,6 +348,57 @@ func (daemon *Daemon) ProcessEvent(id string, e libcontainerdtypes.EventType, ei
+ 	}
+ }
+ 
++// MissedExits reports the processes that have ended without the daemon being
++// told, which can happen when containerd is restarted. The shims tell it what
++// happened in the meantime as soon as it's back, and that's lost if the daemon
++// isn't listening again by then: the container would seem to run for ever.
++func (daemon *Daemon) MissedExits(ctx context.Context, report func(libcontainerdtypes.EventInfo)) {
++	type process interface {
++		Status(context.Context) (containerdcli.Status, error)
++	}
++	check := func(containerID, processID string, p process) {
++		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++		defer cancel()
++		status, err := p.Status(ctx)
++		switch {
++		case err == nil && status.Status == containerdcli.Stopped:
++			report(libcontainerdtypes.EventInfo{
++				ContainerID: containerID,
++				ProcessID:   processID,
++				ExitCode:    status.ExitStatus,
++				ExitedAt:    status.ExitTime,
++			})
++		case cerrdefs.IsNotFound(err) && processID == containerID:
++			// Its shim is gone as well. containerd says it was killed then.
++			report(libcontainerdtypes.EventInfo{
++				ContainerID: containerID,
++				ProcessID:   processID,
++				ExitCode:    137,
++				ExitedAt:    time.Now(),
++			})
++		}
++	}
++
++	for _, c := range daemon.List() {
++		c.Lock()
++		tsk, ok := c.State.Task()
++		running := ok && c.State.Running && !c.State.Restarting
++		c.Unlock()
++		if !running {
++			continue
++		}
++		check(c.ID, c.ID, tsk)
++		for _, execConfig := range c.ExecCommands.Commands() {
++			execConfig.Lock()
++			p, ok := execConfig.Process.(process)
++			execConfig.Unlock()
++			if ok {
++				check(c.ID, execConfig.ID, p)
++			}
++		}
++	}
++}
++
+ func (daemon *Daemon) autoRemove(cfg *config.Config, c *container.Container) {
+ 	c.Lock()
+ 	ar := c.HostConfig.AutoRemove
+diff --git a/daemon/monitor_test.go b/daemon/monitor_test.go
+new file mode 100644
+index 0000000..df61cc3
+--- /dev/null
++++ b/daemon/monitor_test.go
+@@ -0,0 +1,65 @@
++package daemon
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++
++	containerdcli "github.com/containerd/containerd/v2/client"
++	cerrdefs "github.com/containerd/errdefs"
++	containertypes "github.com/moby/moby/api/types/container"
++	"github.com/moby/moby/v2/daemon/container"
++	libcontainerdtypes "github.com/moby/moby/v2/daemon/internal/libcontainerd/types"
++	"gotest.tools/v3/assert"
++	is "gotest.tools/v3/assert/cmp"
++)
++
++type statusTask struct {
++	libcontainerdtypes.Task
++	status containerdcli.ProcessStatus
++	code   uint32
++	err    error
++}
++
++func (s statusTask) Pid() uint32 { return 1 }
++
++func (s statusTask) Status(context.Context) (containerdcli.Status, error) {
++	return containerdcli.Status{Status: s.status, ExitStatus: s.code}, s.err
++}
++
++func TestMissedExits(t *testing.T) {
++	d := &Daemon{containers: container.NewMemoryStore()}
++	add := func(id string, tsk libcontainerdtypes.Task, execs map[string]libcontainerdtypes.Process) *container.Container {
++		c := container.NewBaseContainer(id, t.TempDir())
++		c.Config = &containertypes.Config{}
++		c.State.SetRunning(nil, tsk, time.Now())
++		for execID, p := range execs {
++			c.ExecCommands.Add(execID, &container.ExecConfig{ID: execID, Process: p})
++		}
++		d.containers.Add(id, c)
++		return c
++	}
++	runs := statusTask{status: containerdcli.Running}
++	add("runs", runs, map[string]libcontainerdtypes.Process{
++		"exec-runs":    runs,
++		"exec-ended":   statusTask{status: containerdcli.Stopped, code: 4},
++		"exec-gone":    statusTask{err: cerrdefs.ErrNotFound},
++		"exec-created": nil,
++	})
++	add("ended", statusTask{status: containerdcli.Stopped, code: 3}, nil)
++	add("gone", statusTask{err: cerrdefs.ErrNotFound}, nil)
++	add("unknown", statusTask{err: errors.New("containerd is away again")}, nil)
++	add("known", statusTask{status: containerdcli.Stopped, code: 5}, nil).State.SetStopped(&container.ExitStatus{ExitCode: 5})
++	add("restarting", statusTask{status: containerdcli.Stopped, code: 6}, nil).State.SetRestarting(&container.ExitStatus{ExitCode: 6})
++
++	got := map[string]uint32{}
++	d.MissedExits(t.Context(), func(ei libcontainerdtypes.EventInfo) {
++		got[ei.ContainerID+"/"+ei.ProcessID] = ei.ExitCode
++	})
++	assert.Check(t, is.DeepEqual(got, map[string]uint32{
++		"runs/exec-ended": 4,
++		"ended/ended":     3,
++		"gone/gone":       137,
++	}))
++}

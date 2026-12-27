@@ -41,6 +41,7 @@ default = [
     "x11",
     "windows-manifest",
 ]
+drive = []
 inspector = ["gpui_macros/inspector"]
 leak-detection = ["backtrace"]
 macos-blade = [

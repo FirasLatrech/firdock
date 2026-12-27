@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:21 +0000
+Subject: [PATCH] c8d: Look for an image's best manifest first
+
+Looking up an image asks the content store about every manifest, config and
+layer that its index names. For alpine that's over 20 calls to containerd,
+which `docker run` makes twice, and `docker ps` once for each container.
+
+The index says what platform each manifest is for. So sort them by preference
+and read the best one. If it isn't there, take the next. That finds the same
+manifest as comparing all that are there, which a test checks for every
+combination of present and missing ones.
+
+Nothing is remembered from one lookup to the next. An index that doesn't tell
+enough, because it's nested or doesn't name the platforms, is still walked.
+
+diff --git a/daemon/containerd/image.go b/daemon/containerd/image.go
+index 15461b9..31b6978 100644
+--- a/daemon/containerd/image.go
++++ b/daemon/containerd/image.go
+@@ -83,6 +83,14 @@ func (i *ImageService) getBestPresentImageManifest(ctx context.Context, img c8di
+ 	var best *ImageManifest
+ 	var bestPlatform ocispec.Platform
+ 
++	if descs, ok := i.manifestsByPreference(ctx, img.Target, pm); ok {
++		best, err := i.firstPresentManifest(ctx, img, descs)
++		if err == nil && best == nil {
++			err = newErrPlatformNotFound(img, pm)
++		}
++		return best, err
++	}
++
+ 	err := i.walkImageManifests(ctx, img, func(im *ImageManifest) error {
+ 		imPlatform, err := im.ImagePlatform(ctx)
+ 		if err != nil {
+@@ -102,16 +110,20 @@ func (i *ImageService) getBestPresentImageManifest(ctx context.Context, img c8di
+ 	}
+ 
+ 	if best == nil {
+-		err := &errPlatformNotFound{imageRef: imageFamiliarName(img)}
+-		if p, ok := pm.(platformMatcherWithRequestedPlatform); ok && p.Requested != nil {
+-			err.wanted = *p.Requested
+-		}
+-		return nil, err
++		return nil, newErrPlatformNotFound(img, pm)
+ 	}
+ 
+ 	return best, nil
+ }
+ 
++func newErrPlatformNotFound(img c8dimages.Image, pm platforms.MatchComparer) error {
++	err := &errPlatformNotFound{imageRef: imageFamiliarName(img)}
++	if p, ok := pm.(platformMatcherWithRequestedPlatform); ok && p.Requested != nil {
++		err.wanted = *p.Requested
++	}
++	return err
++}
++
+ // resolveDescriptor searches for a descriptor based on the given
+ // reference or identifier. Returns the descriptor of
+ // the image, which could be a manifest list, manifest, or config.
+diff --git a/daemon/containerd/image_best.go b/daemon/containerd/image_best.go
+new file mode 100644
+index 0000000..13c431a
+--- /dev/null
++++ b/daemon/containerd/image_best.go
+@@ -0,0 +1,69 @@
++package containerd
++
++import (
++	"context"
++	"slices"
++
++	c8dimages "github.com/containerd/containerd/v2/core/images"
++	cerrdefs "github.com/containerd/errdefs"
++	"github.com/containerd/platforms"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++)
++
++// manifestsByPreference returns the manifests of an index that match pm, best
++// first, and among equals in the order of the index. The first one that is
++// present is then the one that comparing all present ones would find, but the
++// content store has to be asked about one manifest instead of each manifest,
++// config and layer.
++//
++// It returns false if that can't be told from the index alone, because target
++// isn't an index, can't be read, has other indexes in it, or doesn't name the
++// platform of each manifest.
++func (i *ImageService) manifestsByPreference(ctx context.Context, target ocispec.Descriptor, pm platforms.MatchComparer) ([]ocispec.Descriptor, bool) {
++	if !c8dimages.IsIndexType(target.MediaType) {
++		return nil, false
++	}
++	children, err := c8dimages.Children(ctx, i.content, target)
++	if err != nil {
++		return nil, false
++	}
++
++	var descs []ocispec.Descriptor
++	for _, desc := range children {
++		if !c8dimages.IsManifestType(desc.MediaType) || desc.Platform == nil {
++			return nil, false
++		}
++		if pm.Match(*desc.Platform) {
++			descs = append(descs, desc)
++		}
++	}
++	slices.SortStableFunc(descs, func(a, b ocispec.Descriptor) int {
++		switch {
++		case pm.Less(*a.Platform, *b.Platform):
++			return -1
++		case pm.Less(*b.Platform, *a.Platform):
++			return 1
++		default:
++			return 0
++		}
++	})
++	return descs, true
++}
++
++// firstPresentManifest returns the first of descs that is in the content store,
++// or nil if none is.
++func (i *ImageService) firstPresentManifest(ctx context.Context, img c8dimages.Image, descs []ocispec.Descriptor) (*ImageManifest, error) {
++	for _, desc := range descs {
++		im, err := i.NewImageManifest(ctx, img, desc)
++		if err != nil {
++			return nil, err
++		}
++		// Whoever looks for a manifest reads it next, so there's no need to ask first.
++		if _, err := im.Manifest(ctx); err == nil {
++			return im, nil
++		} else if !cerrdefs.IsNotFound(err) {
++			return nil, err
++		}
++	}
++	return nil, nil
++}
+diff --git a/daemon/containerd/image_best_test.go b/daemon/containerd/image_best_test.go
+new file mode 100644
+index 0000000..f0d640b
+--- /dev/null
++++ b/daemon/containerd/image_best_test.go
+@@ -0,0 +1,197 @@
++package containerd
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/containerd/containerd/v2/core/content"
++	c8dimages "github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/pkg/namespaces"
++	cerrdefs "github.com/containerd/errdefs"
++	"github.com/containerd/platforms"
++	"github.com/moby/moby/v2/internal/testutil/specialimage"
++	"github.com/opencontainers/go-digest"
++	"github.com/opencontainers/image-spec/specs-go"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++	"gotest.tools/v3/assert"
++	is "gotest.tools/v3/assert/cmp"
++)
++
++// countingStore counts how often the content store is asked about something.
++type countingStore struct {
++	content.Store
++	calls int
++}
++
++func (s *countingStore) Info(ctx context.Context, dgst digest.Digest) (content.Info, error) {
++	s.calls++
++	return s.Store.Info(ctx, dgst)
++}
++
++func (s *countingStore) ReaderAt(ctx context.Context, desc ocispec.Descriptor) (content.ReaderAt, error) {
++	s.calls++
++	return s.Store.ReaderAt(ctx, desc)
++}
++
++// bestOfAll compares all manifests that are present, one by one.
++func bestOfAll(ctx context.Context, i *ImageService, img c8dimages.Image, pm platforms.MatchComparer) (*ImageManifest, error) {
++	var best *ImageManifest
++	var bestPlatform ocispec.Platform
++	err := i.walkImageManifests(ctx, img, func(im *ImageManifest) error {
++		p, err := im.ImagePlatform(ctx)
++		if err != nil {
++			return err
++		}
++		if pm.Match(p) && (best == nil || pm.Less(p, bestPlatform)) {
++			best, bestPlatform = im, p
++		}
++		return nil
++	})
++	if err == nil && best == nil {
++		err = newErrPlatformNotFound(img, pm)
++	}
++	return best, err
++}
++
++func TestBestPresentImageManifest(t *testing.T) {
++	ctx := namespaces.WithNamespace(t.Context(), "testing")
++	dir := t.TempDir()
++	blobs := filepath.Join(dir, "blobs/sha256")
++	assert.NilError(t, os.MkdirAll(blobs, 0o755))
++
++	write := func(mediaType string, v any) ocispec.Descriptor {
++		b, err := json.Marshal(v)
++		assert.NilError(t, err)
++		dgst := digest.FromBytes(b)
++		assert.NilError(t, os.WriteFile(filepath.Join(blobs, dgst.Encoded()), b, 0o644))
++		return ocispec.Descriptor{MediaType: mediaType, Digest: dgst, Size: int64(len(b))}
++	}
++	parse := func(s string) ocispec.Platform {
++		if s == "unknown/unknown" {
++			return ocispec.Platform{OS: "unknown", Architecture: "unknown"}
++		}
++		return platforms.MustParse(s)
++	}
++	manifest := func(n int, p ocispec.Platform) ocispec.Descriptor {
++		config := write(ocispec.MediaTypeImageConfig, ocispec.Image{Platform: p, Author: fmt.Sprint(n)})
++		desc := write(ocispec.MediaTypeImageManifest, ocispec.Manifest{
++			Versioned: specs.Versioned{SchemaVersion: 2},
++			MediaType: ocispec.MediaTypeImageManifest,
++			Config:    config,
++		})
++		desc.Platform = &p
++		return desc
++	}
++
++	cs := &countingStore{Store: &blobsDirContentStore{blobs: blobs}}
++	service := fakeImageService(t, ctx, cs)
++	service.defaultPlatformOverride = platforms.Only(platforms.MustParse("linux/arm64"))
++
++	matchers := map[string]platforms.MatchComparer{"any": service.matchRequestedOrDefault(platforms.OnlyStrict, nil)}
++	for _, s := range []string{"linux/arm64", "linux/amd64", "linux/arm/v7", "linux/riscv64", "windows/amd64"} {
++		p := platforms.MustParse(s)
++		matchers["strict "+s] = service.matchRequestedOrDefault(platforms.OnlyStrict, &p)
++		matchers["only "+s] = service.matchRequestedOrDefault(platforms.Only, &p)
++	}
++
++	for name, order := range map[string][]string{
++		"usual":           {"linux/amd64", "unknown/unknown", "linux/arm/v7", "linux/arm64/v8", "unknown/unknown"},
++		"best is last":    {"windows/amd64", "linux/386", "linux/arm/v6", "linux/arm/v7", "linux/arm64"},
++		"best is first":   {"linux/arm64", "linux/arm/v7", "linux/amd64/v3", "linux/amd64", "linux/riscv64"},
++		"one twice":       {"linux/arm64/v8", "linux/amd64", "linux/arm64", "linux/amd64", "linux/arm64/v8"},
++		"not this one":    {"linux/s390x", "linux/ppc64le", "windows/amd64", "linux/386"},
++		"no manifests":    {},
++		"only provenance": {"unknown/unknown", "unknown/unknown"},
++	} {
++		var descs []ocispec.Descriptor
++		for n, p := range order {
++			descs = append(descs, manifest(n, parse(p)))
++		}
++		index := ocispec.Index{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageIndex, Manifests: descs}
++		img := c8dimages.Image{Name: "docker.io/library/test:latest", Target: write(ocispec.MediaTypeImageIndex, index)}
++
++		for present := range 1 << len(descs) {
++			for n, desc := range descs {
++				from, to := filepath.Join(blobs, desc.Digest.Encoded()), filepath.Join(dir, desc.Digest.Encoded())
++				if present&(1<<n) != 0 {
++					from, to = to, from
++				}
++				if _, err := os.Stat(from); err == nil {
++					assert.NilError(t, os.Rename(from, to))
++				}
++			}
++			for pmName, pm := range matchers {
++				want, wantErr := bestOfAll(ctx, service, img, pm)
++				got, gotErr := service.getBestPresentImageManifest(ctx, img, pm)
++				msg := fmt.Sprintf("%s, present %05b, %s", name, present, pmName)
++				if wantErr != nil {
++					assert.Check(t, is.Error(gotErr, wantErr.Error()), msg)
++					assert.Check(t, cerrdefs.IsNotFound(gotErr), msg)
++					continue
++				}
++				assert.NilError(t, gotErr, msg)
++				assert.Check(t, is.DeepEqual(got.Target(), want.Target()), msg)
++				assert.Check(t, is.DeepEqual(got.Metadata(), want.Metadata()), msg)
++			}
++		}
++	}
++}
++
++// What an index alone doesn't tell is found by looking at all that's present.
++func TestBestPresentImageManifestOfOddImages(t *testing.T) {
++	ctx := namespaces.WithNamespace(t.Context(), "testing")
++	for name, imageFunc := range map[string]specialimage.SpecialImageFunc{
++		"one manifest":                specialimage.MultiLayer,
++		"no layers":                   specialimage.EmptyFS,
++		"empty index":                 specialimage.EmptyIndex,
++		"index with config as target": specialimage.ConfigTarget,
++		"text plain":                  specialimage.TextPlain,
++		"two platforms": func(dir string) (*ocispec.Index, error) {
++			return specialimage.TwoPlatform(dir)
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			dir := t.TempDir()
++			idx, err := imageFunc(dir)
++			assert.NilError(t, err)
++			service := fakeImageService(t, ctx, &blobsDirContentStore{blobs: filepath.Join(dir, "blobs/sha256")})
++			for _, img := range imagesFromIndex(idx) {
++				pm := service.matchRequestedOrDefault(platforms.OnlyStrict, nil)
++				want, wantErr := bestOfAll(ctx, service, img, pm)
++				got, gotErr := service.getBestPresentImageManifest(ctx, img, pm)
++				if wantErr != nil {
++					assert.Check(t, is.Error(gotErr, wantErr.Error()))
++					continue
++				}
++				assert.NilError(t, gotErr)
++				assert.Check(t, is.DeepEqual(got.Target(), want.Target()))
++			}
++		})
++	}
++}
++
++func TestBestPresentImageManifestAsksOnce(t *testing.T) {
++	ctx := namespaces.WithNamespace(t.Context(), "testing")
++	dir := t.TempDir()
++	stored := []ocispec.Platform{platforms.MustParse("linux/arm64")}
++	var missing []ocispec.Platform
++	for _, s := range []string{"linux/amd64", "linux/arm/v7", "linux/386", "linux/ppc64le", "linux/s390x"} {
++		missing = append(missing, platforms.MustParse(s))
++	}
++	idx, _, err := specialimage.PartialMultiPlatform(dir, "partial:latest", specialimage.PartialOpts{Stored: stored, Missing: missing})
++	assert.NilError(t, err)
++
++	cs := &countingStore{Store: &blobsDirContentStore{blobs: filepath.Join(dir, "blobs/sha256")}}
++	service := fakeImageService(t, ctx, cs)
++	service.defaultPlatformOverride = platforms.Only(stored[0])
++
++	img := imagesFromIndex(idx)[0]
++	best, err := service.getBestPresentImageManifest(ctx, img, service.matchRequestedOrDefault(platforms.OnlyStrict, nil))
++	assert.NilError(t, err)
++	assert.Check(t, is.DeepEqual(best.Target().Platform, &stored[0]))
++	assert.Check(t, is.Equal(cs.calls, 2), "the index and one manifest")
++}
+diff --git a/daemon/containerd/image_manifest.go b/daemon/containerd/image_manifest.go
+index 5093578..3c14eba 100644
+--- a/daemon/containerd/image_manifest.go
++++ b/daemon/containerd/image_manifest.go
+@@ -2,10 +2,8 @@ package containerd
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 
+ 	containerd "github.com/containerd/containerd/v2/client"
+-	"github.com/containerd/containerd/v2/core/content"
+ 	c8dimages "github.com/containerd/containerd/v2/core/images"
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+ 	cerrdefs "github.com/containerd/errdefs"
+@@ -178,7 +176,7 @@ func (im *ImageManifest) Manifest(ctx context.Context) (ocispec.Manifest, error)
+ 		return *im.manifest, nil
+ 	}
+ 
+-	mfst, err := readManifest(ctx, im.ContentStore(), im.Target())
++	mfst, err := c8dimages.Manifest(ctx, im.ContentStore(), im.Target(), platforms.All)
+ 	if err != nil {
+ 		return ocispec.Manifest{}, err
+ 	}
+@@ -187,6 +185,16 @@ func (im *ImageManifest) Manifest(ctx context.Context) (ocispec.Manifest, error)
+ 	return mfst, nil
+ }
+ 
++// Config returns the descriptor of the image's config. Unlike the one of the
++// embedded image, it doesn't read the manifest again.
++func (im *ImageManifest) Config(ctx context.Context) (ocispec.Descriptor, error) {
++	mfst, err := im.Manifest(ctx)
++	if err != nil {
++		return ocispec.Descriptor{}, err
++	}
++	return mfst.Config, nil
++}
++
+ func (im *ImageManifest) CheckContentAvailable(ctx context.Context) (bool, error) {
+ 	// The target is already a platform-specific manifest, so no need to match platform.
+ 	pm := platforms.All
+@@ -203,20 +211,6 @@ func (im *ImageManifest) CheckContentAvailable(ctx context.Context) (bool, error
+ 	return true, nil
+ }
+ 
+-func readManifest(ctx context.Context, store content.Provider, desc ocispec.Descriptor) (ocispec.Manifest, error) {
+-	p, err := content.ReadBlob(ctx, store, desc)
+-	if err != nil {
+-		return ocispec.Manifest{}, err
+-	}
+-
+-	var mfst ocispec.Manifest
+-	if err := json.Unmarshal(p, &mfst); err != nil {
+-		return ocispec.Manifest{}, err
+-	}
+-
+-	return mfst, nil
+-}
+-
+ // ImagePlatform returns the platform of the image manifest.
+ // If the manifest list doesn't have a platform filled, it will be read from the config.
+ func (im *ImageManifest) ImagePlatform(ctx context.Context) (ocispec.Platform, error) {

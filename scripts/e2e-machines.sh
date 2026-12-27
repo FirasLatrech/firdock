@@ -70,6 +70,10 @@ check "machine forward stays up on IPv4 and IPv6" "stable=16" sh -c 'n=0; for i 
 sleep 4
 check "https domain for machine" "machine-page" curl -sS -m 5 --cacert "$CA" --resolve "$first.firdock.local:443:$VM_IP" "https://$first.firdock.local/"
 check "docker reachable by machine's bridge" "198.19.250" "$D" run -m "$first" ip -4 route
+# On the Mac, only on its localhost.
+(cd "$T" && echo mac-page > index.html && exec python3 -m http.server 18102 --bind 127.0.0.1 >/dev/null 2>&1) & web=$!; sleep 1
+check "machine reaches the Mac's localhost" "mac-page" "$D" run -m "$first" sh -c 'curl -sS -m 5 http://host.docker.internal:18102/ || wget -qO- -T 5 http://host.docker.internal:18102/'
+kill $web
 "$D" run -m "$first" sh -c 'pkill -f http.server'; sleep 4
 check "forward closes when server stops" "refused" sh -c 'nc -z 127.0.0.1 18100 || echo refused'
 

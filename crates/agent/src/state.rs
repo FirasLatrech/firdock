@@ -13,10 +13,12 @@ use tokio::sync::watch;
 use tokio_vsock::VsockStream;
 
 // Only events that change what we show or forward. Health checks raise three `exec` events each.
-const EVENTS: &str = r#"{"type":["container","network","image","volume"],"event":["create","start","die","destroy","pause","unpause","rename","update","health_status","connect","disconnect","pull","load","import","tag","untag","delete","prune"]}"#;
+const EVENTS: &str = r#"{"type":["container","network","image","volume","service"],"event":["create","start","die","destroy","remove","pause","unpause","rename","update","health_status","connect","disconnect","pull","load","import","tag","untag","delete","prune"]}"#;
 // A safety net, in case an event is ever lost.
 const FULL_REFRESH: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_secs(1);
+// A container that ends leaves its networks a moment before Docker says that it has ended.
+const LEAVING: Duration = Duration::from_millis(20);
 // Nothing announces a new listening port inside a machine, so running machines are scanned.
 const MACHINE_SCAN: Duration = Duration::from_secs(2);
 const MAX_IDS: usize = 32;
@@ -29,10 +31,12 @@ struct Docker {
     containers: HashMap<String, Value>,
     /// The Mac folders each of them sees.
     mac: HashMap<String, BTreeSet<String>>,
+    services: Vec<Value>,
     /// Counters the Mac compares to know what to ask for again.
     changes: u64,
     images: u64,
     volumes: u64,
+    networks: u64,
     direct: crate::ports::Direct,
 }
 
@@ -61,38 +65,63 @@ fn query(json: &str) -> String {
 #[derive(Default)]
 struct Change {
     everything: bool,
+    /// Containers to ask Docker about.
     ids: HashSet<String>,
+    /// Containers that don't run, which needs no asking.
+    still: HashSet<String>,
+    /// Containers that have left a network, and may be ending.
+    left: HashSet<String>,
     images: bool,
     volumes: bool,
+    networks: bool,
 }
 
 impl Change {
     fn all() -> Change {
-        Change { everything: true, images: true, volumes: true, ..Default::default() }
+        Change { everything: true, images: true, volumes: true, networks: true, ..Default::default() }
     }
 
     fn add(&mut self, line: &str) {
         let Ok(e) = serde_json::from_str::<Value>(line) else { return };
         let actor = &e["Actor"];
-        let id = match e["Type"].as_str() {
+        let action = e["Action"].as_str().unwrap_or("");
+        let (id, ask) = match e["Type"].as_str() {
             Some("container") => {
-                if e["Action"] == "destroy" {
+                if action == "destroy" {
                     crate::door::gone(actor["ID"].as_str().unwrap_or(""));
                 }
-                actor["ID"].as_str()
+                (actor["ID"].as_str(), !matches!(action, "create" | "die" | "destroy"))
             }
-            Some("network") => actor["Attributes"]["container"].as_str(),
+            // Without a container, the network itself has come or gone.
+            Some("network") => {
+                let id = actor["Attributes"]["container"].as_str();
+                self.networks |= id.is_none();
+                (id, true)
+            }
             Some("image") => {
                 self.images = true;
-                None
+                return;
             }
             Some("volume") => {
                 self.volumes = true;
-                None
+                return;
             }
-            _ => None,
+            _ => return,
         };
-        self.ids.extend(id.map(String::from));
+        let Some(id) = id.map(String::from) else { return };
+        for set in [&mut self.ids, &mut self.still, &mut self.left] {
+            set.remove(&id);
+        }
+        match (ask, action) {
+            (false, _) => self.still.insert(id),
+            (true, "disconnect") => self.left.insert(id),
+            (true, _) => self.ids.insert(id),
+        };
+    }
+
+    /// Nothing but containers that have left a network. What comes next may say why.
+    fn leaving(&self) -> bool {
+        !self.left.is_empty() && self.ids.is_empty() && self.still.is_empty() && !self.images && !self.volumes && !self.networks
     }
 }
 
@@ -103,10 +132,25 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
+/// The containers that run, as far as Docker has said.
+pub fn running_ids() -> Vec<String> {
+    DOCKER.lock().unwrap().containers.keys().cloned().collect()
+}
+
+/// Whether a container's first process is still there.
+pub fn is_alive(id: &str) -> bool {
+    init_pid(id).is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+}
+
+/// A container's first process.
+pub fn init_pid(id: &str) -> Option<String> {
+    Some(std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok()?.trim().to_string())
+}
+
 // The Mac folders a container sees, as the kernel mounted them. What Docker was asked to mount doesn't tell:
 // a volume can lead to a Mac folder too, and mounting `/` brings all of them along.
 fn mac_folders(id: &str) -> BTreeSet<String> {
-    let mounts = std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok().and_then(|pid| std::fs::read_to_string(format!("/proc/{}/mountinfo", pid.trim())).ok());
+    let mounts = init_pid(id).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok());
     // It may see any of them. If it has just stopped, the next event says so.
     mounts.map_or(BTreeSet::from(["/".to_string()]), |m| shared_folders(&m))
 }
@@ -120,7 +164,7 @@ fn shared_folders(mountinfo: &str) -> BTreeSet<String> {
 }
 
 // The kernel writes a space as \040.
-fn unescape(s: &str) -> String {
+pub fn unescape(s: &str) -> String {
     let (mut out, b, mut i) = (Vec::new(), s.as_bytes(), 0);
     while i < b.len() {
         let code = (b[i] == b'\\').then(|| s.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok())).flatten();
@@ -131,43 +175,47 @@ fn unescape(s: &str) -> String {
 }
 
 async fn apply(c: &Change) -> bool {
-    let everything = c.everything || c.ids.len() > MAX_IDS;
+    let ask: HashSet<&String> = c.ids.union(&c.left).collect();
+    let everything = c.everything || ask.len() > MAX_IDS;
     let mut fresh = None;
-    if everything || !c.ids.is_empty() {
+    if everything || !ask.is_empty() {
         let path = if everything {
             "/containers/json".to_string()
         } else {
-            format!("/containers/json?filters={}", query(&json!({"id": c.ids}).to_string()))
+            format!("/containers/json?filters={}", query(&json!({"id": ask}).to_string()))
         };
         let Some(Value::Array(list)) = docker_get(&path).await else { return false };
         fresh = Some(list);
     }
+    let services = crate::swarm::services().await;
     let mut d = DOCKER.lock().unwrap();
+    d.services = services;
+    d.changes += u64::from(fresh.is_some() || !c.still.is_empty());
+    if everything {
+        d.containers.clear();
+        d.mac.clear();
+    }
+    // A container that Docker no longer lists has stopped.
+    for id in ask.into_iter().chain(&c.still) {
+        d.containers.remove(id);
+        d.mac.remove(id);
+    }
     if let Some(list) = fresh {
-        if everything {
-            d.containers.clear();
-            d.mac.clear();
-        }
-        // A container that Docker no longer lists has stopped.
-        for id in &c.ids {
-            d.containers.remove(id);
-            d.mac.remove(id);
-        }
         for c in list {
             if let Some(id) = c["Id"].as_str().map(String::from) {
                 d.mac.insert(id.clone(), mac_folders(&id));
                 d.containers.insert(id, c);
             }
         }
-        d.changes += 1;
     }
     d.images += u64::from(c.images);
     d.volumes += u64::from(c.volumes);
+    d.networks += u64::from(c.networks);
     true
 }
 
 async fn subscribe() -> Option<BufReader<UnixStream>> {
-    let mut s = crate::connect_docker().await?;
+    let mut s = crate::connect_docker(crate::down::Client::new(false)).await.ok()?;
     s.write_all(format!("GET /events?filters={} HTTP/1.0\r\nHost: docker\r\n\r\n", query(EVENTS)).as_bytes()).await.ok()?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
@@ -184,6 +232,11 @@ async fn subscribe() -> Option<BufReader<UnixStream>> {
     Some(r)
 }
 
+// Whether another event comes within the moment that a container takes to end.
+async fn more(events: &mut BufReader<UnixStream>) -> bool {
+    matches!(tokio::time::timeout(LEAVING, events.fill_buf()).await, Ok(Ok(b)) if !b.is_empty())
+}
+
 // Waits for an event, then takes every other one that has already arrived with it.
 async fn next(events: &mut BufReader<UnixStream>) -> Option<Change> {
     let mut c = Change::default();
@@ -194,7 +247,7 @@ async fn next(events: &mut BufReader<UnixStream>) -> Option<Change> {
             return None;
         }
         c.add(&line);
-        if !events.buffer().contains(&b'\n') {
+        if !events.buffer().contains(&b'\n') && !(c.leaving() && more(events).await) {
             return Some(c);
         }
     }
@@ -206,6 +259,7 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
     loop {
         // Subscribing before the full list means a change in between can't be missed.
         if let Some(mut events) = subscribe().await {
+            crate::settings::serving();
             crate::door::forget();
             let mut change = Change::all();
             while apply(&change).await {
@@ -226,28 +280,46 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
     }
 }
 
+/// Where a container can be reached. On a network without IPv4 it only has the other address.
+fn address(c: &Value) -> Option<std::net::IpAddr> {
+    let on = |n: &Value, kind: &str| n[kind].as_str()?.parse().ok();
+    let networks = c["NetworkSettings"]["Networks"].as_object()?;
+    ["IPAddress", "GlobalIPv6Address"].iter().find_map(|kind| networks.values().find_map(|n| on(n, kind)))
+}
+
 /// The container address behind a port published on the VM.
 pub fn published(proto: &str, port: u16) -> Option<std::net::SocketAddr> {
     let d = DOCKER.lock().unwrap();
     d.containers.values().find_map(|c| {
         let private = c["Ports"].as_array()?.iter().find(|p| p["Type"] == proto && p["PublicPort"] == port)?["PrivatePort"].as_u64()?;
-        let ip = c["NetworkSettings"]["Networks"].as_object()?.values().find_map(|n| n["IPAddress"].as_str()?.parse().ok())?;
-        Some(std::net::SocketAddr::new(ip, private as u16))
+        Some(std::net::SocketAddr::new(address(c)?, private as u16))
     })
+}
+
+/// Running containers and the network mode of each, with a number that moves whenever they change.
+pub fn running() -> (u64, Vec<(String, String)>) {
+    let d = DOCKER.lock().unwrap();
+    let mode = |c: &Value| c["HostConfig"]["NetworkMode"].as_str().unwrap_or("").to_string();
+    (d.changes, d.containers.iter().map(|(id, c)| (id.clone(), mode(c))).collect())
 }
 
 fn snapshot() -> String {
     let d = DOCKER.lock().unwrap();
-    let containers: Vec<Value> = sorted(&d).iter().map(|c| json!({"Ports": c["Ports"]})).collect();
+    let containers: Vec<Value> = sorted(&d).iter().map(|c| json!({"Ports": c["Ports"]})).chain(d.services.iter().cloned()).collect();
     // A Linux machine sees them all.
     let mac: BTreeSet<&str> = d.mac.values().flatten().map(String::as_str).chain(machines::any_running().then_some("/")).collect();
     json!({
         "docker": docker_wanted(),
+        "down": crate::down::why(),
+        "ip": crate::ports::address().map(|ip| ip.to_string()),
+        "refused": crate::settings::refused(),
         "containers": containers,
         "mac": mac,
         "changes": d.changes,
         "images": d.images,
         "volumes": d.volumes,
+        "networks": d.networks,
+        "cuts": crate::space::CUTS.load(std::sync::atomic::Ordering::Relaxed),
         "direct": d.direct,
         "machines": machines::list(),
         "ports": machines::ports(),
@@ -300,18 +372,54 @@ mod tests {
     }
 
     #[test]
+    fn a_container_without_ipv4_has_an_address() {
+        let c = |networks: Value| address(&json!({"NetworkSettings": {"Networks": networks}})).map(|a| a.to_string());
+        let six = json!({"IPAddress": "", "GlobalIPv6Address": "fd00::2"});
+        assert_eq!(c(json!({"a": six})).as_deref(), Some("fd00::2"));
+        assert_eq!(c(json!({"a": six, "b": {"IPAddress": "172.18.0.2", "GlobalIPv6Address": ""}})).as_deref(), Some("172.18.0.2"));
+        assert_eq!(c(json!({"host": {"IPAddress": "", "GlobalIPv6Address": ""}})), None);
+    }
+
+    #[test]
     fn events_name_what_changed() {
         let mut c = Change::default();
         c.add(r#"{"Type":"container","Action":"start","Actor":{"ID":"abc","Attributes":{"name":"web"}}}"#);
         c.add(r#"{"Type":"network","Action":"connect","Actor":{"ID":"net1","Attributes":{"container":"def"}}}"#);
         c.add(r#"{"Type":"network","Action":"create","Actor":{"ID":"net2","Attributes":{}}}"#);
         assert_eq!(c.ids, HashSet::from(["abc".to_string(), "def".to_string()]));
-        assert!(!c.images && !c.volumes && !c.everything);
+        assert!(c.still.is_empty() && c.left.is_empty());
+        assert!(!c.images && !c.volumes && !c.everything && c.networks);
+        let mut joined = Change::default();
+        joined.add(r#"{"Type":"network","Action":"connect","Actor":{"ID":"net1","Attributes":{"container":"def"}}}"#);
+        assert!(!joined.networks, "the list of networks is the same");
         c.add(r#"{"Type":"image","Action":"pull","Actor":{"ID":"alpine:3.23"}}"#);
         c.add(r#"{"Type":"volume","Action":"create","Actor":{"ID":"v"}}"#);
         c.add("not json");
         assert!(c.images && c.volumes);
         assert_eq!(c.ids.len(), 2);
+    }
+
+    #[test]
+    fn docker_is_asked_only_about_what_runs() {
+        let event = |kind: &str, action: &str, id: &str| match kind {
+            "network" => json!({"Type": kind, "Action": action, "Actor": {"ID": "net", "Attributes": {"container": id}}}),
+            _ => json!({"Type": kind, "Action": action, "Actor": {"ID": id, "Attributes": {}}}),
+        };
+        let after = |events: &[(&str, &str)]| {
+            let mut c = Change::default();
+            events.iter().for_each(|(kind, action)| c.add(&event(kind, action, "a").to_string()));
+            (c.ids.len(), c.still.len(), c.left.len(), c.leaving())
+        };
+        let (ask, dont) = ((1, 0, 0, false), (0, 1, 0, false));
+        assert_eq!(after(&[("container", "create")]), dont);
+        assert_eq!(after(&[("container", "create"), ("network", "connect"), ("container", "start")]), ask);
+        assert_eq!(after(&[("network", "disconnect")]), (0, 0, 1, true), "it may end, or have been disconnected");
+        assert_eq!(after(&[("network", "disconnect"), ("container", "die"), ("container", "destroy")]), dont);
+        assert_eq!(after(&[("container", "die"), ("container", "start")]), ask, "it has been started again");
+        assert_eq!(after(&[("container", "start"), ("container", "die")]), dont);
+        assert_eq!(after(&[("network", "disconnect"), ("network", "connect")]), ask);
+        assert_eq!(after(&[("container", "health_status")]), ask);
+        assert!(!after(&[("network", "disconnect"), ("image", "pull")]).3);
     }
 
     #[test]

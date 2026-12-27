@@ -11,6 +11,28 @@ COPY image/crun-*.patch /
 RUN tar -xzf /crun-1.32.tar.gz && cd /crun-1.32 && cat /crun-*.patch | patch -p1 \
     && ./configure --disable-systemd --disable-dl --enable-embedded-blake3 CFLAGS=-O2 >/dev/null && make -s -j"$(nproc)" >/dev/null && strip crun
 
+# Docker's engine and containerd, built like Alpine builds them apart from three things: they have the patches in
+# image/moby, they leave out drivers that can't work here and Kubernetes, and they aren't position-independent. That
+# would cost some 30 MB, because the loader writes to every page with an address in it, 400,000 times for dockerd.
+# Keep the versions the same as Alpine's, whose packages everything else comes from, and watch
+# https://github.com/moby/moby/releases and https://github.com/containerd/containerd/releases for security fixes.
+FROM golang:1.26.3-alpine3.23 AS moby
+RUN apk add --no-cache build-base linux-headers nftables-dev patch pkgconf
+ADD --checksum=sha256:1235ed325d324c76f52e52beaa1dac85c92a073bf2f9fcc5bb9f67e35a668028 https://github.com/moby/moby/archive/refs/tags/docker-v29.5.2.tar.gz /moby.tar.gz
+ADD --checksum=sha256:86e7a268fc73f5332522baef86082c1d6c17986e2957a9ad842ead35d1080fca https://github.com/containerd/containerd/archive/refs/tags/v2.2.0.tar.gz /containerd.tar.gz
+COPY image/moby/docker /patches/docker
+COPY image/moby/containerd /patches/containerd
+RUN for n in moby containerd; do mkdir /$n && tar -xzf /$n.tar.gz -C /$n --strip-components=1 || exit 1; done \
+    && cat /patches/docker/*.patch | patch -d /moby -p1 -F0 -s && cat /patches/containerd/*.patch | patch -d /containerd -p1 -F0 -s
+RUN --mount=type=cache,target=/root/.cache/go-build cd /moby && V=github.com/moby/moby/v2/dockerversion \
+    && go build -mod=vendor -trimpath -tags "seccomp nri_no_wasm exclude_graphdriver_btrfs exclude_graphdriver_fuseoverlayfs exclude_graphdriver_zfs" \
+      -ldflags "-s -w -X $V.Version=29.5.2 -X $V.GitCommit=568f755ebeb1ac9c6a8febbda6cd371ea0a9630b-firdock -X $V.BuildTime=2026-05-20T00:00:00.000000000+00:00" \
+      -o /out/dockerd ./cmd/dockerd
+RUN --mount=type=cache,target=/root/.cache/go-build cd /containerd && V=github.com/containerd/containerd/v2/version \
+    && CGO_ENABLED=0 go build -mod=vendor -trimpath -tags "urfave_cli_no_docs no_cri no_tracing no_btrfs no_devmapper no_zfs" \
+      -ldflags "-s -w -X $V.Version=v2.2.0 -X $V.Revision=1c4457e00facac03ce1d75f7b6777a7a851e5c41-firdock -X $V.Package=github.com/containerd/containerd/v2" \
+      -o /out/containerd ./cmd/containerd
+
 # ssh, scp, rsync and editors get into machines through this server, which is started inside the machine for one
 # connection (crates/agent/src/ssh.rs). It has to run in any distribution, so it's linked statically, and it does
 # without OpenSSL: every ssh of the last ten years knows the ciphers it brings itself.
@@ -24,19 +46,22 @@ RUN tar -xzf /openssh-10.6p2.tar.gz && cd /openssh-10.6p2 && cat /openssh-*.patc
         --prefix=/opt/firdock/ssh --sysconfdir=/opt/firdock/ssh --libexecdir=/opt/firdock/ssh --with-xauth=/usr/bin/xauth \
         --with-default-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
-        --with-cflags="-O2 -include stdlib.h" --with-ldflags=-static >/dev/null \
+        --with-cflags=-O2 --with-cflags-after="-include stdlib.h" --with-ldflags=-static >/dev/null \
     && make -s -j"$(nproc)" sshd sshd-session sshd-auth >/dev/null && strip sshd sshd-session sshd-auth \
     && mkdir -p /ssh/empty /ssh/keys && cp sshd sshd-session sshd-auth LICENCE /ssh/
 
 FROM alpine:3.23 AS rootfs
 # runc stays for containers that were made with it, and for machines.
-RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreutils tar iptables ip6tables e2fsprogs \
+RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreutils tar iptables ip6tables nftables e2fsprogs \
       git iproute2 util-linux ca-certificates kmod pigz xz \
     && mkdir -p /mnt/mac /mnt/firdock /mnt/rosetta /opt/firdock/bin /data /Users /Volumes /private /var/lib/docker /var/lib/containerd /etc/docker \
-    && ln -s /private/var/folders /var/folders \
+    && ln -s /private/var/folders /var/folders && ln -s /run/firdock/certs.d /etc/docker/certs.d \
     && rm -rf /var/log /var/tmp /var/cache/apk/* \
     && mkdir -p /var/log /var/tmp
+# Runs programs for other processors, see crates/agent/src/emulators.rs. x86_64 is for Macs without Rosetta.
+RUN apk add --no-cache qemu-arm qemu-i386 qemu-ppc64le qemu-riscv64 qemu-s390x qemu-x86_64
 COPY --from=crun /crun-1.32/crun /usr/bin/crun
+COPY --from=moby /out/ /usr/bin/
 COPY image/daemon.json /etc/docker/daemon.json
 COPY image/containerd.toml /etc/containerd/config.toml
 COPY --chmod=755 image/udhcpc.script /usr/share/udhcpc/firdock.script
