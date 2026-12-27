@@ -581,7 +581,7 @@ impl Root {
             .child(section_label("Start over"))
             .child(rows(all))
             .children(self.setup.errors.get("reset").cloned().map(|e| div().mt_3().child(line(Line::Error(e)))))
-            .child(div().mt_4().px_1().text_xs().text_color(muted()).child(format!("To remove {name} from this Mac, undo the setup, delete everything, quit, and move the app to the Bin. What's left is in {}.", crate::channel::home())))
+            .child(div().mt_4().px_1().text_xs().text_color(muted()).child(format!("To remove {name} from this Mac, undo the setup, delete everything, quit, and move the app to the Trash. What's left is in {}.", crate::channel::home())))
     }
 
     /// "9 containers, 6 images and 1 machine".
