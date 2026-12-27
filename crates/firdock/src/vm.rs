@@ -26,6 +26,8 @@ pub struct Config {
     pub fast_disk: bool,
     /// Someone is already waiting for Docker, so it starts along with the VM.
     pub docker: bool,
+    /// macOS has a proxy.
+    pub proxies: bool,
 }
 
 // Linux starts with 384 MB, and the guest's agent adds the rest of the VM's memory when it's needed, each
@@ -129,7 +131,8 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         // For tuning experiments: FIRDOCK_KERNEL_ARGS_EXTRA="mem=640M".
         let extra = std::env::var("FIRDOCK_KERNEL_ARGS_EXTRA").map(|e| format!(" {e}")).unwrap_or_default();
         let docker = if c.docker { " firdock.docker" } else { "" };
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{docker}{extra}")));
+        let proxies = if c.proxies { " firdock.proxies" } else { "" };
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{docker}{proxies}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);

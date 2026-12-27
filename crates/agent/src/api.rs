@@ -407,6 +407,7 @@ pub fn run_as_user(args: &[String]) -> ! {
         .env("LOGNAME", user)
         .env("SHELL", &shell)
         .env("LANG", "C.UTF-8")
-        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("SSH_AUTH_SOCK", crate::mac::SSH_SOCK);
     fail(format!("{}: {}", argv.first().unwrap_or(&shell), c.exec()))
 }

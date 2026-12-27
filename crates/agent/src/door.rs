@@ -77,6 +77,7 @@ struct Talk {
     asked: bool,
     at_once: bool,
     create: Option<String>,
+    login: bool,
     keeps: bool,
     ends: Option<String>,
     /// Output, a log or files, which confirm nothing once they've begun.
@@ -97,7 +98,7 @@ fn keeps(create: &Value) -> bool {
     let h = &create["HostConfig"];
     let stays = |path: &str| {
         let mac = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"].iter().any(|r| path.strip_prefix(r).is_some_and(|p| p.is_empty() || p.starts_with('/')));
-        let sock = path == "/var/run/docker.sock" || path == "/run/docker.sock";
+        let sock = ["/var/run/docker.sock", "/run/docker.sock", crate::mac::SSH_SOCK].contains(&path);
         !(mac || sock) || path.split('/').any(|p| p == "..")
     };
     let any = |v: &Value, f: &dyn Fn(&Value) -> bool| match v {
@@ -154,7 +155,7 @@ impl Talk {
             // More than one request at once: answers can't be told apart any more.
             return self.give_up();
         }
-        if self.create.is_some() {
+        if self.create.is_some() || self.login {
             self.buf.extend(data);
         }
         self.reading = Reading::Body(left - data.len());
@@ -163,6 +164,9 @@ impl Talk {
         }
         self.reading = Reading::Head;
         let body = std::mem::take(&mut self.buf);
+        if std::mem::take(&mut self.login) {
+            crate::mac::before_login(&body);
+        }
         if self.create.is_some() {
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
             if v["HostConfig"]["AutoRemove"] == true {
@@ -230,7 +234,8 @@ impl Talk {
                 }
             }
             ["images", ..] => hold = method == "DELETE" || parts == ["images", "prune"],
-            ["build" | "session" | "grpc" | "events" | "exec" | "auth" | "distribution", ..] => hold = false,
+            ["auth"] => (self.login, hold) = (length <= MAX_CREATE, false),
+            ["build" | "session" | "grpc" | "events" | "exec" | "distribution", ..] => hold = false,
             _ => {}
         }
         hold &= brief.values().any(|c| c.ended.is_some());
@@ -402,7 +407,7 @@ mod tests {
     fn what_stays_is_kept() {
         let k = |h: Value| keeps(&json!({"HostConfig": h}));
         assert!(!k(json!({})) && !k(json!({"Binds": null, "Mounts": [], "VolumesFrom": null})));
-        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock"]})));
+        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock", "/run/host-services/ssh-auth.sock:/agent"]})));
         assert!(k(json!({"Binds": ["data:/w"]})) && k(json!({"Binds": ["/data/x:/w"]})) && k(json!({"Binds": ["/Users/../data:/w"]})) && k(json!({"Binds": ["/Usersx:/w"]})));
         assert!(!k(json!({"Mounts": [{"Type": "bind", "Source": "/Users/me"}, {"Type": "tmpfs"}, {"Type": "volume"}]})));
         assert!(k(json!({"Mounts": [{"Type": "volume", "Source": "data"}]})) && k(json!({"Mounts": [{"Type": "cluster"}]})));

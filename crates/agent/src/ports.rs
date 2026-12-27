@@ -47,6 +47,16 @@ async fn iptables(args: &[&str]) -> bool {
     Command::new("iptables").arg("-w").args(args).stdin(Stdio::null()).stderr(Stdio::null()).status().await.is_ok_and(|s| s.success())
 }
 
+/// Loads firewall rules, all of them or none.
+pub async fn load(program: &str, args: &[&str], rules: &str) -> bool {
+    let load = async {
+        let mut c = Command::new(program).args(args).stdin(Stdio::piped()).spawn().ok()?;
+        c.stdin.take()?.write_all(rules.as_bytes()).await.ok()?;
+        c.wait().await.ok().filter(|s| s.success())
+    };
+    load.await.is_some()
+}
+
 /// Sends the chain what comes from the Mac, and only that: other VMs share its virtual network.
 pub async fn setup(vm: Ipv4Addr) -> bool {
     let o = vm.octets();
@@ -64,12 +74,7 @@ pub async fn publish(containers: &[Value]) -> Direct {
     if CURRENT.lock().unwrap().0 == rules {
         return direct;
     }
-    let load = async {
-        let mut c = Command::new("iptables-restore").args(["-w", "--noflush"]).stdin(Stdio::piped()).spawn().ok()?;
-        c.stdin.take()?.write_all(rules.as_bytes()).await.ok()?;
-        c.wait().await.ok().filter(|s| s.success())
-    };
-    let ok = load.await.is_some();
+    let ok = load("iptables-restore", &["-w", "--noflush"], &rules).await;
     if !ok {
         eprintln!("agent: direct ports unavailable, using vsock");
     }
