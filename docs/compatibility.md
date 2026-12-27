@@ -1,8 +1,8 @@
 # What runs on Firdock
 
-Tried on 27 December 2026 on an M2 Pro with macOS 26, Docker Engine 29.5.2 and Firdock's kernel 6.18.71. 69 entries, and only what was really tried.
+Tried on 27 December 2026 on an M2 Pro with macOS 26, Docker Engine 29.5.2 and Firdock's kernel 6.18.71. 69 entries work, and only what was really tried is listed.
 
-Databases and other services were written to, restarted and read again, not just started. Tools did their job through Docker's socket. When something failed, the same was tried with `--runtime runc` or with stock Docker (`docker:dind`) on the same kernel, to find out whose fault it is.
+Databases and other services were written to, restarted and read again, not just started. Tools did their job through Docker's socket. Where nothing else is said, the data was in a Docker volume. When something failed, the same was tried with `--runtime runc` or with stock Docker (`docker:dind`) on the same kernel, to find out whose fault it is.
 
 `scripts/e2e-compat.sh` checks what was fixed.
 
@@ -51,17 +51,17 @@ Databases and other services were written to, restarted and read again, not just
 | Testcontainers for Python, inside a container | 4.16.0 | Works, on the default network and on one of its own. **Fixed:** published ports were refused at 172.17.0.1 |
 | Testcontainers for Node, both ways | 12.2.4 | Works: waits for HTTP, logs and health, networks, images built on the spot. Its cleaner leaves nothing behind |
 | Dev containers CLI with the Docker feature | 0.93.0 | Works, with a volume, the user's ID and Docker from inside |
-| Traefik with the Docker provider | 3.6 | Works |
-| Traefik, older | 3.5.0 and 2.11 | Work. **Fixed:** their API version was refused |
-| Watchtower | latest | Works. **Fixed:** the same |
+| Traefik with the Docker provider | 3.6, 3.5.0 and 2.11 | Work |
+| Watchtower | latest | Works: it replaced a container whose image had changed |
 | Portainer | 2.45.6 | Works |
-| Dozzle | latest | Works |
-| cAdvisor | latest | Works |
-| act | latest | Works: checkout, a service, outputs, a job in a container |
+| Dozzle | 11.6.7 | Works |
+| cAdvisor | 0.62.0 | Works |
+| act | 0.2.99 | Works: checkout, a service, outputs, a job in a container |
 | Docker-in-Docker | 29.10.2 | Works: networks, ports, memory limits, builds |
-| Docker-in-Docker, old | 20.10.24 | Works too. **Fixed:** its iptables didn't |
+| Docker-in-Docker, old | 20.10.24 | Works too, with the old iptables it comes with |
 | Loki logging plugin | 3.3.2 | Works |
 | buildx with a builder in a container | 0.38.1 | Works: two platforms, push, cache in a registry, OCI folder |
+| k3d, with k3s 1.31.5 | 5.8.3 | A cluster with two nodes came up and was ready. Nothing was run in it |
 
 ## Docker's own features
 
@@ -115,25 +115,32 @@ From saving a file on the Mac until the server in the container answers with the
 | `docker swarm init` without an address, and the ports of swarm services on the Mac | failed, and didn't answer |
 | Publishing port 53, as Pi-hole and AdGuard Home do | failed: Firdock's own DNS server held it |
 | Ports of containers on a network without IPv4 | didn't answer on the Mac |
-| `iptables` in images up to Alpine 3.18 and Ubuntu 20.04 | found no tables |
+| The older `iptables`, which images up to Alpine 3.18 have | found no tables |
 | A program for another processor, or a script with Windows line ends | gave JSON and status 1. Now the usual text and 255 |
-| Asking for statistics | wrote four errors a second into the log for every container |
+| Following a container's statistics | wrote four errors a second into the log |
 
 ## Still open
 
 | What | Why |
 | --- | --- |
-| Publishing an SCTP port (`-p 9000:9000/sctp`) | The kernel needs `CONFIG_NETFILTER_XT_MATCH_SCTP=m`. SCTP between containers works |
+| Publishing an SCTP port (`-p 9000:9000/sctp`) | The kernel needs `CONFIG_NETFILTER_XT_MATCH_SCTP=m`. Between containers SCTP works |
 | `host-gateway` | It leads to the VM instead of the Mac. `host.docker.internal` works |
 | Sockets made by a Mac program in a mounted folder, like git's file monitor makes | `chown -R`, `chmod -R` and `rm -rf` fail on them in a container, because macOS's file server refuses. `chmod` on a socket that a container made fails too |
 | A port that another program on the Mac already has | The container starts, but its port leads to that program. Only the daemon's log says so |
+
+## Not settled
+
+| What | Why |
+| --- | --- |
+| ScyllaDB 6.2 | Started and took data. After a restart it wasn't ready within four minutes, while the Mac was overloaded. Not tried again |
+| SQL Server, OpenSearch, ClickHouse, kind, LocalStack, Rails, Laravel, .NET, GitLab runner, Playwright | Not tried |
 
 ## Not Firdock's fault
 
 | What | Why |
 | --- | --- |
 | `docker image prune` stops every pull that is running | Docker 29.5.2 deletes their leases |
-| `docker build --no-cache` starts with empty cache mounts, and `--cache-from` doesn't take a local image | Docker does the same in `docker:dind`, or with its containerd image store |
+| `docker build --no-cache` starts with empty cache mounts | The same in `docker:dind` |
 | `RUN --security=insecure` is refused | Docker's default. `builder.entitlements` in `daemon.json` allows it |
 | `docker stats` can't be stopped from a script | Docker's command 27.4.1. 29.10.2 is fine |
-| MariaDB doesn't use io_uring | Docker's seccomp profile blocks it everywhere |
+| MariaDB doesn't use io_uring | Docker's default seccomp profile blocks it |
