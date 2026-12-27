@@ -4,13 +4,16 @@ mod api;
 mod door;
 mod edge;
 mod files;
+mod gateway;
 mod late;
 mod localhost;
 mod machines;
+mod macsock;
 mod netlink;
 mod ports;
 mod queue;
 mod state;
+mod swarm;
 #[path = "../../../common/dns.rs"]
 mod dns;
 #[path = "../../../common/relay.rs"]
@@ -56,8 +59,9 @@ const MAX_DNS_IN_FLIGHT: usize = 256;
 // Docker's own socket. Containers that use Docker mount the other one, which is served here.
 pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
 const PUBLIC_SOCK: &str = "/run/docker.sock";
-// Assigned to firdock0 by firdock-init and set as the containers' DNS server in daemon.json.
-const DNS_ADDR: &str = "198.19.249.1:53";
+// Set as the containers' DNS server in daemon.json. firdock-init assigns the address and leads its port 53 here,
+// which leaves the real one free for containers that publish it, like Pi-hole.
+const DNS_ADDR: &str = "198.19.249.1:28053";
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);
@@ -113,6 +117,9 @@ async fn serve_docker<S: AsyncRead + AsyncWrite>(client: S) {
 async fn serve_public_sock() -> std::io::Result<()> {
     let l = UnixListener::bind(PUBLIC_SOCK)?;
     late::like_dockers(PUBLIC_SOCK, None)?;
+    if let Err(e) = macsock::cover(PUBLIC_SOCK) {
+        eprintln!("agent: Docker's socket can't be mounted by its path on the Mac: {e}");
+    }
     loop {
         match l.accept().await {
             Ok((c, _)) => {
@@ -204,7 +211,7 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
 async fn run_engine() {
     // The Mac says so when it starts the VM for someone who is waiting for Docker.
     let waiting = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "firdock.docker"));
-    if waiting || has_restart_policy() {
+    if waiting || swarm::active() || has_restart_policy() {
         want_docker();
     }
     docker_started().await;

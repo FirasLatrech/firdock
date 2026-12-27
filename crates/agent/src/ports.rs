@@ -41,6 +41,7 @@ fn plan(containers: &[&Value]) -> (String, Direct) {
         rules += &format!("-A {CHAIN} -p tcp --dport {port} -j DNAT --to-destination {ip}:{private}\n");
         direct.insert(public, port);
     }
+    rules += &crate::gateway::rules(containers, crate::gateway::settings);
     (rules + "COMMIT\n", direct)
 }
 

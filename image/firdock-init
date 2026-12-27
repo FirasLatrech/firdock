@@ -64,9 +64,16 @@ ip addr add 198.19.250.1/24 dev firdock0
 # tell which one to use.
 ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
-# The container DNS isn't for other VMs on the Mac's virtual network.
+# The container DNS isn't for other VMs on the Mac's virtual network, and a container that publishes port 53
+# doesn't replace it. FIRDOCK-GATEWAY is for containers only (crates/agent/src/gateway.rs).
 iptables-restore <<RULES
 *nat
+:FIRDOCK-GATEWAY - [0:0]
+-A PREROUTING -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A PREROUTING -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A PREROUTING ! -i eth0 -m addrtype --dst-type LOCAL -j FIRDOCK-GATEWAY
 -A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
 COMMIT
 *filter
@@ -76,6 +83,9 @@ COMMIT
 -A INPUT -i eth0 -d 198.19.249.1 -j DROP
 COMMIT
 RULES
+
+# What `iptables` still means in older images, like Alpine's up to 3.18. A container can't load it itself.
+modprobe -a ip_tables ip6_tables &
 
 # Data disk: formatted on first boot, checked on every boot.
 # Data disk. Only the host may ask for a format, and only for a disk it has just created:
