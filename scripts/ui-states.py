@@ -97,7 +97,8 @@ def activity(a, e):
     a.do("key cmd-f")
     a.do("type loose-3")
     time.sleep(0.5)
-    a.do("click loose-3")
+    # The first one is what was typed.
+    a.do('click "loose-3" 2')
     a.says("container page", "of 12 cores", "no limit", "Status", sizes=True)
     a.do("key cmd-7")
     asked = len(e.asked)
@@ -136,7 +137,7 @@ def networks(a, e):
     e.networks = [network(f"{c}_default", f"172.{18 + i}.0.0/16", project=c) for i, c in enumerate(["shop", "blog", "analytics-platform-with-a-long-name", "mail", "auth", "search", "billing", "docs"])]
     e.networks += [network(f"net-{i:02d}", f"10.{50 + i}.0.0/24", internal=i % 9 == 0) for i in range(39)] + BUILT_IN
     e.changed()
-    a.says("networks with fifty of them", "shop_default", "5 containers", sizes=True)
+    a.says("networks with fifty of them", "auth_default", "5 containers", sizes=True)
     a.do("click analytics-platform-with-a-long-name_default")
     a.says("network page", "Made by Compose", "On the Mac", "localhost:3002", "172.20.0.3", sizes=True)
     a.do("key cmd-f")
@@ -175,14 +176,10 @@ def networks(a, e):
     a.do("click 1054 22")
     a.says("network delete", "Delete the network net-05?", "No container uses it")
     a.do("key escape")
-    # An engine from before the update doesn't pass the list on, so Docker is asked, and may refuse.
 
 
 def networks_first(a, e):
     """What's shown before anything is known, with an app that has just been opened."""
-    e.old = True
-    e.slow["GET /networks"] = 1.5
-    e.refuse["GET /networks"] = "Error response from daemon: context deadline exceeded"
     a.do("key cmd-4")
     a.says("networks loading", "Loading…")
     a.says("networks that could not be loaded", "Couldn't load the networks", "Try again", seconds=5)
@@ -214,7 +211,7 @@ def fill_builds(e):
 
 def builds(a, e):
     e.containers, e.networks = [], BUILT_IN
-    e.slow["ListenBuildHistory"] = 1.5
+    e.slow["ListenBuildHistory"], e.cache = 1.5, (12_400_000_000, 9_100_000_000)
     e.changed()
     a.do("key cmd-5")
     a.says("builds loading", "Loading…")
@@ -235,7 +232,7 @@ def builds(a, e):
     a.do('click "shop-api" 3')
     a.says("build done", "Done", "6 of 14 steps cached", "COPY --from=deps /app /app", sizes=True)
     a.do('click "RUN npm ci --omit=dev"')
-    a.says("build step with its output", "The log has", "added 400 packages")
+    a.says("build step with its output", "The log has 203 more lines above this")
     a.do("click Log")
     a.says("build log", "added 400 packages in 37s", "deps 4/4", sizes=True)
     a.do("click Info")
@@ -273,6 +270,9 @@ for n, part in enumerate([activity, networks, networks_first, builds, builds_fir
     print(f"== {part.__name__}")
     home = f"{T}/{n}"
     e = Engine(home)
+    if part is networks_first:
+        # An engine from before an update doesn't pass the list on, so Docker is asked, and may refuse.
+        e.old, e.slow["GET /networks"], e.refuse["GET /networks"] = True, 1.5, "Error response from daemon: context deadline exceeded"
     app = subprocess.Popen([f"{ROOT}/ui/target/debug/Firdock"], env={**os.environ, "FIRDOCK_HOME": home, "FIRDOCK_UI_DRIVE": f"{home}/ui.sock", "BUILDX_CONFIG": home}, stdout=subprocess.DEVNULL, stderr=open(f"{home}/app.log", "w"))
     try:
         a = Screen(f"{home}/ui.sock")
