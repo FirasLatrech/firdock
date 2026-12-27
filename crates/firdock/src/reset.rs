@@ -93,14 +93,14 @@ mod tests {
 
     fn paths(home: &str) -> Paths {
         let f = |p: &str| format!("{home}/{p}");
-        Paths { home: home.into(), kernel: f("k"), rootfs: f("r"), data: f("data.img"), config_dir: f("config"), console_log: f("c"), daemon_log: f("d"), mac_file: f("mac"), docker_sock: f("run/docker.sock"), control_sock: f("run/control.sock") }
+        Paths { home: home.into(), kernel: f("k"), rootfs: f("r"), data: f("data.img"), config_dir: f("config"), console_log: f("c"), daemon_log: f("d"), mac_file: f("mac"), docker_sock: f("run/docker.sock"), control_sock: f("run/control.sock"), lock: f("lock") }
     }
 
     #[test]
     fn a_running_vm_keeps_its_disk() {
         let home = std::env::temp_dir().join(format!("firdock-reset-{}", std::process::id())).display().to_string();
         let p = paths(&home);
-        p.create_dirs().unwrap();
+        crate::home::prepare(&p).unwrap();
         std::fs::write(&p.data, "disk").unwrap();
         std::fs::write(format!("{home}/run/lists.json"), r#"{"containers":[{},{}],"images":[{}],"volumes":{"Volumes":[]},"machines":[{"name":"m"}]}"#).unwrap();
         std::fs::write(format!("{home}/config.json"), "{}").unwrap();

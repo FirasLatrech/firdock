@@ -184,7 +184,6 @@ pub fn keys_for(action: &dyn Action, window: &Window) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::prelude::*;
 
     // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
     #[::core::prelude::v1::test]

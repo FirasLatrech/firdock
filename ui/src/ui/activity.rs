@@ -732,7 +732,7 @@ mod tests {
             t.search.clear();
             t.activity.entries = t.entries();
             t.section = Section::Activity;
-            assert_eq!(t.rows().iter().map(|r| r.key().to_string()).collect::<Vec<_>>(), ["job", "shop", "web"]);
+            assert_eq!(t.rows(cx).iter().map(|r| r.key().to_string()).collect::<Vec<_>>(), ["job", "shop", "web"]);
             t.pick(&Row::Project("shop".into()), cx);
             assert_eq!((t.current(), t.selected_project.clone()), (Some(Row::Project("shop".into())), None));
         });
