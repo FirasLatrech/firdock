@@ -63,12 +63,22 @@ fn doors(vm: Ipv4Addr, first: bool) -> String {
     // answers on the network it was reached through, whatever its default route is.
     format!(
         "*nat\n:FIRDOCK-IN - [0:0]\n:FIRDOCK-OUT - [0:0]\n{ways}\
-         -A FIRDOCK-IN -d {vm} -p tcp --dport 80 -j REDIRECT --to-ports {}\n\
-         -A FIRDOCK-IN -d {vm} -p tcp --dport 443 -j REDIRECT --to-ports {}\n\
          -A FIRDOCK-IN -s {mac} -d {vm} -p tcp -j {CHAIN}\n\
-         -A FIRDOCK-OUT -s {mac} -m conntrack --ctstate DNAT -j MASQUERADE\nCOMMIT\n",
-        crate::edge::HTTP_PORT,
-        crate::edge::HTTPS_PORT
+         -A FIRDOCK-OUT -s {mac} -m conntrack --ctstate DNAT -j MASQUERADE\nCOMMIT\n"
+    )
+}
+
+// What stays ours when a container publishes the same port: domains on the VM's address (edge.rs) and the
+// containers' DNS server. Docker can have its rules in iptables or in nftables, and this comes before both.
+fn ours(vm: Ipv4Addr) -> String {
+    let (http, https, dns) = (crate::edge::HTTP_PORT, crate::edge::HTTPS_PORT, crate::DNS_ADDR);
+    let server = dns.split(':').next().unwrap_or_default();
+    let ask = format!("ip daddr {server} udp dport 53 dnat to {dns}; ip daddr {server} tcp dport 53 dnat to {dns}");
+    format!(
+        "table ip firdock-ours\ndelete table ip firdock-ours\ntable ip firdock-ours {{\n\
+         chain arrives {{ type nat hook prerouting priority dstnat - 1; {ask}\n\
+         ip daddr {vm} tcp dport 80 dnat to {vm}:{http}; ip daddr {vm} tcp dport 443 dnat to {vm}:{https}; }}\n\
+         chain starts {{ type nat hook output priority dstnat - 1; {ask}; }}\n}}\n"
     )
 }
 
@@ -78,8 +88,10 @@ pub fn address() -> Option<Ipv4Addr> {
 }
 
 async fn open_at(vm: Ipv4Addr, first: bool) {
-    if !load("iptables-restore", &["-w", "--noflush"], &doors(vm, first)).await {
-        eprintln!("agent: couldn't open the VM's address for domains and direct ports");
+    let (direct, ours) = (doors(vm, first), ours(vm));
+    let (direct, ours) = tokio::join!(load("iptables-restore", &["-w", "--noflush"], &direct), load("nft", &["-f", "-"], &ours));
+    if !(direct && ours) {
+        eprintln!("agent: couldn't open the VM's address for domains, DNS and direct ports");
     }
     // The Mac may use it from now on.
     *ADDRESS.lock().unwrap() = Some(vm);
