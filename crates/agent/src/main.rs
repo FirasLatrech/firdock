@@ -170,6 +170,8 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
         daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null());
         // Builds don't look at Docker's default runtime.
         daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun");
+        // Prepared by firdock-init.
+        daemon.env("DOCKER_TMPDIR", "/data/firdock/tmp");
         if let Some(group) = &group {
             let fd = group.as_raw_fd();
             // "0" is whoever writes it.
