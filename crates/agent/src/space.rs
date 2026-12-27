@@ -111,6 +111,14 @@ pub fn keep(room: u64, taken: u64) {
     }
 }
 
+/// Cuts out all that was deleted, however little it is, for someone who waits for the space.
+pub fn give_back() {
+    *EXTRA.lock().unwrap() = Extra::Cutting;
+    cut_out();
+    *EXTRA.lock().unwrap() = Extra::Cut;
+    CUTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Gets to know the disk, and uses all of it if `FIRDOCK_DISK_GIB` has made it larger since the last time.
 pub fn begin() {
     let blocks = number(SIZE) * 512 / BLOCK;

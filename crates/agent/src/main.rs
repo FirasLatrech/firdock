@@ -532,6 +532,10 @@ async fn control(mut s: VsockStream) {
                 proxy::set(parts.next() == Some("true")).await;
                 "ok".into()
             }
+            "trim" => {
+                let _ = tokio::task::spawn_blocking(space::give_back).await;
+                "ok".into()
+            }
             "time" => {
                 if let (Some(secs), Some(nanos)) = (parts.next().and_then(|t| t.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
                     // The Mac has slept, and the VM's address may have run out meanwhile. This asks for it again.

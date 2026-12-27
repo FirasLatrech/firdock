@@ -8,7 +8,7 @@ Tried on December 27, 2026, on an M2 Pro with 16 GB, each in a VM of its own, fi
 | --- | --- | --- |
 | The Mac's disk runs full while containers save | Docker's disk went read-only and stayed so when there was space again, until a manual stop and start. `firdock status` said "running". **In 5 of 7 rounds, files whose saving had been confirmed were full of zeros afterwards.** ext4 trims what was deleted (`discard`), also when the deletion never reached the disk | Containers hear "no space left on device" before the Mac's disk is full, and go on when there's space again. `status` says what's wrong. If another program takes the last byte, Docker's disk still goes read-only, but Docker starts again by itself when there's space. Nothing confirmed was lost in 6 rounds. The agent does the trimming now, each time after a commit that worked |
 | Linux in the VM panics in the first session of a new data folder | It started over, still with the order to format its disk. mkfs asked whether it should, and nobody could answer. Docker commands hung for ever | A disk with something on it is never formatted. A new VM is there within seconds, with everything on it |
-| The drive is pulled right after `docker load` said "Loaded image" | The image was listed, but its programs were empty files ("exec format error"), 3 of 3 times | **The same.** See "Not solved" |
+| The drive is pulled right after `docker load` said "Loaded image" | The image was listed, but its programs were empty files ("exec format error"), 3 of 3 times | A new image's files are on the disk before Docker says it's there (`image/moby`, patch 17). In 460 simulated power cuts none was damaged, and with the old engine 2 of 60 |
 | Docker's own disk is full | Programs got the error, Docker could still clean up. Nobody was told, and the size was fixed at the first start | `status` tells. `FIRDOCK_DISK_GIB` with a larger number makes the disk larger, without a new one |
 | A damaged data disk | "VM stopped during boot" | "Docker's disk is damaged ... To repair it: firdock repair", which keeps the old one. Tried with a destroyed first block and with damaged file tables |
 | Deleted images and volumes | Space went back to the Mac | Still does, within about a second. After deleting a container it can take 30 seconds |
@@ -33,7 +33,7 @@ Tried on December 27, 2026, on an M2 Pro with 16 GB, each in a VM of its own, fi
 | Two `firdock start` at once | The second failed: "another Firdock daemon is already running" | Both succeed |
 | `start` during a `stop` | "Already running", and then it was off | It runs |
 | The sockets are deleted while it runs | `status`: "stopped", `stop`: "Not running", and the VM ran on | `status` says so, and `stop` works |
-| A mistake in `daemon.json` | Every Docker command hung without a word (given up after 90 seconds) | The command fails within 2 seconds and names the file and the mistake. It works again as soon as that's corrected |
+| A mistake in `daemon.json` | Every Docker command hung without a word (given up after 90 seconds) | Docker starts without the file, and `firdock status` and the app say so |
 | An empty `mac` file or disk file, as a start on a full disk leaves them | It never started again | They're replaced |
 | VM files missing, cut off or damaged | "Internal Virtualization error" and the like | Which file, and to reinstall the app |
 | A data folder with too long a path, not writable, a file, on exFAT, or on a drive that isn't connected | Raw errors | What's wrong and what to do |
@@ -66,5 +66,4 @@ Tried on December 27, 2026, on an M2 Pro with 16 GB, each in a VM of its own, fi
 ## Not solved
 
 - ext4 in the VM's kernel (6.18.71, and Linux in general) trims deleted blocks even when the deletion couldn't be written. The agent goes around that. The proper fix is one line in `ext4_process_freed_data()` (`fs/ext4/mballoc.c`): `if (test_opt(sb, DISCARD) && !is_journal_aborted(sbi->s_journal))`. Until then the data disk must not be mounted with `discard`.
-- **An image Docker has just confirmed can lose its files in a power cut** (tried by pulling the drive; seen with the old build too). The likely reason is that Docker unpacks images without waiting for the disk. Flushing the disk before Docker's last word about a load didn't help in 3 tries, so that isn't in, and the reason isn't proven. Removing the image and pulling it again repairs it.
 - Publishing and removing hundreds of ports is slow, because dockerd runs `iptables` for each one.

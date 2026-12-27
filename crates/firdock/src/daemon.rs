@@ -29,6 +29,7 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const UDP_BUF: usize = 2048;
 const MAX_UDP_FLOWS: usize = 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const TRIM_TIMEOUT: Duration = Duration::from_secs(50);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_BOOT: Duration = Duration::from_millis(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,6 +51,10 @@ fn load_mac(path: &str) -> std::io::Result<String> {
 }
 
 pub async fn control_call(vm: &Vm, line: impl std::fmt::Display) -> Result<String, String> {
+    control_call_within(vm, line, CONTROL_TIMEOUT).await
+}
+
+async fn control_call_within(vm: &Vm, line: impl std::fmt::Display, limit: Duration) -> Result<String, String> {
     let call = async {
         let mut s = vm.connect(PORT_CONTROL).await?;
         s.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
@@ -58,7 +63,7 @@ pub async fn control_call(vm: &Vm, line: impl std::fmt::Display) -> Result<Strin
         r.read_line(&mut out).await.map_err(|e| e.to_string())?;
         Ok(out.trim_end().to_string())
     };
-    tokio::time::timeout(CONTROL_TIMEOUT, call).await.map_err(|_| "the VM did not respond".to_string())?
+    tokio::time::timeout(limit, call).await.map_err(|_| "the VM did not respond".to_string())?
 }
 
 /// What the guest last said about itself: Docker, its running containers, machines and their ports.
@@ -839,6 +844,12 @@ async fn serve_control(engine: Arc<Engine>, l: Arc<UnixListener>, guest: Guest, 
                     if let Ok(usage) = control_call(&vm, ask).await {
                         let _ = wr.write_all(usage.as_bytes()).await;
                     }
+                }
+                // Someone has deleted something, and wants to know what the Mac got back.
+                "trim" => {
+                    let Some(vm) = engine.running() else { return };
+                    let done = control_call_within(&vm, "trim", TRIM_TIMEOUT).await.is_ok();
+                    let _ = wr.write_all(format!("{done}\n").as_bytes()).await;
                 }
                 // For the menu, which never starts Docker just to look.
                 "containers" => {

@@ -4,11 +4,9 @@ use crate::docker::{self, enc, Fault};
 use crate::work::{sentence, Outcome, Part, Problem, Progress, Report, Stage};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How long the Mac gets to take freed blocks back, and how long nothing has to change until it's done.
-const SETTLE: Duration = Duration::from_secs(12);
-const QUIET: Duration = Duration::from_millis(1500);
+const COLLECTED: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -235,16 +233,12 @@ pub fn disk_image() -> u64 {
     std::fs::metadata(crate::channel::home() + "/data.img").map(|m| m.blocks() * 512).unwrap_or(0)
 }
 
-/// Waits until the Mac has taken back what was freed: the disk gives blocks up a moment after files are gone.
+/// Has the VM give back what was freed, and says what its disk takes then. Docker deletes a container's files a
+/// moment after the container.
 fn settle(cancel: &crate::docker::Cancel) -> u64 {
-    let (start, mut last, mut since) = (Instant::now(), disk_image(), Instant::now());
-    while start.elapsed() < SETTLE && since.elapsed() < QUIET && !cancel.canceled() {
-        std::thread::sleep(Duration::from_millis(200));
-        let now = disk_image();
-        // Something is always written a little.
-        if now.abs_diff(last) > 1_000_000 {
-            (last, since) = (now, Instant::now());
-        }
+    std::thread::sleep(COLLECTED);
+    if !cancel.canceled() {
+        crate::data::ask("trim");
     }
     disk_image()
 }

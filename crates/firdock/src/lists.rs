@@ -97,6 +97,10 @@ impl Lists {
         let all = KINDS.map(|k| k.name);
         let Some(mut lists) = self.get(Some(vm), guest, &all).await else { return };
         lists["machines"] = json!(guest["machines"]);
+        // What still runs stops with the VM.
+        for c in lists["containers"].as_array_mut().into_iter().flatten().filter(|c| ["running", "paused", "restarting"].iter().any(|s| c["State"] == *s)) {
+            (c["State"], c["Status"], c["Ports"]) = ("exited".into(), "Exited".into(), json!([]));
+        }
         // How Docker introduces itself, for `answer`.
         let kept = |h: &&str| ["api-version", "docker-experimental", "ostype", "server", "builder-version", "swarm"].iter().any(|k| h.to_lowercase().starts_with(&format!("{k}:")));
         if let Some((head, _)) = docker_ask(vm, "HEAD", "/_ping").await {

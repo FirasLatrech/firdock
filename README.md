@@ -238,7 +238,6 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 - **Owners in Mac folders** last: `chown` is kept with the file. But if a file is changed with `chmod`, `ditto` or a plain `cp` on the Mac while the VM is off, its owner is lost. `ls -l` on the Mac shows a `T` on files with a stored owner.
 - **Domains:** HTTP and HTTPS only. Containers aren't reachable by IP from macOS, and raw TCP ports need `-p`.
 - **Ports 28080 and 28443** can't be published, because Firdock's own proxy uses them in the VM.
-- **A power cut within seconds after `docker pull` or `docker load`** can leave the image listed with empty files. Deleting and pulling it again repairs it.
 - **Kernel:** there's no fentry tracing and no `/dev/kvm`.
 - **Emulation:** x86 Elasticsearch from 8.15 doesn't start under Rosetta. Use its arm64 image.
 - **Machines:** NixOS isn't supported, cloning copies every file, and there's no built-in SSH server yet.

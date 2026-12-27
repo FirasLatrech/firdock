@@ -332,6 +332,9 @@ def container(app):
     check("an exit code is explained", app.until("Exit code") and app.until("It was killed."))
     app.shot("container-exited")
     app.click("t-old")
+    app.until("Starts again")
+    # It's below the graphs.
+    app.do("scroll 800 500 -500")
     check("a failing health check shows what it said", app.until("Unhealthy", 15) and app.until("looked"))
     app.shot("container-details")
     check("a password is hidden", not app.has("hush"))
@@ -469,6 +472,7 @@ def volume(app, tmp):
     look = lambda: files("t-vol", "%n %u:%g %a")
     check("files and folders of the Mac are copied in", app.until(lambda: "in-folder/x.sh" in look(), 15), look())
     check("they belong to whoever has the folder", "./in a.txt 70:71 644" in look() and "./in-folder/x.sh 70:71 755" in look() and "._" not in look(), look())
+    app.click("Files")
     check("and show up in the list", app.until("in a.txt"))
     app.shot("volume-files")
     a.write_text("changed")
