@@ -701,10 +701,10 @@ index 0000000..43c5b2e
 +fs_initcall(fuse_names_init);
 diff --git a/fs/fuse/owner.c b/fs/fuse/owner.c
 new file mode 100644
-index 0000000..e0b7eea
+index 0000000..d120f72
 --- /dev/null
 +++ b/fs/fuse/owner.c
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,358 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Keeps the owner of a file on the Mac with the file.
@@ -948,8 +948,9 @@ index 0000000..e0b7eea
 +		err = fuse_owner_set_mode(inode, want | S_IWUSR);
 +	if (!err)
 +		err = fuse_setxattr(inode, FUSE_OWNER_XATTR, s, len, 0, 0);
++	/* So it's known how new this is, compared to what the Mac reports. */
 +	if (!err && mode == want && (mode & S_IWUSR))
-+		return 0;
++		return fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
 +	if (!err) {
 +		err = fuse_owner_set_mode(inode, want);
 +		/* A disk that knows no such modes, like exFAT. */
@@ -1306,10 +1307,10 @@ index 0e0608f..22ffed0 100644
  	if (!value)
  		return fuse_removexattr(inode, name);
 diff --git a/fs/notify/kiri_inject.c b/fs/notify/kiri_inject.c
-index e16f86a..ccb279b 100644
+index e16f86a..f61ec4d 100644
 --- a/fs/notify/kiri_inject.c
 +++ b/fs/notify/kiri_inject.c
-@@ -63,6 +63,67 @@ static bool kiri_is_ascii(const struct qstr *name)
+@@ -63,6 +63,77 @@ static bool kiri_is_ascii(const struct qstr *name)
  	return true;
  }
  
@@ -1350,6 +1351,16 @@ index e16f86a..ccb279b 100644
 +	return current_;
 +}
 +
++/* Whether the file was changed here after the Mac looked at it. */
++static bool kiri_is_older(struct inode *inode, const struct kiri_look *look)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct timespec64 ctime = inode_get_ctime(inode);
++
++	return !(READ_ONCE(fi->inval_mask) & STATX_CTIME) &&
++	       (s64)look->ctime < timespec64_to_ns(&ctime);
++}
++
 +/* The name is still good, but the rest may have changed. The mode is needed for
 + * every file below a directory, so keep it if it's the same. */
 +static void kiri_expire_inode(struct inode *inode, const struct kiri_look *look,
@@ -1377,7 +1388,7 @@ index e16f86a..ccb279b 100644
  /* Drop a deleted file's or a negative dentry, or expire a positive one so the
   * next lookup revalidates with the Mac without evicting struct fuse_inode
   * (keeping in-memory chown_uid/chown_gid intact when nodeid is unchanged).
-@@ -71,7 +132,8 @@ static bool kiri_is_ascii(const struct qstr *name)
+@@ -71,7 +142,8 @@ static bool kiri_is_ascii(const struct qstr *name)
   * or another one under that name, as Apple's cache timeout would, and keeps
   * it if it is still the same one. Dropping it here would unhash it under a
   * process whose working directory it is. Mount points are left alone. */
@@ -1387,12 +1398,12 @@ index e16f86a..ccb279b 100644
  {
  	struct inode *inode = NULL;
  	bool dropped = false;
-@@ -92,7 +154,19 @@ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+@@ -92,7 +164,19 @@ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
  	if (inode) {
  		if (drop && (S_ISDIR(inode->i_mode) || inode->i_nlink <= 1))
  			fuse_chown_unpin(inode);
 -		if (!dropped) {
-+		if (look->owner[0] && look->same)
++		if (look->owner[0] && look->same && !kiri_is_older(inode, look))
 +			fuse_owner_told(inode, look->owner);
 +		if (dropped) {
 +			/* its attributes and contents went with it */
@@ -1408,7 +1419,7 @@ index e16f86a..ccb279b 100644
  			fuse_invalidate_entry_cache(dentry);
  			fuse_invalidate_attr(inode);
  			fuse_bump_attr_version(inode);
-@@ -166,13 +240,17 @@ static void kiri_dir_changed(struct inode *dir)
+@@ -166,13 +250,17 @@ static void kiri_dir_changed(struct inode *dir)
   * difference to the directory: the Mac's reports can be merged, and a file
   * that was there before may have been away in between. */
  static void kiri_forget(struct dentry *dir, const struct qstr *name,
@@ -1427,7 +1438,7 @@ index e16f86a..ccb279b 100644
  
  	n = kiri_children(dir, name, found, &exact);
  	if (n > KIRI_SPELLINGS) {
-@@ -187,7 +265,7 @@ static void kiri_forget(struct dentry *dir, const struct qstr *name,
+@@ -187,7 +275,7 @@ static void kiri_forget(struct dentry *dir, const struct qstr *name,
  	for (i = 0; i < n; i++) {
  		/* The others can be files of their own, if this volume does
  		 * tell them apart. */
@@ -1436,7 +1447,7 @@ index e16f86a..ccb279b 100644
  		dput(found[i]);
  	}
  }
-@@ -245,12 +323,13 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
+@@ -245,12 +333,13 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
  {
  	struct inode *dir = d_inode(parent);
  	struct dentry *child = try_lookup_noperm(name, parent);
@@ -1451,7 +1462,7 @@ index e16f86a..ccb279b 100644
  	if (child && d_really_is_positive(child)) {
  		struct inode *inode = d_inode(child);
  		__u32 mask = FS_DELETE;
-@@ -275,7 +354,8 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
+@@ -275,7 +364,8 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
  }
  
  /* One change. `rel` is PATH below the share: no leading or trailing '/'. */
@@ -1461,7 +1472,7 @@ index e16f86a..ccb279b 100644
  {
  	char *slash = strrchr(rel, '/');
  	struct path parent, target;
-@@ -290,7 +370,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -290,7 +380,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  		cached = kiri_cached_dir(share->dentry, rel, &name);
  		if (cached) {
  			err = kiri_deleted(cached, &name);
@@ -1470,7 +1481,7 @@ index e16f86a..ccb279b 100644
  			dput(cached);
  			return err;
  		}
-@@ -311,7 +391,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -311,7 +401,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  
  	if (op == 'D') {
  		err = kiri_deleted(parent.dentry, &name);
@@ -1479,7 +1490,7 @@ index e16f86a..ccb279b 100644
  		goto out;
  	}
  	/* Forget before looking up, so a replacement or in-place change brings
-@@ -321,7 +401,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -321,7 +411,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  	cached = try_lookup_noperm(&name, parent.dentry);
  	if (IS_ERR(cached))
  		cached = NULL;
@@ -1488,7 +1499,7 @@ index e16f86a..ccb279b 100644
  	err = vfs_path_lookup(share->dentry, share->mnt, rel, KIRI_SCOPED, &target);
  	dput(cached);
  	if (err)
-@@ -362,14 +442,39 @@ static char *kiri_relative(char *path)
+@@ -362,14 +452,39 @@ static char *kiri_relative(char *path)
  	return rel;
  }
  
@@ -1529,7 +1540,7 @@ index e16f86a..ccb279b 100644
  		return -EINVAL;
  	if (kern_path(KIRI_SHARE, 0, &share))
  		return -ENOENT;
-@@ -423,7 +528,8 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
+@@ -423,7 +538,8 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  				continue;
  			}
  		}
@@ -1539,7 +1550,7 @@ index e16f86a..ccb279b 100644
  			err = -EINVAL;
  			continue;
  		}
-@@ -441,12 +547,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
+@@ -441,12 +557,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  			dir = kiri_cached_dir(share.dentry, rel, &name);
  			if (dir) {
  				kiri_forget(dir, &name, line[0] == 'D',

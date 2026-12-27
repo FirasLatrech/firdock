@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use crate::owner;
 use crate::writers::Writers;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
@@ -568,7 +569,11 @@ impl Seen {
         };
         // What didn't come from macOS's events has no flags, so it isn't known if there was a rename as well.
         let same = flags != 0 && flags & (REMOVED | RENAMED) == 0 && was.is_none_or(|w| now.is_some_and(|n| w.inode == n.inode));
-        let told = now.map(|n| n.told(same)).unwrap_or_default();
+        let mut told = now.map(|n| n.told(same)).unwrap_or_default();
+        // Files that just had their contents changed, which are most, still have the owner they had.
+        if let Some(n) = now.filter(|n| flags & (CREATED | RENAMED | INODE_CHANGED | OWNER_CHANGED | XATTR_CHANGED) != 0 || n.mode & libc::S_ISVTX as u32 != 0) {
+            told += &format!(",{}", owner::of(path, n.mode));
+        }
         (ops(was, now, new || flags & (CREATED | RENAMED) != 0, flags & (REMOVED | RENAMED) != 0, flags & (INODE_CHANGED | OWNER_CHANGED) != 0), told)
     }
 }
@@ -613,6 +618,7 @@ const REMOVED: u32 = 0x200;
 const INODE_CHANGED: u32 = 0x400;
 const RENAMED: u32 = 0x800;
 const OWNER_CHANGED: u32 = 0x4000;
+const XATTR_CHANGED: u32 = 0x8000;
 const IS_DIR: u32 = 0x2_0000;
 const NO_DEFER: u32 = 0x2;
 const WATCH_ROOT: u32 = 0x4;
@@ -934,7 +940,7 @@ mod tests {
         let now = |name: &str, same| {
             let m = std::fs::symlink_metadata(f.0.join(name)).unwrap();
             let nanos = |s: i64, n: i64| s * 1_000_000_000 + n;
-            format!("{same}{:x},{:x},{:x},{:x}", m.mode(), m.size(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()))
+            format!("{same}{:x},{:x},{:x},{:x},-", m.mode(), m.size(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()))
         };
         std::fs::write(f.0.join("a"), "22").unwrap();
         assert_eq!(look("/a"), now("a", '='), "written: the name stands for the same file");
