@@ -1,5 +1,6 @@
 //! A terminal pane: a local PTY running the CLI, parsed by alacritty_terminal and painted cell by
 //! cell. The painting follows Firkit's.
+use crate::commands::{Copy, Paste};
 use crate::keys;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -19,8 +20,6 @@ use std::cell::Cell;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-
-actions!(terminal, [Copy, Paste]);
 
 // A small history keeps each open session's memory low.
 const HISTORY_LINES: usize = 2000;
@@ -65,7 +64,8 @@ fn rgb_of(c: u32) -> Hsla {
     Hsla::from(rgb(c))
 }
 
-fn indexed(i: u8) -> u32 {
+/// One of the 256 colours of a terminal.
+pub fn indexed(i: u8) -> u32 {
     match i {
         0..=15 => ANSI[i as usize],
         16..=231 => {
@@ -110,6 +110,8 @@ struct Geometry {
 /// A started process, ready to attach to a view.
 pub struct Pty {
     rx: UnboundedReceiver<Vec<u8>>,
+    /// How the process ended, once `rx` has.
+    code: Arc<Mutex<Option<u32>>>,
     writer: Writer,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -126,6 +128,10 @@ pub struct TermView {
     pub focus: FocusHandle,
     size: (u16, u16),
     pub alive: bool,
+    code: Option<u32>,
+    /// Something came out of it, and something was typed.
+    spoke: bool,
+    typed: bool,
     geometry: Rc<Cell<Geometry>>,
     selecting: bool,
     scroll_px: f32,
@@ -156,6 +162,8 @@ impl TermView {
         let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer()?));
 
         let (tx, rx) = unbounded::<Vec<u8>>();
+        let code = Arc::new(Mutex::new(None));
+        let ended = code.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16384];
             while let Ok(n) = reader.read(&mut buf) {
@@ -163,13 +171,15 @@ impl TermView {
                     break;
                 }
             }
-            let _ = child.wait();
+            if let (Ok(status), Ok(mut code)) = (child.wait(), ended.lock()) {
+                *code = Some(status.exit_code());
+            }
         });
-        Ok(Pty { rx, writer, master: pair.master, killer, cols, rows })
+        Ok(Pty { rx, code, writer, master: pair.master, killer, cols, rows })
     }
 
     pub fn new(pty: Pty, cx: &mut Context<Self>) -> Self {
-        let Pty { mut rx, writer, master, killer, cols, rows } = pty;
+        let Pty { mut rx, code, writer, master, killer, cols, rows } = pty;
         cx.spawn(async move |this, cx| {
             while let Some(mut data) = rx.next().await {
                 // Paint once for everything already waiting, not once per chunk.
@@ -182,6 +192,7 @@ impl TermView {
             }
             let _ = this.update(cx, |v, cx| {
                 v.alive = false;
+                v.code = code.lock().ok().and_then(|c| *c);
                 cx.notify();
             });
         })
@@ -195,9 +206,12 @@ impl TermView {
             writer,
             master,
             killer,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             size: (cols, rows),
             alive: true,
+            code: None,
+            spoke: false,
+            typed: false,
             geometry: Default::default(),
             selecting: false,
             scroll_px: 0.,
@@ -205,7 +219,27 @@ impl TermView {
         }
     }
 
+    /// Nothing has come out of it yet.
+    pub fn is_silent(&self) -> bool {
+        !self.spoke
+    }
+
+    /// What it said, if it ended by itself before anything was typed: then there was never a session.
+    pub fn failure(&self) -> Option<String> {
+        if self.alive || self.typed || self.code == Some(0) {
+            return None;
+        }
+        let grid = self.term.grid();
+        let all = Selection::new(SelectionType::Lines, GridPoint::new(grid.topmost_line(), Column(0)), Side::Left);
+        let mut all = all;
+        all.update(GridPoint::new(grid.bottommost_line(), grid.last_column()), Side::Right);
+        let range = all.to_range(&self.term)?;
+        let said = self.term.bounds_to_string(range.start, range.end).lines().map(str::trim_end).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+        Some(if said.is_empty() { format!("It ended with exit code {}", self.code.unwrap_or(1)) } else { said })
+    }
+
     fn feed(&mut self, data: &[u8], cx: &mut Context<Self>) {
+        self.spoke = true;
         self.parser.advance(&mut self.term, data);
         cx.notify();
     }
@@ -217,6 +251,7 @@ impl TermView {
     }
 
     fn send(&mut self, data: &[u8]) {
+        self.typed = true;
         self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
         write_all(&self.writer, data);

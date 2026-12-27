@@ -2,7 +2,7 @@
   use SOCKET SECONDS CLIENTS SEED   uses Docker, and marks in the log of writes what it asks for and what is confirmed
   cut LOG POINTS WORKERS SEED       cuts the power at many points of that log, and looks at each disk this leaves
 """
-import fcntl, glob, http.client, io, json, os, queue, random, socket, struct, subprocess, sys, tarfile, threading, time
+import fcntl, glob, hashlib, http.client, io, json, os, queue, random, socket, struct, subprocess, sys, tarfile, threading, time
 
 BLOCK = 4096
 
@@ -17,13 +17,40 @@ class Unix(http.client.HTTPConnection):
 def api(sock, method, path, body=None):
     c = Unix("d")
     c.host = sock
-    c.request(method, path, json.dumps(body) if body else None, {"Content-Type": "application/json", "Host": "d"})
+    tar = isinstance(body, bytes)
+    c.request(method, path, body if tar else json.dumps(body) if body else None, {"Content-Type": "application/x-tar" if tar else "application/json", "Host": "d"})
     r = c.getresponse()
     data = r.read()
     c.close()
     if r.status >= 400:
         raise RuntimeError(f"{method} {path}: {r.status} {data[:200]}")
     return data if data[:1] not in (b"{", b"[") else json.loads(data)
+
+
+FILES = 6
+
+
+def content(name, n):
+    """What file n of a made up image holds: some small ones, and some that take many blocks."""
+    return f"{name}/{n}\n".encode() * (10 if n % 2 else 40_000)
+
+
+def image(name):
+    """An image as `docker save` writes it, with one layer."""
+    def tar(files):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w") as t:
+            for path, data in files:
+                i = tarfile.TarInfo(path)
+                i.size, i.mode = len(data), 0o755
+                t.addfile(i, io.BytesIO(data))
+        return out.getvalue()
+
+    layer = tar((f"f{n}", content(name, n)) for n in range(FILES))
+    config = json.dumps({"architecture": "arm64", "os": "linux", "config": {}, "history": [{}],
+                         "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]}}).encode()
+    listed = json.dumps([{"Config": "config.json", "RepoTags": [name + ":latest"], "Layers": ["layer.tar"]}]).encode()
+    return tar([("manifest.json", listed), ("config.json", config), ("layer.tar", layer)])
 
 
 def mark(*words):
@@ -55,7 +82,9 @@ def use(sock, seconds, clients, seed):
             if time.time() > end:
                 return
             x, name = r.random(), f"s{seed}c{n}n{k}"
-            if x < 0.08:
+            if x < 0.05:
+                ask("image", name, "POST", "/images/load?quiet=1", image(name))
+            elif x < 0.12:
                 # docker run --rm: whenever the power goes, Docker must have deleted this when it's back.
                 mark("asked", "brief", name)
                 made = api(sock, "POST", f"/containers/create?name={name}", {"Image": "alpine:3.23", "Cmd": ["true"], "HostConfig": {"AutoRemove": True}})
@@ -237,7 +266,7 @@ def cut(path, points, workers, seed):
             if m[1] == "synced":
                 synced = int(m[2])
                 continue
-            kind = {"volume": "volume", "volume-rm": "volume", "network": "network", "network-rm": "network"}.get(m[1], "container")
+            kind = {"volume": "volume", "volume-rm": "volume", "network": "network", "network-rm": "network", "image": "image"}.get(m[1], "container")
             thing = (kind, m[2])
             if m[1] in ("remove", "volume-rm", "network-rm", "brief"):
                 there.discard(thing)
@@ -287,6 +316,7 @@ def cut(path, points, workers, seed):
                 return
             found |= {("volume", v["Name"]) for v in api(sock, "GET", "/volumes")["Volumes"] or []}
             found |= {("network", n["Name"]) for n in api(sock, "GET", "/networks")}
+            found |= {("image", t.removesuffix(":latest")) for i in api(sock, "GET", "/images/json") for t in i["RepoTags"] or []}
             errors += [f"{kind} {name} was confirmed and is LOST" for kind, name in there - found]
             errors += [f"{kind} {name} was removed and is BACK" for kind, name in gone & found]
             for name in pick.sample(sorted(ran), min(3, len(ran))):
@@ -294,6 +324,13 @@ def cut(path, points, workers, seed):
                     tar = tarfile.open(fileobj=io.BytesIO(api(sock, "GET", f"/containers/{name}/archive?path={file}")))
                     if len(tar.extractfile(tar.getmembers()[0]).read().strip(b"\0")) != size:
                         errors.append(f"{file} of {name} is incomplete (never synced)")
+            for name in pick.sample(images := sorted(n for kind, n in there & found if kind == "image"), min(4, len(images))):
+                made = api(sock, "POST", "/containers/create", {"Image": name, "Cmd": ["none"]})["Id"]
+                for n in range(FILES):
+                    tar = tarfile.open(fileobj=io.BytesIO(api(sock, "GET", f"/containers/{made}/archive?path=/f{n}")))
+                    if tar.extractfile(tar.getmembers()[0]).read() != content(name, n):
+                        errors.append(f"file {n} of the image {name} is DAMAGED")
+                api(sock, "DELETE", f"/containers/{made}?force=1")
             usable = sorted(n for kind, n in found if kind == "container" and n not in ("test", "syncer") and n not in touched)
             for name in pick.sample(usable, min(2, len(usable))):
                 api(sock, "POST", f"/containers/{name}/start")

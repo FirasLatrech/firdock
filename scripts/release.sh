@@ -51,6 +51,7 @@ new=$(echo "$old" | awk -F. -v b="$bump" '
 [ -n "$new" ] || { echo "$usage" >&2; exit 1; }
 [ -n "$notes" ] || { echo "Write release notes for users with --notes." >&2; exit 1; }
 [ -f "$KEY" ] || { echo "No release key at $KEY." >&2; exit 1; }
+[ -x "${DOCKER_CLIENT:-target/docker-client}/docker-buildx" ] || { echo "Run scripts/docker-client.sh first: the app comes with the docker command." >&2; exit 1; }
 [ -z "$NOTARY_PROFILE" ] || [ "$SIGN_IDENTITY" != "-" ] || { echo "NOTARY_PROFILE needs a Developer ID SIGN_IDENTITY." >&2; exit 1; }
 # The app must trust the key this release is signed with.
 openssl ec -in "$KEY" -pubout 2>/dev/null | cmp -s - release/update-key.pub.pem \

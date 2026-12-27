@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:23 +0000
+Subject: [PATCH] c8d: Leave a removed container's layer to the next garbage
+ collection
+
+Removing a container waited for a garbage collection, which looks at every
+image, layer and blob there is, once for each container.
+
+containerd collects by itself after something is deleted: at once if it hasn't
+for a while, else after a pause of up to some seconds, for everything
+that's deleted by then. It also does when it starts, so nothing stays behind
+when it's stopped in between. `docker system df` waits for a collection, and
+deleting an image still does.
+
+diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
+index ca9ec46..8fcf8fa 100644
+--- a/daemon/containerd/image_snapshot.go
++++ b/daemon/containerd/image_snapshot.go
+@@ -252,8 +252,11 @@ func (i *ImageService) ReleaseLayer(rwlayer container.RWLayer) error {
+ 		return fmt.Errorf("invalid layer type %T", rwlayer)
+ 	}
+ 
++	// Without waiting for the garbage collection, which looks at every image, layer
++	// and blob there is. containerd does one by itself for all that's been deleted
++	// (image/containerd.toml), at once or after a pause, and one when it starts.
+ 	ls := i.client.LeasesService()
+-	if err := ls.Delete(context.Background(), c8dLayer.lease, leases.SynchronousDelete); err != nil {
++	if err := ls.Delete(context.Background(), c8dLayer.lease); err != nil {
+ 		if !cerrdefs.IsNotFound(err) {
+ 			return err
+ 		}
+diff --git a/daemon/containerd/service.go b/daemon/containerd/service.go
+index 0686761..ba1c619 100644
+--- a/daemon/containerd/service.go
++++ b/daemon/containerd/service.go
+@@ -4,10 +4,12 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"sync/atomic"
++	"time"
+ 
+ 	containerd "github.com/containerd/containerd/v2/client"
+ 	"github.com/containerd/containerd/v2/core/content"
+ 	c8dimages "github.com/containerd/containerd/v2/core/images"
++	"github.com/containerd/containerd/v2/core/leases"
+ 	"github.com/containerd/containerd/v2/core/remotes/docker"
+ 	"github.com/containerd/containerd/v2/core/snapshots"
+ 	"github.com/containerd/containerd/v2/plugins"
+@@ -162,6 +164,9 @@ func (i *ImageService) StorageDriver() string {
+ // ImageDiskUsage returns the number of bytes used by content and layer stores
+ // called from disk_usage.go
+ func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {
++	if err := i.collectGarbage(ctx); err != nil {
++		log.G(ctx).WithError(err).Warn("disk usage may include deleted containers")
++	}
+ 	diskUsage, err := i.layerDiskUsage(ctx)
+ 	if err != nil {
+ 		return 0, err
+@@ -190,6 +195,17 @@ func (i *ImageService) ImageDiskUsage(ctx context.Context) (int64, error) {
+ 	return diskUsage, nil
+ }
+ 
++// collectGarbage returns when everything that has been deleted is gone from the
++// disk, see [ImageService.ReleaseLayer].
++func (i *ImageService) collectGarbage(ctx context.Context) error {
++	ls := i.client.LeasesService()
++	lease, err := ls.Create(ctx, leases.WithRandomID(), leases.WithExpiration(time.Minute))
++	if err != nil {
++		return err
++	}
++	return ls.Delete(ctx, lease, leases.SynchronousDelete)
++}
++
+ // LayerDiskUsage returns the number of bytes used by layer stores
+ // called from disk_usage.go
+ func (i *ImageService) layerDiskUsage(ctx context.Context) (allLayersSize int64, err error) {

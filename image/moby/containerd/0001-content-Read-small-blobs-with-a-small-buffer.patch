@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:29 +0000
+Subject: [PATCH] content: Read small blobs with a small buffer
+
+Every read took a buffer of 1 MB, for manifests and configs of a few KB as well.
+They come from a pool, but Go empties that at each garbage collection.
+
+diff --git a/plugins/services/content/contentserver/contentserver.go b/plugins/services/content/contentserver/contentserver.go
+index cfa00bf..9abab42 100644
+--- a/plugins/services/content/contentserver/contentserver.go
++++ b/plugins/services/content/contentserver/contentserver.go
+@@ -41,6 +41,9 @@ type service struct {
+ 	api.UnimplementedContentServer
+ }
+ 
++// smallRead is up to where a read gets a buffer of its own size.
++const smallRead = 64 << 10
++
+ var (
+ 	empty   = &ptypes.Empty{}
+ 	bufPool = sync.Pool{
+@@ -166,12 +169,7 @@ func (s *service) Read(req *api.ReadContentRequest, session api.Content_ReadServ
+ 		// size is read size, not the expected size of the blob (oi.Size), which the caller might not be aware of.
+ 		// offset+size can be larger than oi.Size.
+ 		size = req.Size
+-
+-		// TODO(stevvooe): Using the global buffer pool. At 32KB, it is probably
+-		// little inefficient for work over a fast network. We can tune this later.
+-		p = bufPool.Get().(*[]byte)
+ 	)
+-	defer bufPool.Put(p)
+ 
+ 	if offset < 0 {
+ 		offset = 0
+@@ -185,9 +183,20 @@ func (s *service) Read(req *api.ReadContentRequest, session api.Content_ReadServ
+ 		size = oi.Size - offset
+ 	}
+ 
++	// Manifests and configs are most of what's read, and a few KB each. The big
++	// buffers are for layers.
++	var p []byte
++	if size <= smallRead {
++		p = make([]byte, max(size, 1))
++	} else {
++		big := bufPool.Get().(*[]byte)
++		defer bufPool.Put(big)
++		p = *big
++	}
++
+ 	_, err = io.CopyBuffer(
+ 		&readResponseWriter{session: session},
+-		io.NewSectionReader(ra, offset, size), *p)
++		io.NewSectionReader(ra, offset, size), p)
+ 	return errgrpc.ToGRPC(err)
+ }
+ 

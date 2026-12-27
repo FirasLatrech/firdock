@@ -1,0 +1,165 @@
+Origin: Firdock. GPL-2.0-only.
+
+Header: Two things binfmt_misc lacks when it starts emulators for everyone.
+
+Rosetta looks itself up in /proc, and gives up where that isn't mounted:
+"rosetta error: Unable to open /proc/self/exe". Builds of small images run into
+this when they set up a root directory and run something in it (`apk --root`,
+`dnf --installroot`, chroot). An emulator with the new flag N is passed over
+there, and the next one that fits is used, which is QEMU.
+
+All containers and Linux machines share one list of emulators. When a machine
+starts or stops, its systemd may delete them all to load its own
+(systemd-binfmt). Those with the new flag K stay, unless they are deleted by
+name.
+
+diff --git a/fs/binfmt_misc.c b/fs/binfmt_misc.c
+--- a/fs/binfmt_misc.c
++++ b/fs/binfmt_misc.c
+@@ -45,6 +45,8 @@
+ #define MISC_FMT_OPEN_BINARY (1UL << 30)
+ #define MISC_FMT_CREDENTIALS (1UL << 29)
+ #define MISC_FMT_OPEN_FILE (1UL << 28)
++#define MISC_FMT_NEEDS_PROC (1UL << 27)
++#define MISC_FMT_KEEP (1UL << 26)
+ 
+ typedef struct {
+ 	struct list_head list;
+@@ -71,7 +73,7 @@
+  *  - magic:  128 bytes (512 in escaped form)
+  *  - mask:   128 bytes (512 in escaped form)
+  *  - interp: ~50 bytes
+- *  - flags:  5 bytes
++ *  - flags:  7 bytes
+  * Round that up a bit, and then back off to hold the internal data
+  * (like struct Node).
+  */
+@@ -81,6 +83,7 @@
+  * search_binfmt_handler - search for a binary handler for @bprm
+  * @misc: handle to binfmt_misc instance
+  * @bprm: binary for which we are looking for a handler
++ * @skip: flags a handler must not have
+  *
+  * Search for a binary type handler for @bprm in the list of registered binary
+  * type handlers.
+@@ -88,7 +91,7 @@
+  * Return: binary type list entry on success, NULL on failure
+  */
+ static Node *search_binfmt_handler(struct binfmt_misc *misc,
+-				   struct linux_binprm *bprm)
++				   struct linux_binprm *bprm, unsigned long skip)
+ {
+ 	char *p = strrchr(bprm->interp, '.');
+ 	Node *e;
+@@ -99,7 +102,7 @@
+ 		int j;
+ 
+ 		/* Make sure this one is currently enabled. */
+-		if (!test_bit(Enabled, &e->flags))
++		if (!test_bit(Enabled, &e->flags) || (e->flags & skip))
+ 			continue;
+ 
+ 		/* Do matching based on extension if applicable. */
+@@ -131,6 +134,7 @@
+  * get_binfmt_handler - try to find a binary type handler
+  * @misc: handle to binfmt_misc instance
+  * @bprm: binary for which we are looking for a handler
++ * @skip: flags a handler must not have
+  *
+  * Try to find a binfmt handler for the binary type. If one is found take a
+  * reference to protect against removal via bm_{entry,status}_write().
+@@ -138,12 +142,12 @@
+  * Return: binary type list entry on success, NULL on failure
+  */
+ static Node *get_binfmt_handler(struct binfmt_misc *misc,
+-				struct linux_binprm *bprm)
++				struct linux_binprm *bprm, unsigned long skip)
+ {
+ 	Node *e;
+ 
+ 	read_lock(&misc->entries_lock);
+-	e = search_binfmt_handler(misc, bprm);
++	e = search_binfmt_handler(misc, bprm, skip);
+ 	if (e)
+ 		refcount_inc(&e->users);
+ 	read_unlock(&misc->entries_lock);
+@@ -196,6 +200,19 @@
+ 	}
+ 
+ 	return &init_binfmt_misc;
++}
++
++/* Whether /proc is mounted where the program's root is now. */
++static bool proc_is_mounted(void)
++{
++	struct path path;
++	bool mounted;
++
++	if (kern_path("/proc", LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &path))
++		return false;
++	mounted = path.mnt->mnt_sb->s_magic == PROC_SUPER_MAGIC;
++	path_put(&path);
++	return mounted;
+ }
+ 
+ /*
+@@ -212,7 +229,11 @@
+ 	if (!misc->enabled)
+ 		return retval;
+ 
+-	fmt = get_binfmt_handler(misc, bprm);
++	fmt = get_binfmt_handler(misc, bprm, 0);
++	if (fmt && (fmt->flags & MISC_FMT_NEEDS_PROC) && !proc_is_mounted()) {
++		put_binfmt_handler(fmt);
++		fmt = get_binfmt_handler(misc, bprm, MISC_FMT_NEEDS_PROC);
++	}
+ 	if (!fmt)
+ 		return retval;
+ 
+@@ -340,6 +361,16 @@
+ 			p++;
+ 			e->flags |= MISC_FMT_OPEN_FILE;
+ 			break;
++		case 'N':
++			pr_debug("register: flag: N: needs /proc\n");
++			p++;
++			e->flags |= MISC_FMT_NEEDS_PROC;
++			break;
++		case 'K':
++			pr_debug("register: flag: K: kept when all are deleted\n");
++			p++;
++			e->flags |= MISC_FMT_KEEP;
++			break;
+ 		default:
+ 			cont = 0;
+ 		}
+@@ -384,7 +415,7 @@
+ 	pr_debug("register: delim: %#x {%c}\n", del, del);
+ 
+ 	/* A flag-char delimiter runs the flag scan off the buffer. */
+-	if (del == 'P' || del == 'O' || del == 'C' || del == 'F')
++	if (del == 'P' || del == 'O' || del == 'C' || del == 'F' || del == 'N' || del == 'K')
+ 		goto einval;
+ 
+ 	/* Pad the buffer with the delim to simplify parsing below. */
+@@ -610,6 +641,10 @@
+ 		*dp++ = 'C';
+ 	if (e->flags & MISC_FMT_OPEN_FILE)
+ 		*dp++ = 'F';
++	if (e->flags & MISC_FMT_NEEDS_PROC)
++		*dp++ = 'N';
++	if (e->flags & MISC_FMT_KEEP)
++		*dp++ = 'K';
+ 	*dp++ = '\n';
+ 
+ 	if (!test_bit(Magic, &e->flags)) {
+@@ -909,7 +944,8 @@
+ 		 * actually remove the entry from the list.
+ 		 */
+ 		list_for_each_entry_safe(e, next, &misc->entries, list)
+-			remove_binfmt_handler(misc, e);
++			if (!(e->flags & MISC_FMT_KEEP))
++				remove_binfmt_handler(misc, e);
+ 
+ 		inode_unlock(inode);
+ 		break;

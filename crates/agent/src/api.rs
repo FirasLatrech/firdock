@@ -68,6 +68,8 @@ pub async fn serve(mut s: UnixStream) {
     let reply = match op.as_str() {
         "list" => json!({"ok": machines::list()}),
         "docker_state" => json!({"ok": crate::docker_wanted()}),
+        "docker_check" => done(crate::settings::check(&name).await),
+        "docker_restart" => done(crate::settings::restart().await),
         "info" => match machines::info(&name) {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
@@ -112,6 +114,11 @@ pub async fn serve(mut s: UnixStream) {
         "exec" | "kubectl" => return exec(req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
+    // These change nothing, so there's nothing to wait for. While something writes a lot, the disk takes seconds.
+    if matches!(op.as_str(), "list" | "docker_state" | "info" | "files" | "read_file") {
+        send(&mut s, reply).await;
+        return;
+    }
     // Like Docker's answers, this one comes when what it's about is on disk.
     let reply = crate::late::on_disk().await.map_or_else(|e| json!({"error": e.to_string()}), |_| reply);
     send(&mut s, reply).await;
@@ -435,6 +442,7 @@ pub fn run_as_user(args: &[String]) -> ! {
         .env("LOGNAME", user)
         .env("SHELL", &shell)
         .env("LANG", "C.UTF-8")
-        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("SSH_AUTH_SOCK", crate::mac::SSH_SOCK);
     fail(format!("{}: {}", argv.first().unwrap_or(&shell), c.exec()))
 }

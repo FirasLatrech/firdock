@@ -11,7 +11,7 @@ mod volumes;
 pub use docker::changed as docker_changed;
 pub use services::{hosts, route};
 
-use crate::{late, state};
+use crate::{down, late, state};
 use api::Api;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -93,7 +93,7 @@ fn installed() -> Option<String> {
 
 // Takes the programs out of k3s's own image, which Docker checks against the digest. The image isn't kept.
 async fn fetch() -> Res {
-    crate::connect_docker().await.ok_or("Docker didn't start")?;
+    crate::connect_docker(down::Client::new(true)).await?;
     let script = format!(
         r#"set -eo pipefail; mkdir -p {DIR}; cd {DIR}; rm -rf new; mkdir new
         docker() {{ curl -sS --unix-socket {sock} "$@"; }}
@@ -111,12 +111,10 @@ async fn fetch() -> Res {
 
 // Pods are on a bridge of their own. Its rules are here instead of being made again for each pod. Other VMs share
 // the Mac's virtual network, and none of the cluster's addresses are for them.
-const RULES: [&str; 5] = [
+const RULES: [&str; 3] = [
     "raw PREROUTING -i eth0 -d 198.19.249.3 -j DROP",
     "raw PREROUTING -i eth0 -d 10.42.0.0/15 -j DROP",
     "nat POSTROUTING -s 10.42.0.0/16 ! -o cni0 -j MASQUERADE",
-    "filter FORWARD -i cni0 -j ACCEPT",
-    "filter FORWARD -o cni0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
 ];
 
 fn network() -> Value {
@@ -290,6 +288,9 @@ pub async fn run() {
     loop {
         until(|c| c.wanted).await;
         set(|c| c.running = true);
+        if let Err(e) = crate::connect_docker(down::Client::new(true)).await {
+            eprintln!("agent: Kubernetes needs Docker: {e}");
+        }
         let _ = fs::remove_file(EMPTY);
         let front = tokio::spawn(docker::serve());
         if let Err(e) = prepare().await {

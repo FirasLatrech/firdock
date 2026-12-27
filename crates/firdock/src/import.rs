@@ -274,7 +274,7 @@ fn message(bytes: &[u8]) -> String {
     serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v["message"].as_str().map(String::from)).unwrap_or_else(|| text.trim().to_string())
 }
 
-fn api(sock: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+pub fn api(sock: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     let (status, out) = call(sock, method, path, body)?;
     if status >= 300 {
         return Err(format!("{method} {path}: {}", message(&out)));

@@ -559,6 +559,7 @@ fn oci_config(name: &str, cfg: &Value) -> Value {
             bind("/mnt/mac/private", "/private", false),
             bind("/mnt/mac", "/mnt/mac", false),
             bind(AGENT_DIR, AGENT_DIR, true),
+            bind(crate::mac::SSH_DIR, crate::mac::SSH_DIR, true),
         ],
         "linux": {
             "namespaces": [
@@ -787,6 +788,10 @@ pub fn list() -> Value {
         .collect();
     v.sort_by_key(|m| m["name"].as_str().unwrap_or("").to_string());
     Value::Array(v)
+}
+
+pub fn names() -> Vec<String> {
+    all().into_keys().collect()
 }
 
 pub fn any_running() -> bool {

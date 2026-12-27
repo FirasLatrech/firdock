@@ -266,15 +266,17 @@ def watchers():
     code = r'''
 import ctypes, os, struct
 L = ctypes.CDLL(None); fd = L.inotify_init1(0); w = {}
-N = {2: "MODIFY", 4: "ATTRIB", 8: "CLOSE_WRITE", 0x100: "CREATE", 0x200: "DELETE", 0x400: "DELETE_SELF"}
+N = {2: "MODIFY", 4: "ATTRIB", 8: "CLOSE_WRITE", 0x40: "MOVED_FROM", 0x80: "MOVED_TO", 0x100: "CREATE", 0x200: "DELETE", 0x400: "DELETE_SELF", 0x800: "MOVE_SELF"}
+cookies = {}
 def add(p): w[L.inotify_add_watch(fd, p.encode(), sum(N))] = p
 add("/w"); add("/w/file"); print("ready", flush=True)
 while True:
     b = os.read(fd, 65536); i = 0
     while i < len(b):
-        wd, m, _, n = struct.unpack_from("iIII", b, i); name = b[i+16:i+16+n].rstrip(b"\0").decode(); i += 16 + n
+        wd, m, c, n = struct.unpack_from("iIII", b, i); name = b[i+16:i+16+n].rstrip(b"\0").decode(); i += 16 + n
+        both = "#%d" % cookies.setdefault(c, len(cookies)) if c else ""  # links the two halves of a move
         for k, v in N.items():
-            if m & k: print(v, w.get(wd, "?") + ("/" + name if name else ""), flush=True)
+            if m & k: print(v + both, w.get(wd, "?") + ("/" + name if name else ""), flush=True)
         if m & 0x40000100 == 0x40000100: add(w[wd] + "/" + name)
 '''
     p = subprocess.Popen(["docker", "run", "--rm", "--init", "--name", "e2e-files-watch", "-v", root + ":/w", PYTHON, "python", "-u", "-c", code], env=env, stdout=subprocess.PIPE, text=True)
@@ -284,7 +286,9 @@ while True:
     def after(cmd):
         subprocess.run(cmd, shell=True, cwd=root, check=True)
         time.sleep(.4)
-        return [l for l in (p.stdout.read() or "").split("\n") if l]
+        lines = [l for l in (p.stdout.read() or "").split("\n") if l]
+        first = min([int(l.split("#")[1].split(" ")[0]) for l in lines if "#" in l], default=0)
+        return [l.replace(f"#{first} ", "#1 ") for l in lines]
     check("watch: a new file", after("echo 1 > new"), ["CREATE /w/new", "MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: written", after("echo 2 >> new"), ["MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: its mode", after("chmod 600 new"), ["ATTRIB /w/new"])
@@ -293,6 +297,14 @@ while True:
     got = after("mkdir dir; sleep .3; echo 1 > dir/a")
     check("watch: in a new folder", got, ["CREATE /w/dir", "CREATE /w/dir/a", "MODIFY /w/dir/a", "CLOSE_WRITE /w/dir/a"])
     check("watch: a deleted file", after("rm new"), ["DELETE /w/new"])
+    after("echo 1 > one; mkdir -p sub")
+    check("watch: a moved file", after("mv one two"), ["MOVED_FROM#1 /w/one", "MOVED_TO#1 /w/two"])
+    check("watch: moved into another folder", after("mv two sub/three"), ["MOVED_FROM#1 /w/two", "MOVED_TO#1 /w/sub/three"])
+    check("watch: only its case changed", after("mv sub/three sub/THREE"), ["MOVED_FROM#1 /w/sub/three", "MOVED_TO#1 /w/sub/THREE"])
+    check("watch: a moved folder", after("mv sub sub2"), ["MOVED_FROM#1 /w/sub", "MOVED_TO#1 /w/sub2", "MOVE_SELF /w/sub"])
+    # As with Linux's own moves, whoever watches a folder watches it wherever it goes, and knows it by its first name.
+    check("watch: written in the moved folder", after("echo 2 >> sub2/THREE"), ["MODIFY /w/sub/THREE", "CLOSE_WRITE /w/sub/THREE"])
+    after("rm -r sub2")
     got = after("rm -r dir")
     check("watch: a deleted folder and what was in it", sorted(got), ["DELETE /w/dir", "DELETE /w/dir/a", "DELETE_SELF /w/dir"])
     docker("rm", "-f", "e2e-files-watch")
@@ -305,12 +317,12 @@ def alone():
     check("random reads and writes match a model", got.startswith("ok") or got)
 
 def owners():
-    """Files belong to whoever looks, as on Docker for Mac, until someone changes their owner."""
+    """Files belong to whoever looks, as on Docker for Mac, until someone changes their owner. That's kept with the file."""
     root = folder("owners")
     write(root + "/f", "x")
     c = Inside('''
 def do(cmd): return os.popen(cmd + " 2>&1").read().strip()
-''', "-v", root + ":/w")
+''', "--privileged", "-v", root + ":/w")
     check("a Mac file belongs to root for root", c("stat -c %u:%g /w/f"), "0:0")
     check("and to another user for that user", c("su nobody -s /bin/sh -c 'stat -c %u /w/f; echo y > /w/f && cat /w/f'"), "65534\ny")
     check("chown sticks", c("chown 70:70 /w/f; stat -c %u:%g /w/f"), "70:70")
@@ -318,6 +330,31 @@ def do(cmd): return os.popen(cmd + " 2>&1").read().strip()
     check("also after an edit on the Mac", c("stat -c %u:%g /w/f; cat /w/f"), "70:70\nedited")
     check("a chown of everything, as databases do", c("mkdir -p /w/d/e; touch /w/d/e/g; chown -R 999 /w/d; stat -c %u /w/d /w/d/e /w/d/e/g"), "999\n999\n999")
     check("the Mac's own owner stays", os.stat(root + "/f").st_uid, os.getuid())
+
+    mac = lambda cmd: subprocess.run(cmd, shell=True, cwd=root, check=True)
+    owner = lambda name: subprocess.run(["xattr", "-p", "dev.firdock.owner", f"{root}/{name}"], capture_output=True, text=True).stdout.strip()
+    # Stored a moment later, or by sync. Then the VM can forget it, as when it stops.
+    forget = "sync; echo 3 > /proc/sys/vm/drop_caches; "
+    write(root + "/never", "x"), write(root + "/ro", "x"), os.chmod(root + "/ro", 0o444)
+    c("chown 71:72 /w/ro; chgrp 73 /w/d; sync")
+    check("the owner is kept with the file on the Mac", [owner(n) for n in ("f", "d", "d/e/g", "ro", "never")], ["70:70", "999:73", "999:0", "71:72", ""])
+    check("a read-only file stays read-only", os.stat(root + "/ro").st_mode & 0o777, 0o444)
+    look = "stat -c '%u:%g %a' "
+    check("it's still there when the VM has forgotten it", c(forget + look + "/w/f /w/d /w/ro /w/never"), "70:70 644\n999:73 755\n71:72 444\n0:0 644")
+    check("and holds for others", c("su nobody -s /bin/sh -c 'echo y >> /w/f || echo refused'").split("\n")[-1], "refused")
+    mac("mkdir copies; mv f copies/moved; cp copies/moved copies/cp; cp -p copies/moved copies/cp-p; cp -c copies/moved copies/clone; cp -R d copies/folder; ditto d copies/ditto"), time.sleep(.4)
+    check("it follows the file when it's moved or copied on the Mac", c(forget + "cd /w/copies; stat -c '%n %u' moved cp cp-p clone folder/e/g ditto/e/g").replace("\n", " "),
+          "moved 70 cp 70 cp-p 70 clone 70 folder/e/g 999 ditto/e/g 999")
+    mac("chmod 600 copies/moved"), time.sleep(.3)
+    check("and stays after a chmod on the Mac", c(forget + look + "/w/copies/moved"), "70:70 600")
+    check("a chmod in a container keeps it, too", c("chmod 1640 /w/copies/moved; " + forget + look + "/w/copies/moved; chmod 640 /w/copies/moved; " + forget + look + "/w/copies/moved"), "70:70 1640\n70:70 640")
+    mac("xattr -d dev.firdock.owner copies/moved"), time.sleep(.3)
+    check("taken off on the Mac, it's everyone's again", c(look + "/w/copies/moved").split(" ")[0], "0:0")
+    check("containers neither see nor forge what's stored", c("apk add -q attr 2>/dev/null; cd /w/copies; getfattr -d -m - cp | grep -c firdock; setfattr -n dev.firdock.owner -v 0:0 cp 2>/dev/null || echo refused"), "0\nrefused")
+    c("for n in plain forged; do cp $(readlink -f $(which python3)) /w/su-$n; done")
+    mac("xattr -w dev.firdock.owner 0:0 su-forged; chmod 5755 su-forged; chmod 4755 su-plain"), time.sleep(.3)
+    runs_as = lambda name: c(f"su nobody -s /bin/sh -c '/w/su-{name} -c \"import os; print(os.geteuid())\"'")
+    check("a setuid program from the Mac makes nobody root, whoever it says it belongs to", [runs_as(n) for n in ("plain", "forged")], ["65534", "65534"])
     c.close()
 
 docker("pull", "-q", PYTHON), docker("pull", "-q", "debian:stable-slim")

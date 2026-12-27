@@ -1,0 +1,221 @@
+Origin: Firdock. GPL-2.0-only.
+
+Header: x86 processors show each other their stores in the order they were
+made (TSO). ARM processors don't, but Apple's can be switched to it, and
+Apple's hypervisor lets a virtual machine do that. Rosetta asks the kernel to
+switch it on for the threads that run x86 code: prctl(PR_SET_MEM_MODEL,
+PR_SET_MEM_MODEL_TSO). Linux doesn't know that call, so Rosetta asks the Mac
+instead, and the Mac switches it on for every processor of the virtual machine
+until it stops. From the first x86 program on, everything else was slower too:
+copying memory took 1.3 to 1.7 times as long.
+
+Answer the call, and switch the processor with the thread. The names and
+numbers are from Hector Martin's patches for Asahi Linux, "arm64: Support the
+TSO memory model" (2024). The code is our own, because in a virtual machine
+every access to the register takes a microsecond.
+
+diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -436,6 +436,12 @@
+ int set_tsc_mode(unsigned int val);
+ #define GET_TSC_CTL(adr)        get_tsc_mode((adr))
+ #define SET_TSC_CTL(val)        set_tsc_mode((val))
++
++/* PR_{GET,SET}_MEM_MODEL prctl */
++int get_mem_model(void);
++int set_mem_model(unsigned long val);
++#define GET_MEM_MODEL()		get_mem_model()
++#define SET_MEM_MODEL(val)	set_mem_model((val))
+ 
+ #endif /* __ASSEMBLY__ */
+ #endif /* __ASM_PROCESSOR_H */
+diff --git a/arch/arm64/include/asm/thread_info.h b/arch/arm64/include/asm/thread_info.h
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -86,6 +86,7 @@
+ #define TIF_TSC_SIGSEGV		30	/* SIGSEGV on counter-timer access */
+ #define TIF_LAZY_MMU		31	/* Task in lazy mmu mode */
+ #define TIF_LAZY_MMU_PENDING	32	/* Ops pending for lazy mmu mode exit */
++#define TIF_TSO			33	/* Stores are seen in order, as on x86 */
+ 
+ #define _TIF_SIGPENDING		(1 << TIF_SIGPENDING)
+ #define _TIF_NEED_RESCHED	(1 << TIF_NEED_RESCHED)
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -713,11 +713,106 @@
+ 	preempt_disable();
+ 	update_thread_flag(TIF_TSC_SIGSEGV, tsc_sigsegv);
+ 	update_cntkctl_el1(current);
++	preempt_enable();
++
++	return 0;
++}
++
++/*
++ * Apple's processors can show each other their stores in the order they were
++ * made, as x86 does (TSO). Rosetta asks for that instead of adding a barrier to
++ * every memory access of an x86 program. All other programs are faster without.
++ *
++ * The hypervisor handles every access to ACTLR_EL1, which takes a microsecond,
++ * so this remembers what's in it and writes it only for a change.
++ */
++#define ACTLR_APPLE_TSO		BIT(1)
++#define AIDR_APPLE_TSO		BIT(9)
++
++static DEFINE_STATIC_KEY_FALSE(tso_supported);
++static DEFINE_PER_CPU(u64, cpu_actlr);
++
++static void set_cpu_tso(bool on)
++{
++	u64 was = __this_cpu_read(cpu_actlr);
++	u64 now = on ? was | ACTLR_APPLE_TSO : was & ~ACTLR_APPLE_TSO;
++
++	if (now == was)
++		return;
++	write_sysreg(now, actlr_el1);
++	__this_cpu_write(cpu_actlr, now);
++}
++
++static void tso_thread_switch(struct task_struct *next)
++{
++	if (!static_branch_unlikely(&tso_supported))
++		return;
++	/* It makes no difference to them, and the last program often comes back. */
++	if (next->flags & PF_KTHREAD)
++		return;
++	set_cpu_tso(test_tsk_thread_flag(next, TIF_TSO));
++}
++
++int get_mem_model(void)
++{
++	return test_thread_flag(TIF_TSO) ? PR_SET_MEM_MODEL_TSO : PR_SET_MEM_MODEL_DEFAULT;
++}
++
++/* Threads and processes start with what the one that makes them has. */
++int set_mem_model(unsigned long val)
++{
++	if (val != PR_SET_MEM_MODEL_DEFAULT && val != PR_SET_MEM_MODEL_TSO)
++		return -EINVAL;
++	if (!static_branch_unlikely(&tso_supported))
++		return val == PR_SET_MEM_MODEL_DEFAULT ? 0 : -EINVAL;
++
++	/* The flag and the processor change together, or a switch in between undoes one. */
++	preempt_disable();
++	update_thread_flag(TIF_TSO, val == PR_SET_MEM_MODEL_TSO);
++	set_cpu_tso(val == PR_SET_MEM_MODEL_TSO);
+ 	preempt_enable();
++	return 0;
++}
++
++/* Older versions of macOS say that they have it, but ignore the write. */
++static void check_cpu_tso(void *missing)
++{
++	u64 actlr;
++
++	if (read_cpuid_implementor() == ARM_CPU_IMP_APPLE &&
++	    (read_sysreg(aidr_el1) & AIDR_APPLE_TSO)) {
++		actlr = read_sysreg(actlr_el1) & ~ACTLR_APPLE_TSO;
++		write_sysreg(actlr | ACTLR_APPLE_TSO, actlr_el1);
++		isb();
++		if (read_sysreg(actlr_el1) & ACTLR_APPLE_TSO) {
++			write_sysreg(actlr, actlr_el1);
++			this_cpu_write(cpu_actlr, actlr);
++			return;
++		}
++	}
++	WRITE_ONCE(*(bool *)missing, true);
++}
+ 
++/* A processor that was switched off starts without it. */
++static int tso_cpu_starting(unsigned int cpu)
++{
++	this_cpu_write(cpu_actlr, read_sysreg(actlr_el1));
+ 	return 0;
+ }
+ 
++static int __init tso_init(void)
++{
++	bool missing = false;
++
++	on_each_cpu(check_cpu_tso, &missing, 1);
++	if (missing)
++		return 0;
++	cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "arm64/tso:starting", tso_cpu_starting, NULL);
++	static_branch_enable(&tso_supported);
++	return 0;
++}
++device_initcall(tso_init);
++
+ static void permission_overlay_switch(struct task_struct *next)
+ {
+ 	if (!system_supports_poe())
+@@ -768,6 +863,7 @@
+ 	entry_task_switch(next);
+ 	ssbs_thread_switch(next);
+ 	cntkctl_thread_switch(prev, next);
++	tso_thread_switch(next);
+ 	ptrauth_thread_switch_user(next);
+ 	permission_overlay_switch(next);
+ 	gcs_thread_switch(next);
+@@ -888,6 +984,8 @@
+ 	ptrauth_thread_init_user();
+ 	mte_thread_init_user();
+ 	do_set_tsc_mode(PR_TSC_ENABLE);
++	/* Whatever comes next, Rosetta included, starts as an ARM program. */
++	set_mem_model(PR_SET_MEM_MODEL_DEFAULT);
+ 
+ 	if (task_spec_ssb_noexec(current)) {
+ 		arch_prctl_spec_ctrl_set(current, PR_SPEC_STORE_BYPASS,
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -386,4 +386,13 @@
+ # define PR_FUTEX_HASH_SET_SLOTS	1
+ # define PR_FUTEX_HASH_GET_SLOTS	2
+ 
++/*
++ * The order in which other processors see a thread's memory accesses. Threads
++ * and processes started by it inherit this, new programs don't.
++ */
++#define PR_GET_MEM_MODEL	0x6d4d444c
++#define PR_SET_MEM_MODEL	0x4d4d444c
++# define PR_SET_MEM_MODEL_DEFAULT	0
++# define PR_SET_MEM_MODEL_TSO		1
++
+ #endif /* _LINUX_PRCTL_H */
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -109,6 +109,12 @@
+ #endif
+ #ifndef SET_TSC_CTL
+ # define SET_TSC_CTL(a)		(-EINVAL)
++#endif
++#ifndef GET_MEM_MODEL
++# define GET_MEM_MODEL()	(-EINVAL)
++#endif
++#ifndef SET_MEM_MODEL
++# define SET_MEM_MODEL(a)	(-EINVAL)
+ #endif
+ #ifndef GET_FP_MODE
+ # define GET_FP_MODE(a)		(-EINVAL)
+@@ -2617,7 +2623,17 @@
+ 		break;
+ 	case PR_SET_TSC:
+ 		error = SET_TSC_CTL(arg2);
++		break;
++	case PR_GET_MEM_MODEL:
++		if (arg2 || arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = GET_MEM_MODEL();
+ 		break;
++	case PR_SET_MEM_MODEL:
++		if (arg3 || arg4 || arg5)
++			return -EINVAL;
++		error = SET_MEM_MODEL(arg2);
++		break;
+ 	case PR_TASK_PERF_EVENTS_DISABLE:
+ 		error = perf_event_task_disable();
+ 		break;

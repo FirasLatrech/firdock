@@ -134,6 +134,8 @@ pub struct Settings {
     pub only_door: bool,
     /// They name a containerd of their own.
     pub containerd: bool,
+    /// They say which proxies to use, or none.
+    pub proxies: bool,
     pub group: Option<String>,
 }
 
@@ -148,11 +150,12 @@ impl Settings {
         let hosts = config.get("hosts").and_then(Value::as_array).into_iter().flatten();
         let mut hosts: Vec<Value> = hosts.filter(|h| !ours(h)).cloned().collect();
         let containerd = config.get("containerd").is_some();
+        let proxies = config.get("proxies").is_some();
         let only_door = hosts.is_empty() && !containerd;
         hosts.insert(0, json!(format!("unix://{sock}")));
         config.as_object_mut()?.insert("hosts".into(), hosts.into());
         let group = config["group"].as_str().map(String::from);
-        Some(Settings { text: config.to_string(), only_door, containerd, group })
+        Some(Settings { text: config.to_string(), only_door, containerd, proxies, group })
     }
 }
 
@@ -181,7 +184,8 @@ mod tests {
         let two = door(r#"{"hosts": ["tcp://0.0.0.0:2375", "unix:///run/docker.sock"]}"#);
         assert_eq!(two, (json!({"hosts": ["unix:///run/x", "tcp://0.0.0.0:2375"]}), false));
         let own = parse(r#"{"containerd": "/run/mine.sock", "group": "1000"}"#).unwrap();
-        assert!(!own.only_door && own.containerd && own.group.as_deref() == Some("1000"));
+        assert!(!own.only_door && own.containerd && !own.proxies && own.group.as_deref() == Some("1000"));
+        assert!(parse(r#"{"proxies": {"no-proxy": "*"}}"#).unwrap().proxies);
         assert!(parse("not json").is_none() && parse("[]").is_none());
     }
 }

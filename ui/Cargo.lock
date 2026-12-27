@@ -1721,10 +1721,13 @@ dependencies = [
  "block",
  "futures",
  "gpui",
+ "image",
  "libc",
  "objc",
  "portable-pty",
  "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

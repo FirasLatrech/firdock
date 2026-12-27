@@ -1,0 +1,112 @@
+From: Firdock <firdock@localhost>
+Subject: [PATCH 17] c8d: Write a new image's files to the disk before saying it's there
+
+Docker's records of an image are flushed, its files aren't. After a power cut
+within some seconds of "docker pull", "docker load" or "docker build", the
+image was listed and its programs were empty files, and pulling it again found
+nothing to do. containerd can write each layer to the disk before it notes the
+layer, so that a cut in the middle leaves nothing half done. BuildKit can't, so
+all of the disk is written when a build has ended.
+
+diff --git a/daemon/build.go b/daemon/build.go
+index c1d15d7..4d909d2 100644
+--- a/daemon/build.go
++++ b/daemon/build.go
+@@ -13,6 +13,7 @@ import (
+ // When no tag is given, buildkit doesn't call the image service so it has no
+ // way of knowing the image was created.
+ func (daemon *Daemon) ImageExportedByBuildkit(ctx context.Context, id string, desc ocispec.Descriptor) {
++	daemon.filesOnDisk()
+ 	daemon.imageService.LogImageEvent(ctx, id, id, events.ActionCreate)
+ }
+ 
+diff --git a/daemon/containerd/image_exporter.go b/daemon/containerd/image_exporter.go
+index 4733599..e1a6944 100644
+--- a/daemon/containerd/image_exporter.go
++++ b/daemon/containerd/image_exporter.go
+@@ -382,7 +382,7 @@ func (i *ImageService) LoadImage(ctx context.Context, inTar io.ReadCloser, platf
+ 			}
+ 
+ 			if !unpacked {
+-				err = platformImg.Unpack(ctx, i.snapshotter)
++				err = platformImg.Unpack(ctx, i.snapshotter, onDisk)
+ 				if err != nil {
+ 					return errdefs.System(err)
+ 				}
+diff --git a/daemon/containerd/image_import.go b/daemon/containerd/image_import.go
+index b539211..dd96e71 100644
+--- a/daemon/containerd/image_import.go
++++ b/daemon/containerd/image_import.go
+@@ -300,7 +300,7 @@ func (i *ImageService) unpackImage(ctx context.Context, snapshotter string, img
+ 		return err
+ 	}
+ 
+-	if err := c8dImg.Unpack(ctx, snapshotter); err != nil {
++	if err := c8dImg.Unpack(ctx, snapshotter, onDisk); err != nil {
+ 		if !cerrdefs.IsAlreadyExists(err) {
+ 			return errdefs.System(fmt.Errorf("failed to unpack image: %w", err))
+ 		}
+diff --git a/daemon/containerd/image_pull.go b/daemon/containerd/image_pull.go
+index 01e202d..a9b7ceb 100644
+--- a/daemon/containerd/image_pull.go
++++ b/daemon/containerd/image_pull.go
+@@ -223,7 +223,7 @@ func (i *ImageService) pullTag(ctx context.Context, ref reference.Named, platfor
+ 	})
+ 	opts = append(opts, containerd.WithImageHandler(ah))
+ 
+-	opts = append(opts, containerd.WithPullUnpack)
++	opts = append(opts, containerd.WithPullUnpack, containerd.WithUnpackOpts([]containerd.UnpackOpt{onDisk}))
+ 	// TODO(thaJeztah): we may have to pass the snapshotter to use if the pull is part of a "docker run" (container create -> pull image if missing). See https://github.com/moby/moby/issues/45273
+ 	opts = append(opts, containerd.WithPullSnapshotter(i.snapshotter))
+ 
+diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
+index fcac54c..33db169 100644
+--- a/daemon/containerd/image_snapshot.go
++++ b/daemon/containerd/image_snapshot.go
+@@ -127,7 +127,7 @@ func (i *ImageService) getImageSnapshot(ctx context.Context, descriptor *ocispec
+ 		if !cerrdefs.IsNotFound(err) {
+ 			return "", err
+ 		}
+-		if err := platformImg.Unpack(ctx, i.snapshotter); err != nil {
++		if err := platformImg.Unpack(ctx, i.snapshotter, onDisk); err != nil {
+ 			return "", err
+ 		}
+ 	}
+diff --git a/daemon/containerd/on_disk.go b/daemon/containerd/on_disk.go
+new file mode 100644
+index 0000000..6c526e0
+--- /dev/null
++++ b/daemon/containerd/on_disk.go
+@@ -0,0 +1,10 @@
++package containerd
++
++import (
++	containerd "github.com/containerd/containerd/v2/client"
++	"github.com/containerd/containerd/v2/core/diff"
++)
++
++// onDisk has containerd write a layer's files to the disk before it notes that the layer is there. Otherwise the
++// note survives a power cut and the files may not: they are empty, and pulling the image again finds nothing to do.
++var onDisk = containerd.WithUnpackApplyOpts(diff.WithSyncFs(true))
+diff --git a/daemon/on_disk_linux.go b/daemon/on_disk_linux.go
+new file mode 100644
+index 0000000..2ea9114
+--- /dev/null
++++ b/daemon/on_disk_linux.go
+@@ -0,0 +1,16 @@
++package daemon
++
++import (
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// filesOnDisk writes everything on Docker's disk to it. BuildKit notes a step's files as done without waiting for
++// them, so without this a build that has just ended could leave an image of empty files behind after a power cut.
++func (daemon *Daemon) filesOnDisk() {
++	if root, err := os.Open(daemon.root); err == nil {
++		_ = unix.Syncfs(int(root.Fd()))
++		_ = root.Close()
++	}
++}

@@ -53,8 +53,13 @@ pub struct Container {
     pub status: String,
     pub project: Option<String>,
     pub service: Option<String>,
+    /// Where its Compose project comes from.
+    pub origin: Option<crate::compose::Origin>,
     pub ports: Vec<String>,
     pub domains: Vec<String>,
+    pub networks: Vec<crate::networks::Place>,
+    /// "host", "none", "container:ID", or the network it was made with.
+    pub network_mode: String,
 }
 
 impl Container {
@@ -63,6 +68,21 @@ impl Container {
     }
     pub fn label(&self) -> &str {
         self.service.as_deref().unwrap_or(&self.name)
+    }
+    /// How it ended, when it isn't running: "Exited (3) 2 minutes ago".
+    pub fn exit_code(&self) -> Option<i32> {
+        self.status.strip_prefix("Exited (")?.split(')').next()?.parse().ok()
+    }
+    /// What's wrong with it, in a few words, if something is.
+    pub fn trouble(&self) -> Option<String> {
+        if self.state == "restarting" {
+            return Some("Keeps failing and restarting".into());
+        }
+        if self.running() {
+            return self.status.contains("(unhealthy)").then(|| "Fails its health check".into());
+        }
+        // 0 is fine, and the others are what stopping it leaves behind: Ctrl-C, killed, terminated.
+        self.exit_code().filter(|c| ![0, 130, 137, 143].contains(c)).map(|c| format!("Failed with exit code {c}"))
     }
     pub fn domain(&self) -> String {
         match (&self.project, &self.service) {
@@ -108,6 +128,8 @@ pub struct Volume {
     pub in_use: bool,
     /// Unix seconds, when Docker reports it.
     pub created: Option<u64>,
+    /// The Compose project it was made for.
+    pub project: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -126,10 +148,40 @@ impl Machine {
     }
 }
 
+/// Whether Docker made up this volume's name, because nobody gave it one.
+pub fn is_anonymous(volume: &str) -> bool {
+    volume.len() == 64 && volume.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Why a container that isn't running stopped, in a sentence. None when it just ended or was stopped.
+pub fn why_ended(id: &str) -> Option<String> {
+    let v = docker_json(&format!("/containers/{id}/json"))?;
+    let s = &v["State"];
+    if s["OOMKilled"] == true {
+        return Some("It needed more memory than there was, so Linux ended it.".into());
+    }
+    if let Some(e) = s["Error"].as_str().filter(|e| !e.is_empty()) {
+        return Some(crate::explain::explain(e).short);
+    }
+    match s["ExitCode"].as_i64()? {
+        0 | 130 | 137 | 143 => None,
+        126 => Some("Its command isn't a program that can run (exit code 126).".into()),
+        127 => Some("Its command isn't in the image (exit code 127).".into()),
+        132 | 133 | 134 | 136 | 138 | 139 => Some(format!("The program crashed (exit code {}).", s["ExitCode"])),
+        c => Some(format!("The program reported an error (exit code {c}).")),
+    }
+}
+
 pub fn docker(method: &str, path: &str) -> Result<Vec<u8>, String> {
+    docker_send(method, path, "")
+}
+
+/// A request with JSON in it.
+pub fn docker_send(method: &str, path: &str, body: &str) -> Result<Vec<u8>, String> {
     let mut s = UnixStream::connect(docker_socket()).map_err(|_| "Firdock isn't running".to_string())?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
-    s.write_all(format!("{method} {path} HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+    s.write_all(format!("{method} {path} HTTP/1.0\r\nHost: docker\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("No reply from Docker")?;
@@ -148,7 +200,7 @@ fn docker_json(path: &str) -> Option<Value> {
 
 // One question to the daemon. None when it isn't running, or is an older version that doesn't know the
 // question: after an update the engine stays on the old one until it next restarts.
-fn ask(question: &str) -> Option<Value> {
+pub fn ask(question: &str) -> Option<Value> {
     let mut s = UnixStream::connect(control_socket()).ok()?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
     s.write_all(format!("{question}\n").as_bytes()).ok()?;
@@ -164,6 +216,8 @@ pub struct Overview {
     pub ip: String,
     /// The VM is off until something needs it.
     pub asleep: bool,
+    /// Docker has been started in it.
+    pub docker: bool,
     pub machines: Option<Vec<Machine>>,
     /// The process macOS runs the VM in.
     pub vm_pid: Option<i32>,
@@ -171,11 +225,12 @@ pub struct Overview {
 
 pub fn overview() -> Option<Overview> {
     let Some(v) = ask("state") else {
-        return status().map(|ip| Overview { ip, asleep: false, machines: machines(), vm_pid: find_vm_pid() });
+        return status().map(|ip| Overview { ip, asleep: false, docker: docker_started(), machines: machines(), vm_pid: find_vm_pid() });
     };
     Some(Overview {
         ip: v["ip"].as_str().unwrap_or("").to_string(),
         asleep: v["asleep"] == true,
+        docker: v["docker"] == true,
         machines: parse_machines(&v["machines"]),
         vm_pid: v["vm_pid"].as_i64().map(|p| p as i32),
     })
@@ -198,6 +253,30 @@ pub fn watch(mut on_change: impl FnMut() -> bool) {
     }
 }
 
+/// Returns when it's worth trying to reach the daemon again: its folder has changed, which is where it puts
+/// its socket, or a minute has passed.
+pub fn wait_for_engine() {
+    let dir = std::ffi::CString::new(home() + "/run").unwrap_or_default();
+    unsafe {
+        let (folder, queue) = (libc::open(dir.as_ptr(), libc::O_EVTONLY), libc::kqueue());
+        let wanted = libc::kevent { ident: folder as usize, filter: libc::EVFILT_VNODE, flags: libc::EV_ADD | libc::EV_CLEAR, fflags: libc::NOTE_WRITE, data: 0, udata: std::ptr::null_mut() };
+        if folder >= 0 && libc::kevent(queue, &wanted, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0 {
+            // It may have come just before that.
+            if UnixStream::connect(control_socket()).is_err() {
+                let (mut change, minute) = (wanted, libc::timespec { tv_sec: 60, tv_nsec: 0 });
+                libc::kevent(queue, std::ptr::null(), 0, &mut change, 1, &minute);
+            }
+        } else {
+            // There is no such folder before the engine's first start.
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        libc::close(folder);
+        libc::close(queue);
+    }
+    // The socket is there a moment before anyone answers.
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 // For an older daemon. Health checks raise three `exec` events each, so only real changes are asked for.
 fn watch_docker(mut on_change: impl FnMut() -> bool) {
     const EVENTS: &str = "%7B%22event%22%3A%5B%22create%22%2C%22start%22%2C%22die%22%2C%22destroy%22%2C%22pause%22%2C%22unpause%22%2C%22rename%22%2C%22health_status%22%2C%22pull%22%2C%22load%22%2C%22import%22%2C%22tag%22%2C%22untag%22%2C%22delete%22%2C%22prune%22%5D%7D";
@@ -213,6 +292,8 @@ pub struct Lists {
     pub containers: Vec<Container>,
     pub images: Vec<Image>,
     pub volumes: Vec<Volume>,
+    /// None from an engine that doesn't pass them on.
+    pub networks: Option<Vec<crate::networks::Network>>,
 }
 
 /// The daemon only asks Docker for what changed, and remembers the lists while the VM is off. If nothing
@@ -226,6 +307,7 @@ pub fn lists(volume_sizes: bool) -> Option<Lists> {
     Some(Lists {
         images: parse_images(&raw("images", "/images/json").unwrap_or_default(), &used),
         volumes: parse_volumes(&sizes.or_else(|| raw("volumes", "/volumes")).unwrap_or_default(), &containers),
+        networks: known.as_ref().and_then(|k| crate::networks::parse(&k["networks"])),
         containers,
     })
 }
@@ -236,7 +318,7 @@ pub fn containers() -> Vec<Container> {
     raw.and_then(|r| parse_containers(&r)).map(|c| c.0).unwrap_or_default()
 }
 
-fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
+pub fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
     let raw = raw.as_array()?;
     let mut used = HashSet::new();
     let mut out: Vec<Container> = raw
@@ -246,6 +328,10 @@ fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
                 used.insert(i.to_string());
             }
             let labels = &c["Labels"];
+            // Only there to reach a volume, for a moment.
+            if labels[crate::transfer::HELPER].is_string() {
+                return None;
+            }
             let label = |k: &str| labels[k].as_str().map(String::from);
             let mut ports: Vec<String> = c["Ports"]
                 .as_array()?
@@ -277,8 +363,11 @@ fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
                 status: c["Status"].as_str().unwrap_or("").to_string(),
                 project: label("com.docker.compose.project"),
                 service: label("com.docker.compose.service"),
+                origin: crate::compose::Origin::from_labels(labels),
                 ports,
                 domains,
+                networks: crate::networks::places(c),
+                network_mode: c["HostConfig"]["NetworkMode"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect();
@@ -296,6 +385,9 @@ fn parse_images(raw: &Value, used: &HashSet<String>) -> Vec<Image> {
             let id = i["Id"].as_str()?.to_string();
             let mut tags: Vec<String> = i["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|t| *t != "<none>:<none>").map(String::from).collect();
             tags.sort();
+            if tags.iter().any(|t| t == crate::transfer::EMPTY_IMAGE) {
+                return None;
+            }
             Some(Image {
                 name: tags.first().cloned().unwrap_or_else(|| id.trim_start_matches("sha256:").chars().take(12).collect()),
                 tags,
@@ -323,31 +415,13 @@ fn parse_volumes(raw: &Value, containers: &[Container]) -> Vec<Volume> {
             Some(Volume {
                 size: v["UsageData"]["Size"].as_i64().filter(|s| *s >= 0).map(|s| s as u64),
                 in_use: containers.iter().any(|c| c.volumes.contains(&name)),
+                project: v["Labels"]["com.docker.compose.project"].as_str().map(String::from),
                 name,
                 created: v["CreatedAt"].as_str().and_then(crate::logs::parse_rfc3339).map(|n| (n / 1_000_000_000) as u64),
             })
         })
         .collect();
     out.sort_by_key(|v| v.name.to_lowercase());
-    out
-}
-
-/// Docker prefixes each chunk of a log with an 8-byte header unless the container has a terminal.
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for d in chars.by_ref() {
-                if ('@'..='~').contains(&d) {
-                    break;
-                }
-            }
-        } else if c != '\r' {
-            out.push(c);
-        }
-    }
     out
 }
 
@@ -433,7 +507,7 @@ pub fn read_file(kind: &str, name: &str, path: &str) -> Result<(Option<String>, 
 }
 
 pub fn save_file(kind: &str, name: &str, path: &str) -> Result<String, String> {
-    let dest = std::env::var("HOME").unwrap_or_default() + "/Downloads";
+    let dest = crate::mac::downloads();
     let v = agent(json!({"op": "save_file", "kind": kind, "name": name, "path": path, "dest": dest}), |_| {})?;
     Ok(v["path"].as_str().unwrap_or("").to_string())
 }
@@ -454,7 +528,7 @@ pub struct ImportItem {
 }
 
 pub fn import_sources() -> Vec<ImportSource> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::channel::user_home();
     [("OrbStack", "orbstack", format!("{home}/.orbstack/run/docker.sock")), ("Docker Desktop", "docker", format!("{home}/.docker/run/docker.sock"))]
         .into_iter()
         .filter(|(_, _, s)| UnixStream::connect(s).is_ok())
@@ -630,6 +704,11 @@ pub fn fmt_ago(secs: u64) -> String {
 
 /// What each running container uses, as `docker stats` counts it (cache excluded): (label, bytes).
 pub fn container_memory(ids: &[(String, String)]) -> Vec<(String, u64)> {
+    // One question for all of them. An engine from before an update doesn't know it, and asking Docker takes
+    // it some 20 ms of work for each container.
+    if let Some(all) = ask("usage") {
+        return ids.iter().filter_map(|(id, label)| Some((label.clone(), all["containers"][id]["memory"].as_u64()?))).collect();
+    }
     std::thread::scope(|scope| {
         let jobs: Vec<_> = ids
             .iter()
@@ -650,10 +729,31 @@ pub fn container_memory(ids: &[(String, String)]) -> Vec<(String, u64)> {
 
 /// Memory macOS charges a process, as Activity Monitor shows it.
 pub fn footprint(pid: i32) -> Option<u64> {
+    rusage(pid).map(|info| info.ri_phys_footprint)
+}
+
+/// Everything macOS counts about a process.
+pub fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let ok = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast());
-        (ok == 0).then_some(info.ri_phys_footprint)
+        (ok == 0).then_some(info)
+    }
+}
+
+/// How long a process has been computing, on all processors together.
+pub fn cpu_time(pid: i32) -> Option<Duration> {
+    extern "C" {
+        // libSystem: how long a tick of the Mac's clock is, as a fraction of nanoseconds.
+        fn mach_timebase_info(tick: *mut [u32; 2]) -> i32;
+    }
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let mut tick = [0; 2];
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) != 0 || mach_timebase_info(&mut tick) != 0 {
+            return None;
+        }
+        Some(Duration::from_nanos((info.ri_user_time + info.ri_system_time) * tick[0] as u64 / tick[1].max(1) as u64))
     }
 }
 
@@ -681,7 +781,7 @@ fn open_terminal(command: &str) {
     let file = std::env::temp_dir().join(format!("firdock-{}.command", std::process::id()));
     if std::fs::write(&file, format!("#!/bin/sh\nrm -f \"$0\"\nexec {command}\n")).is_ok() {
         let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
-        let _ = Command::new("/usr/bin/open").arg(&file).status();
+        crate::mac::open(&file.display().to_string());
     }
 }
 
@@ -708,7 +808,21 @@ pub fn machine_shell(name: &str) {
 }
 
 pub fn open_url(url: &str) {
-    let _ = Command::new("/usr/bin/open").arg(url).status();
+    crate::mac::open(url);
+}
+
+/// "12,345".
+pub fn fmt_count(n: usize) -> String {
+    let digits = n.to_string();
+    let first = digits.len() % 3;
+    let mut out = digits[..first].to_string();
+    for (i, c) in digits[first..].chars().enumerate() {
+        if i % 3 == 0 && !out.is_empty() {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// "120 B", "4 KB", "84 MB", "1.3 GB".
@@ -741,6 +855,20 @@ mod tests {
     }
 
     #[test]
+    fn counts_and_what_is_wrong() {
+        assert_eq!([0, 7, 999, 1000, 12345, 1234567].map(fmt_count), ["0", "7", "999", "1,000", "12,345", "1,234,567"]);
+        let c = |state: &str, status: &str| {
+            let raw = json!([{"Id": "1", "Names": ["/a"], "State": state, "Status": status, "Ports": []}]);
+            parse_containers(&raw).unwrap().0.remove(0)
+        };
+        assert_eq!(c("exited", "Exited (3) 2 minutes ago").trouble().as_deref(), Some("Failed with exit code 3"));
+        assert_eq!(c("exited", "Exited (143) 2 minutes ago").trouble(), None);
+        assert_eq!((c("exited", "Exited (0) 1 second ago").exit_code(), c("running", "Up 2 minutes").exit_code()), (Some(0), None));
+        assert!(c("running", "Up 2 minutes (unhealthy)").trouble().is_some() && c("running", "Up 2 minutes (healthy)").trouble().is_none());
+        assert!(c("restarting", "Restarting (1) 4 seconds ago").trouble().is_some() && c("created", "Created").trouble().is_none());
+    }
+
+    #[test]
     fn dechunk_joins_chunks() {
         assert_eq!(dechunk(b"3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n"), b"abcde");
         assert_eq!(dechunk(b"0\r\n\r\n"), b"");
@@ -762,7 +890,9 @@ mod tests {
         assert!(mem.iter().all(|(_, b)| *b > 0));
     }
 
+    /// Reads whatever other engines run on this Mac, so only on request.
     #[test]
+    #[ignore]
     fn inventory_reads_a_live_engine_when_there_is_one() {
         for s in import_sources() {
             let items = import_inventory(&s.socket).expect("inventory");
