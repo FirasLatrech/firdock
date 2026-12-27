@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// Marks our helper containers, with the process that made them. The app doesn't list them.
@@ -14,6 +15,9 @@ pub const EMPTY_IMAGE: &str = "firdock-helper:empty";
 /// Where a helper has its volumes.
 const FROM: &str = "/from";
 const TO: &str = "/to";
+
+/// Keeps apart what's copied out at the same time.
+static NTH: AtomicUsize = AtomicUsize::new(0);
 
 /// What has files in it: a container, or a volume.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,20 +163,28 @@ fn create_volume_now(name: &str) -> Result<(), Fault> {
     docker::call("POST", "/volumes/create", Some(&json!({"Name": name}))).map(|_| ())
 }
 
-fn exists(volume: &str) -> bool {
-    docker::call("GET", &format!("/volumes/{}", enc(volume)), None).is_ok()
+/// Whether a name is taken, from Docker's answer when asked for the volume. Only "not found" means it's free: what
+/// is made under a free name is deleted again when filling it fails, so any other error must stop here.
+fn taken(answer: Result<Value, Fault>) -> Result<bool, Fault> {
+    match answer {
+        Ok(_) => Ok(true),
+        Err(Fault::Refused { status: 404, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Makes a volume and fills it. If that fails, it's gone again, because nobody could tell it isn't complete.
 fn filled_volume(name: &str, title: String, fill: impl FnOnce() -> Result<(), Fault>) -> Result<(), Problem> {
+    let couldnt = failed(title.clone());
     // Docker says yes to a name that's taken, and would hand out the volume that has it.
-    if exists(name) {
+    if taken(docker::call("GET", &format!("/volumes/{}", enc(name)), None)).map_err(&couldnt)? {
         return Err(Problem::new(title, format!("There's already a volume called {name}.")));
     }
-    let done = create_volume_now(name).and_then(|_| fill());
-    done.map_err(|f| {
+    create_volume_now(name).map_err(&couldnt)?;
+    fill().map_err(|f| {
+        // The one that was made just now.
         let _ = docker::call("DELETE", &format!("/volumes/{}", enc(name)), None);
-        failed(title)(f)
+        couldnt(f)
     })
 }
 
@@ -364,7 +376,7 @@ pub fn copy_out(place: &Place, path: &str, into: &Path, report: &Report) -> Resu
     let e = |e: io::Error| failed(title.clone())(Fault::Broken(e.to_string()));
     std::fs::create_dir_all(into).map_err(e)?;
     // Unpacked into a folder of its own first, so nothing that's there already can be replaced.
-    let aside = into.join(format!(".firdock-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+    let aside = into.join(format!(".firdock-{}-{}", std::process::id(), NTH.fetch_add(1, Relaxed)));
     std::fs::create_dir(&aside).map_err(e)?;
     let done = reach(place, false, |id, root| {
         let mut tar = Counted::new(get_tar(id, &format!("{root}{path}"), report)?, 0, "Saved", report);
@@ -432,6 +444,18 @@ fn loaded_name(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name that's wrongly called free would cost someone's volume: Docker hands it out, filling it fails, and
+    /// it's deleted as if it had just been made.
+    #[test]
+    fn a_name_is_only_free_when_docker_says_not_found() {
+        let refused = |status| Err(Fault::Refused { status, message: String::new() });
+        assert_eq!(taken(Ok(json!({"Name": "data"}))).ok(), Some(true));
+        assert_eq!(taken(refused(404)).ok(), Some(false));
+        for unknown in [refused(500), refused(400), Err(Fault::Off), Err(Fault::Canceled), Err(Fault::Broken("cut off".into()))] {
+            assert!(taken(unknown).is_err());
+        }
+    }
 
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("firdock-transfer-{}-{name}", std::process::id()));

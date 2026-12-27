@@ -516,6 +516,8 @@ def volume(app, tmp):
     app.click("t-vol-copy")
     app.click("[More]")
     app.click("Delete…")
+    # So the row is on the screen however many volumes there are.
+    app.do("size 1600 1000")
     app.need("Delete t-vol-copy?")
     app.shot("volume-ask-delete")
     app.click("Delete", last=True)
