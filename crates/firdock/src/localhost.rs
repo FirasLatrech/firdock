@@ -19,8 +19,14 @@ struct List {
     start: usize,
     /// Where the listed socket has what it only has when someone can connect to it.
     ready: (usize, &'static [u8]),
-    /// The last one read, and when that began, while others may want it too.
-    last: tokio::sync::Mutex<Option<(Instant, Arc<Vec<u8>>)>>,
+    last: tokio::sync::Mutex<Option<Reading>>,
+}
+
+struct Reading {
+    began: Instant,
+    took: Duration,
+    /// What it said, while others may want to know too.
+    all: Option<Arc<Vec<u8>>>,
 }
 
 // The state of a connection, "listening" (struct xtcpcb64 in netinet/tcp_var.h).
@@ -63,22 +69,27 @@ fn sockets(kind: &List) -> Option<Vec<u8>> {
     None
 }
 
-// Questions can come by the hundred, and macOS lets nobody connect while it writes the list. So one is read at a
-// time, and it's good for everyone who asked before that began.
+// Nobody on this Mac can connect to anything while macOS writes the list, which takes a millisecond when there are
+// a thousand sockets, and questions can come by the hundred. So a list is good for everyone who asked before it was
+// begun, and most of the time none is read.
 async fn who_now(kind: &List, mac: Ipv4Addr, port: u16) -> Who {
     let asked = Instant::now();
     let mut last = kind.last.lock().await;
-    if last.as_ref().is_none_or(|l| l.0 < asked) {
+    if last.as_ref().is_none_or(|l| l.began < asked || l.all.is_none()) {
+        if let Some(l) = &*last {
+            tokio::time::sleep_until((l.began + 5 * l.took).into()).await;
+        }
         let began = Instant::now();
-        *last = sockets(kind).map(|all| (began, Arc::new(all)));
+        let all = sockets(kind).map(Arc::new);
+        *last = Some(Reading { began, took: began.elapsed(), all });
     }
-    let list = last.as_ref().map(|l| l.1.clone());
+    let list = last.as_ref().and_then(|l| l.all.clone());
     drop(last);
-    // The way it was before anyone asked.
+    // Without a list, it's the way it was before anyone asked.
     let found = list.map_or(Who::Everyone, |all| who(kind, &all, mac, port));
-    // Nobody is waiting for it.
+    // Whoever comes now needs a new one.
     if let Ok(mut last) = kind.last.try_lock() {
-        *last = None;
+        last.iter_mut().for_each(|l| l.all = None);
     }
     found
 }
