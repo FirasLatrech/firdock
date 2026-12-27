@@ -268,12 +268,18 @@ mod tests {
                 })
             })
             .collect();
+        let mut late = 0;
         for _ in 0..300 {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             assert_eq!(who_now(&TCP, MAC, port).await, Who::Itself(Ipv4Addr::LOCALHOST.into()));
             drop(l);
-            assert_eq!(who_now(&TCP, MAC, port).await, Who::Nobody);
+            // A program that another test is starting right now has the socket too, until it runs.
+            while who_now(&TCP, MAC, port).await != Who::Nobody {
+                late += 1;
+                assert!(late < 30, "old lists are used");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         for o in others {
