@@ -6,9 +6,7 @@ use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::*;
-use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
@@ -24,6 +22,7 @@ pub struct Config {
     pub memory: u64,
     pub format_data: bool,
     pub fast_disk: bool,
+    pub repair: bool,
     /// Someone is already waiting for Docker, so it starts along with the VM.
     pub docker: bool,
 }
@@ -129,12 +128,13 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         // For tuning experiments: FIRDOCK_KERNEL_ARGS_EXTRA="mem=640M".
         let extra = std::env::var("FIRDOCK_KERNEL_ARGS_EXTRA").map(|e| format!(" {e}")).unwrap_or_default();
         let docker = if c.docker { " firdock.docker" } else { "" };
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{docker}{extra}")));
+        let repair = if c.repair { " firdock.repair" } else { "" };
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{repair}{docker}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);
 
-        let log = OpenOptions::new().create(true).write(true).truncate(true).open(&c.console_log).map_err(|e| e.to_string())?;
+        let log = crate::log::open(&c.console_log).map_err(|e| format!("{}: {e}", c.console_log))?;
         let null = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
         let read = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), null.into_raw_fd(), true);
         let write = NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), log.into_raw_fd(), true);
@@ -301,9 +301,5 @@ pub fn supported() -> bool {
 
 pub fn new_mac() -> String {
     unsafe { VZMACAddress::randomLocallyAdministeredAddress().string().to_string() }
-}
-
-pub fn exists(p: &str) -> bool {
-    Path::new(p).exists()
 }
 
