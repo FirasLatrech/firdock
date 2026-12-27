@@ -117,15 +117,28 @@ pub fn without_pods(target: &str, what: &str) -> Option<String> {
     Some(format!("{path}?{}", rest.join("&")))
 }
 
-/// The answer to a request that only reads, if it needn't come from Docker each time.
+/// The image that a request wants to pull.
+fn pulled(target: &str) -> Option<String> {
+    let query = target.split_once('?')?.1;
+    let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).map(decoded);
+    Some(format!("{}:{}", param("fromImage")?, param("tag").filter(|t| !t.contains(':'))?))
+}
+
+/// Kubernetes pulls an image tagged `latest` each time, but no registry has one that was just built here.
+async fn built_here(target: &str) -> bool {
+    let Some(name) = pulled(target) else { return false };
+    let image = ask("GET", &format!("/images/{name}/json")).await.and_then(|i| serde_json::from_slice::<Value>(&i).ok()).unwrap_or_default();
+    let has = |origin: &str| image["Identity"][origin].as_array().is_some_and(|a| !a.is_empty());
+    has("Build") && !has("Pull")
+}
+
+/// The answer to a request, if it needn't come from Docker.
 async fn answer(method: &str, parts: &[&str], target: &str) -> Option<Body> {
-    if method != "GET" {
-        return None;
-    }
-    let moves = match parts {
-        ["containers", id, "stats"] => return statistics(id).map(Arc::new),
-        ["containers", "json"] => &CONTAINERS,
-        ["images", .., "json"] => &IMAGES,
+    let moves = match (method, parts) {
+        ("POST", ["images", "create"]) if built_here(target).await => return Some(Arc::new(br#"{"status":"Image is up to date"}"#.to_vec())),
+        ("GET", ["containers", id, "stats"]) => return statistics(id).map(Arc::new),
+        ("GET", ["containers", "json"]) => &CONTAINERS,
+        ("GET", ["images", .., "json"]) => &IMAGES,
         _ => return None,
     };
     // Whatever happens while Docker answers makes that answer an old one.
@@ -234,6 +247,8 @@ mod tests {
         assert_eq!(request(b"POST /images/a/b:c/tag HTTP/1.1\r\n").unwrap().1, ["images", "a", "b:c", "tag"]);
         assert_eq!(header("GET / HTTP/1.1\r\nContent-length: 12\r\n\r\n", "Content-Length"), Some("12"));
         assert!(request(b"nonsense").is_none());
+        assert_eq!(pulled("/v1.44/images/create?fromImage=docker.io%2Flibrary%2Fapp&tag=latest").as_deref(), Some("docker.io/library/app:latest"));
+        assert_eq!(pulled("/images/create?fromImage=app&tag=sha256%3Aab"), None, "that's exactly one image");
     }
 
     #[test]

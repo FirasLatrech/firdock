@@ -399,3 +399,17 @@ fn allowed(peer: IpAddr, ip: Ipv4Addr) -> bool {
     let (a, b) = (p.octets(), ip.octets());
     a[..3] != b[..3] || a[3] == 1 || p == ip
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_can_become_the_last_one() {
+        let head = b"GET /a?b=/c HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nbody";
+        assert_eq!(path(head), "/a");
+        assert_eq!(last_request(head), b"GET /a?b=/c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nbody");
+        let socket = b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert_eq!(last_request(socket), socket);
+    }
+}
