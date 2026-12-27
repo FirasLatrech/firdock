@@ -67,7 +67,10 @@ ip link set firdock0 up
 iptables-restore <<RULES
 *nat
 :FIRDOCK-GATEWAY - [0:0]
--A PREROUTING -d 198.19.249.1 -j ACCEPT
+-A PREROUTING -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A PREROUTING -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p udp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
+-A OUTPUT -d 198.19.249.1 -p tcp --dport 53 -j DNAT --to-destination 198.19.249.1:28053
 -A PREROUTING ! -i eth0 -m addrtype --dst-type LOCAL -j FIRDOCK-GATEWAY
 -A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
 COMMIT

@@ -55,8 +55,9 @@ const MAX_DNS_IN_FLIGHT: usize = 256;
 // Docker's own socket. Containers that use Docker mount the other one, which is served here.
 pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
 const PUBLIC_SOCK: &str = "/run/docker.sock";
-// Assigned to lo by firdock-init and set as the containers' DNS server in daemon.json.
-const DNS_ADDR: &str = "198.19.249.1:53";
+// Set as the containers' DNS server in daemon.json. firdock-init assigns the address and leads its port 53 here,
+// which leaves the real one free for containers that publish it, like Pi-hole.
+const DNS_ADDR: &str = "198.19.249.1:28053";
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);

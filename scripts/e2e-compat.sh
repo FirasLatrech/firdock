@@ -18,8 +18,8 @@ check() { # name, expected substring, command...
 wait_port() { for _ in $(seq 1 100); do curl -s -m 1 -o /dev/null "http://$1:$2/" && return; sleep 0.1; done; }
 vm() { docker run --rm --privileged --pid=host --network none $A nsenter -t 1 -m -n sh -c "$1"; }
 VM_IP="$($D status | awk '{print $2}')"
-cleanup() { docker rm -f e2ec-a e2ec-plain e2ec-own e2ec-local e2ec-any e2ec-dns e2ec-neighbour >/dev/null 2>&1
-    docker service rm e2ec-web >/dev/null 2>&1; docker swarm leave -f >/dev/null 2>&1; docker network rm e2ec-net >/dev/null 2>&1; }
+cleanup() { docker rm -f e2ec-a e2ec-b e2ec-plain e2ec-own e2ec-local e2ec-any e2ec-dns e2ec-neighbour >/dev/null 2>&1
+    docker service rm e2ec-web >/dev/null 2>&1; docker swarm leave -f >/dev/null 2>&1; docker network rm e2ec-net >/dev/null 2>&1; docker rmi e2ec-img >/dev/null 2>&1; }
 if [ "$(docker info --format '{{.Swarm.LocalNodeState}}')" != inactive ]; then echo "This Docker is part of a swarm, which these tests would end."; exit 1; fi
 cleanup
 
@@ -88,17 +88,25 @@ check "the Mac reaches all of them" "200 200 200 200" sh -c 'for p in 18080 1808
 MADE="$(docker run -d --name e2ec-neighbour --network none nginx:alpine sleep 60)"; IP="${VM_IP%.*}.250"
 docker run --rm --privileged --pid=host --network host $A sh -c "apk add -q iproute2-minimal iproute2-tc; n='nsenter -t $(docker inspect -f '{{.State.Pid}}' "$MADE") -n'
     ip link add e2ec0 type veth peer name e2ec1; ip link set e2ec1 netns $(docker inspect -f '{{.State.Pid}}' "$MADE"); ip link set e2ec0 up; ip route add $IP dev e2ec0 src $VM_IP
-    \$n ip addr add $IP/24 dev e2ec1; \$n ip link set e2ec1 up; \$n ip neigh replace $VM_IP lladdr \$(cat /sys/class/net/eth0/address) dev e2ec1
+    \$n ip addr add $IP/24 dev e2ec1; \$n ip link set e2ec1 up; \$n ip neigh replace $VM_IP lladdr \$(cat /sys/class/net/e2ec0/address) dev e2ec1; \$n ip route add default via $VM_IP
     ip neigh replace $IP lladdr \$(\$n ip link show e2ec1 | sed -n 's/.*ether \\([^ ]*\\).*/\\1/p') dev e2ec0
     tc qdisc add dev e2ec0 clsact; tc filter add dev e2ec0 ingress matchall action mirred ingress redirect dev eth0"
-neighbour() { docker exec e2ec-neighbour curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$VM_IP:$1"; }
-check "another machine reaches what is published to all" "200" neighbour 18082
-check "another machine doesn't reach -p" "000" neighbour 18080
-check "another machine doesn't reach -p 127.0.0.1" "000" neighbour 18081
+neighbour() { docker exec e2ec-neighbour curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$1"; }
+check "another machine reaches what is published to all" "200" neighbour "$VM_IP:18082"
+check "another machine doesn't reach -p" "000" neighbour "$VM_IP:18080"
+check "another machine doesn't reach -p at the gateway" "000" neighbour "$GW:18080"
+check "another machine doesn't reach -p 127.0.0.1" "000" neighbour "$VM_IP:18081"
 docker rm -f e2ec-neighbour e2ec-plain e2ec-local e2ec-any e2ec-own >/dev/null
-docker run -d --name e2ec-dns --network e2ec-net -p 53:53/udp -p 53:53 $A sleep 60 >/dev/null
-check "a container that publishes port 53 doesn't break names" "Address" docker run --rm $A nslookup -type=a host.docker.internal
+check "a container can publish port 53" "exit=0" sh -c 'docker run -d --name e2ec-dns --network e2ec-net -p 53:53/udp -p 53:53 alpine:3.23 sleep 60; echo exit=$?'
+name() { docker run --rm --network "$1" $A nslookup -type=a host.docker.internal; }
+for n in bridge e2ec-net host; do check "names still work then, network $n" "Address: 1" name $n; done
 docker rm -f e2ec-dns >/dev/null
+
+echo "== programs that can't start" # with the text and the status that people look for
+printf 'FROM %s\nRUN printf "echo hi\\n" > /a && printf "#!/bin/sh\\r\\n" > /b && chmod +x /a /b\n' $A | docker build -q -t e2ec-img - >/dev/null
+check "not a program for this machine" "exec /a: exec format error exit=255" sh -c 'echo $(docker run --rm e2ec-img /a 2>&1; echo exit=$?)'
+check "a script with Windows line ends" "exec /b: no such file or directory exit=255" sh -c 'echo $(docker run --rm e2ec-img /b 2>&1; echo exit=$?)'
+check "the same through exec" "exec /a: exec format error exit=255" sh -c 'docker run -d --name e2ec-b e2ec-img sleep 30 >/dev/null; echo $(docker exec e2ec-b /a 2>&1; echo exit=$?); docker rm -f e2ec-b >/dev/null'
 
 echo "== swarm"
 check "swarm init picks the address itself" "is now a manager" docker swarm init
