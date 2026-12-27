@@ -890,6 +890,8 @@ pub struct Window {
     focus_enabled: bool,
     /// Firdock patch: the focus got where it is with Tab, so whoever looks for it is using the keyboard.
     focus_visible: bool,
+    /// Firdock patch: gets the keys while what has the focus isn't on the screen.
+    fallback_focus: Option<FocusHandle>,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
@@ -1277,6 +1279,7 @@ impl Window {
             focus: None,
             focus_enabled: true,
             focus_visible: false,
+            fallback_focus: None,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
@@ -1458,6 +1461,11 @@ impl Window {
             self.set_focus_visible(true);
             self.focus(&handle)
         }
+    }
+
+    /// Firdock patch: keys go here while nothing has the focus, or something that isn't on the screen.
+    pub fn set_fallback_focus(&mut self, handle: &FocusHandle) {
+        self.fallback_focus = Some(handle.clone());
     }
 
     /// Firdock patch: whether to show where the focus is, which only helps who uses the keyboard.
@@ -4071,6 +4079,10 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .focusable_node_id(focus_id)
+            })
+            .or_else(|| {
+                let fallback = self.fallback_focus.as_ref()?.id;
+                self.rendered_frame.dispatch_tree.focusable_node_id(fallback)
             })
             .unwrap_or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
     }

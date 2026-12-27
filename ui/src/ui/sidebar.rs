@@ -2,85 +2,77 @@
 use super::*;
 
 impl Root {
-    pub(super) fn nav_row(&self, section: Section, name: &str, label: &str, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    /// One section. In a narrow window it's an icon with a small name under it.
+    pub(super) fn nav_row(&self, section: Section, icon_name: &str, label: &str, count: usize, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.section == section;
+        let place = SECTIONS.iter().position(|s| s.0 == section).map_or(0, |i| i + 1);
+        let color = if selected { text() } else { muted() };
         div()
             .id(SharedString::from(format!("nav-{label}")))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .pl_3()
-            .pr_3()
-            .h(px(34.))
             .rounded_lg()
-            .when(selected, |d| d.bg(white(0.06)))
-            .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-            .child(icon(name, 16.).text_color(if selected { text() } else { muted() }))
-            .child(div().flex_1().text_sm().text_color(if selected { text() } else { muted() }).child(label.to_string()))
-            .when(count > 0, |d| d.child(div().text_xs().text_color(faint()).child(count.to_string())))
-            .on_click(cx.listener(move |t, _, _, cx| {
-                t.section = section;
-                t.search_input.update(cx, |i, cx| i.clear(cx));
-                cx.notify();
+            .when(selected, |d| d.bg(white(0.07)))
+            .when(!selected, |d| d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.07))))
+            .when(narrow, |d| {
+                d.flex_col().justify_center().h(px(48.)).gap(px(2.)).child(icon(icon_name, 17.).text_color(color)).child(div().text_size(px(10.)).line_height(px(13.)).text_color(color).child(label.to_string()))
+            })
+            .when(!narrow, |d| {
+                d.gap(px(10.))
+                    .px_3()
+                    .h(px(34.))
+                    .child(icon(icon_name, 16.).text_color(color))
+                    .child(div().flex_1().text_sm().text_color(color).child(label.to_string()))
+                    .when(count > 0, |d| d.child(div().text_xs().text_color(muted()).child(data::fmt_count(count))))
+            })
+            .tooltip(tip(tip_keys(&format!("Show {}", label.to_lowercase()), &format!("⌘{place}"))))
+            .on_click(cx.listener(move |t, _, window, cx| {
+                cx.stop_propagation();
+                t.open_section(section, cx);
+                window.focus(&t.list_focus);
             }))
     }
 
-    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = is_narrow(window);
         let running = self.containers.iter().filter(|c| c.running()).count();
         let machines_on = self.machines.iter().filter(|m| m.running()).count();
         let on = self.engine == Engine::Running;
-        let status_tip = match self.engine {
-            Engine::Running if self.asleep => "Nothing is running, so the VM is off and uses no memory. It starts by itself when it's needed.".to_string(),
-            Engine::Running => "Show memory use".to_string(),
-            Engine::Starting => "The engine is starting".to_string(),
-            Engine::Stopping => "The engine is stopping".to_string(),
-            Engine::Checking => "Connecting to the engine".to_string(),
-            Engine::Stopped => format!("The {} engine is stopped", crate::channel::name()),
+        let count = |s: Section| match s {
+            Section::Containers => running,
+            Section::Images => self.images.len(),
+            Section::Volumes => self.volumes.len(),
+            Section::Machines => machines_on,
         };
-        let status = match self.engine {
-            Engine::Checking => "checking…".to_string(),
-            Engine::Starting => "starting…".to_string(),
-            Engine::Stopping => "stopping…".to_string(),
-            Engine::Stopped => "stopped".to_string(),
-            Engine::Running if self.asleep => "asleep".to_string(),
-            Engine::Running => format!("{} running", running + machines_on),
-        };
+        let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, cx).into_any_element()).collect();
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(224.))
+            .w(px(sidebar_width(window)))
             .h_full()
             .bg(surface(GLASS))
             .border_r_1()
             .border_color(white(0.06))
-            .child(div().h(px(44.)).flex_none())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .px_5()
-                    .pb_2()
-                    .child(icon("logo", 16.).text_color(rgb(0xb70326)))
-                    .child(div().text_sm().text_color(text()).child(crate::channel::name())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap(px(2.))
-                    .px_2()
-                    .child(self.nav_row(Section::Containers, "box", "Containers", running, cx))
-                    .child(self.nav_row(Section::Images, "layers", "Images", self.images.len(), cx))
-                    .child(self.nav_row(Section::Volumes, "drive", "Volumes", self.volumes.len(), cx))
-                    .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx)),
-            )
-            .when(on, |d| {
+            .child(div().h(px(if narrow { 48. } else { 44. })).flex_none())
+            .when(!narrow, |d| {
                 d.child(
-                    div().flex_none().px_2().pb_2().child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .pb_2()
+                        .child(icon("logo", 16.).text_color(rgb(0xd8203f)))
+                        .child(div().text_sm().text_color(text()).child(crate::channel::name())),
+                )
+            })
+            .child(self.nav(cx).flex().flex_col().gap(px(2.)).mx(px(if narrow { 6. } else { 7. })).children(rows))
+            .child(div().flex_1())
+            .when(on && !narrow, |d| {
+                d.child(
+                    div().flex_none().px_2().pb_1().child(
                         div()
                             .id("import")
                             .flex()
@@ -91,41 +83,50 @@ impl Root {
                             .rounded_lg()
                             .text_sm()
                             .text_color(muted())
-                            .hover(|s| s.bg(white(0.035)))
-                            .child(icon("plus", 14.).text_color(muted()))
+                            .hover(|s| s.bg(white(0.035)).text_color(text()))
+                            .active(|s| s.bg(white(0.07)))
+                            .child(icon("download", 14.).text_color(muted()))
                             .child("Import…")
+                            .tooltip(tip("Copy your work from OrbStack or Docker Desktop"))
                             .on_click(cx.listener(|t, _, _, cx| t.open_import(cx))),
                     ),
                 )
             })
-            .child({
-                let (label, color) = match &self.update.status {
-                    UpdateStatus::Available(r) => (format!("Update to {}", r.version), accent()),
-                    UpdateStatus::Checking => ("Checking for updates…".to_string(), faint()),
-                    UpdateStatus::Installing => ("Installing update…".to_string(), accent()),
-                    _ => (format!("{} {}", crate::channel::name(), update::current()), faint()),
-                };
-                let available = matches!(self.update.status, UpdateStatus::Available(_));
-                if update::running_app().is_none() {
-                    // Firdock Dev and `cargo run`: nothing to check, so just say what this is.
-                    let label = if crate::channel::stable() { format!("Firdock {} · local build", update::current()) } else { format!("Firdock Dev {} · rebuild to update", update::current()) };
-                    div().flex_none().px_2().pb_1().child(div().id("version").flex().items_center().pl_3().h(px(26.)).text_xs().text_color(faint()).truncate().child(label)).into_any_element()
-                } else {
-                div().flex_none().px_2().pb_1().child(
-                    div()
-                        .id("version")
+            .children(self.version_row(narrow, cx))
+            .child(self.status_row(narrow, running + machines_on, cx))
+    }
+
+    fn version_row(&self, narrow: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let available = matches!(self.update.status, UpdateStatus::Available(_));
+        // Without room for it only news is worth showing.
+        if narrow && !available {
+            return None;
+        }
+        let row = div().id("version").flex().items_center().gap(px(10.)).px_3().h(px(26.)).rounded_lg().text_xs();
+        if update::running_app().is_none() {
+            // Firdock Dev and `cargo run`: nothing to check, so just say what this is.
+            let label = if crate::channel::stable() { format!("{} · local build", update::current()) } else { format!("{} · rebuild to update", update::current()) };
+            return Some(div().flex_none().px_2().pb_1().child(row.text_color(muted()).child(name("version-label", &label))).into_any_element());
+        }
+        let (label, color) = match &self.update.status {
+            UpdateStatus::Available(r) => (format!("Update to {}", r.version), accent()),
+            UpdateStatus::Checking => ("Checking for updates…".to_string(), muted()),
+            UpdateStatus::Installing => ("Installing update…".to_string(), accent()),
+            _ => (format!("{} {}", crate::channel::name(), update::current()), muted()),
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_2()
+                .pb_1()
+                .child(
+                    row.when(narrow, |d| d.justify_center().px_0())
                         .tooltip(tip(if available { "Show the update" } else { "Check for updates" }))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .pl_3()
-                        .h(px(26.))
-                        .rounded_lg()
-                        .text_xs()
                         .text_color(color)
                         .hover(|s| s.bg(white(0.035)))
+                        .active(|s| s.bg(white(0.07)))
                         .child(icon("refresh", 12.).text_color(color))
-                        .child(label)
+                        .when(!narrow, |d| d.child(label))
                         .on_click(cx.listener(move |t, _, _, cx| {
                             if available {
                                 t.update.dismissed = None;
@@ -135,43 +136,62 @@ impl Root {
                             }
                         })),
                 )
-                .into_any_element()
+                .into_any_element(),
+        )
+    }
+
+    /// The engine: what it does, and a click for where the memory goes.
+    fn status_row(&self, narrow: bool, running: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.engine == Engine::Running;
+        let (status, hint) = match self.engine {
+            Engine::Checking => ("Connecting…".to_string(), "Connecting to the engine".to_string()),
+            Engine::Starting => ("Starting…".to_string(), "The engine is starting".to_string()),
+            Engine::Stopping => ("Stopping…".to_string(), "The engine is stopping".to_string()),
+            Engine::Stopped => ("Stopped".to_string(), format!("The {} engine is stopped", crate::channel::name())),
+            Engine::Running if self.asleep => ("Asleep".to_string(), "Nothing is running, so the VM is off and uses no memory. It starts by itself when it's needed.".to_string()),
+            Engine::Running => (format!("{} running", data::fmt_count(running)), "Show memory use".to_string()),
+        };
+        let color = match self.engine {
+            Engine::Running if self.asleep => muted(),
+            Engine::Running => green(),
+            Engine::Stopped => faint(),
+            _ => amber(),
+        };
+        div()
+            .id("engine-status")
+            .when(!self.resources, |d| d.tooltip(tip(hint)))
+            .when(on, |d| d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.06))))
+            .when(self.resources, |d| d.bg(white(0.05)))
+            .on_click(cx.listener(move |t, _, _, cx| {
+                if on {
+                    t.toggle_resources(cx);
                 }
+            }))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(38.))
+            .border_t_1()
+            .border_color(white(0.06))
+            .text_xs()
+            .text_color(muted())
+            .when(narrow, |d| d.justify_center())
+            .when(!narrow, |d| d.pl_5().pr_2())
+            .child(icon("plug", 13.).text_color(color))
+            .when(!narrow, |d| {
+                d.child(div().flex_1().min_w_0().truncate().child(status)).when(matches!(self.engine, Engine::Running | Engine::Stopped), |d| {
+                    d.child(icon_button("engine", if on { "stop" } else { "play" }, 13., if on { "Stop the engine and everything in it" } else { "Start the engine" }).on_click(cx.listener(move |t, _, _, cx| {
+                        cx.stop_propagation();
+                        t.set_engine(!on, cx)
+                    })))
+                })
             })
-            .child(
-                div()
-                    .id("engine-status")
-                    .tooltip(tip(status_tip))
-                    .when(on, |d| d.cursor_pointer().hover(|s| s.bg(white(0.035))))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        if on {
-                            t.toggle_resources(cx);
-                        }
-                    }))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .pl_5()
-                    .pr_2()
-                    .h(px(38.))
-                    .border_t_1()
-                    .border_color(white(0.06))
-                    .text_xs()
-                    .text_color(faint())
-                    .child(icon("plug", 13.).text_color(if on { green() } else { faint() }))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
-                    .when(matches!(self.engine, Engine::Running | Engine::Stopped), |d| {
-                        d.child(icon_button("engine", if on { "stop" } else { "play" }, 13., if on { "Stop engine" } else { "Start engine" }).on_click(cx.listener(move |t, _, _, cx| {
-                            cx.stop_propagation();
-                            t.set_engine(!on, cx)
-                        })))
-                    }),
-            )
     }
 
     pub(super) fn search_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.search_input.read(cx).focus.clone();
+        let some = !self.search.is_empty();
         div()
             .id("search")
             .flex()
@@ -181,12 +201,29 @@ impl Root {
             .mx_2()
             .mb_2()
             .h(px(28.))
-            .px_2()
+            .pl_2()
+            .pr_1()
             .rounded_md()
             .bg(white(0.04))
+            .border_1()
+            .border_color(white(0.))
             .text_xs()
             .child(icon("search", 12.).text_color(faint()))
             .child(self.search_input.clone())
+            .when(some, |d| {
+                d.child(icon_button("search-clear", "x", 8., "Clear").on_click(cx.listener(|t, _, window, cx| {
+                    cx.stop_propagation();
+                    t.search_input.update(cx, |i, cx| i.clear(cx));
+                    window.focus(&t.list_focus);
+                })))
+            })
+            // Down or Return goes on in the list, and so does Escape once the field is empty.
+            .on_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                if matches!(e.keystroke.key.as_str(), "down" | "enter" | "escape") && !e.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    t.enter_list(window, cx);
+                }
+            }))
             .on_click(cx.listener(move |_, _, window, _| window.focus(&focus)))
     }
 }

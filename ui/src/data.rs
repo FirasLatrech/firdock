@@ -64,6 +64,21 @@ impl Container {
     pub fn label(&self) -> &str {
         self.service.as_deref().unwrap_or(&self.name)
     }
+    /// How it ended, when it isn't running: "Exited (3) 2 minutes ago".
+    pub fn exit_code(&self) -> Option<i32> {
+        self.status.strip_prefix("Exited (")?.split(')').next()?.parse().ok()
+    }
+    /// What's wrong with it, in a few words, if something is.
+    pub fn trouble(&self) -> Option<String> {
+        if self.state == "restarting" {
+            return Some("Keeps failing and restarting".into());
+        }
+        if self.running() {
+            return self.status.contains("(unhealthy)").then(|| "Fails its health check".into());
+        }
+        // 0 is fine, and the others are what stopping it leaves behind: Ctrl-C, killed, terminated.
+        self.exit_code().filter(|c| ![0, 130, 137, 143].contains(c)).map(|c| format!("Failed with exit code {c}"))
+    }
     pub fn domain(&self) -> String {
         match (&self.project, &self.service) {
             (Some(p), Some(s)) => format!("{s}.{p}.firdock.local").to_lowercase(),
@@ -123,6 +138,25 @@ pub struct Machine {
 impl Machine {
     pub fn running(&self) -> bool {
         self.state == "running"
+    }
+}
+
+/// Why a container that isn't running stopped, in a sentence. None when it just ended or was stopped.
+pub fn why_ended(id: &str) -> Option<String> {
+    let v = docker_json(&format!("/containers/{id}/json"))?;
+    let s = &v["State"];
+    if s["OOMKilled"] == true {
+        return Some("It needed more memory than there was, so Linux ended it.".into());
+    }
+    if let Some(e) = s["Error"].as_str().filter(|e| !e.is_empty()) {
+        return Some(crate::explain::explain(e).short);
+    }
+    match s["ExitCode"].as_i64()? {
+        0 | 130 | 137 | 143 => None,
+        126 => Some("Its command isn't a program that can run (exit code 126).".into()),
+        127 => Some("Its command isn't in the image (exit code 127).".into()),
+        132 | 133 | 134 | 136 | 138 | 139 => Some(format!("The program crashed (exit code {}).", s["ExitCode"])),
+        c => Some(format!("The program reported an error (exit code {c}).")),
     }
 }
 
@@ -329,25 +363,6 @@ fn parse_volumes(raw: &Value, containers: &[Container]) -> Vec<Volume> {
         })
         .collect();
     out.sort_by_key(|v| v.name.to_lowercase());
-    out
-}
-
-/// Docker prefixes each chunk of a log with an 8-byte header unless the container has a terminal.
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
-            for d in chars.by_ref() {
-                if ('@'..='~').contains(&d) {
-                    break;
-                }
-            }
-        } else if c != '\r' {
-            out.push(c);
-        }
-    }
     out
 }
 
@@ -711,6 +726,20 @@ pub fn open_url(url: &str) {
     crate::mac::open(url);
 }
 
+/// "12,345".
+pub fn fmt_count(n: usize) -> String {
+    let digits = n.to_string();
+    let first = digits.len() % 3;
+    let mut out = digits[..first].to_string();
+    for (i, c) in digits[first..].chars().enumerate() {
+        if i % 3 == 0 && !out.is_empty() {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// "120 B", "4 KB", "84 MB", "1.3 GB".
 pub fn fmt_bytes(n: u64) -> String {
     if n < 1000 {
@@ -738,6 +767,20 @@ mod tests {
         let volumes = parse_volumes(&json!({"Volumes": [{"Name": "old"}, {"Name": "data", "UsageData": {"Size": 5, "RefCount": 1}}]}), &containers);
         assert_eq!(volumes.iter().map(|v| (v.name.as_str(), v.in_use, v.size)).collect::<Vec<_>>(), [("data", true, Some(5)), ("old", false, None)]);
         assert!(parse_images(&json!([{"Id": "sha256:a", "RepoTags": ["db:1"], "Size": 1}]), &used)[0].in_use);
+    }
+
+    #[test]
+    fn counts_and_what_is_wrong() {
+        assert_eq!([0, 7, 999, 1000, 12345, 1234567].map(fmt_count), ["0", "7", "999", "1,000", "12,345", "1,234,567"]);
+        let c = |state: &str, status: &str| {
+            let raw = json!([{"Id": "1", "Names": ["/a"], "State": state, "Status": status, "Ports": []}]);
+            parse_containers(&raw).unwrap().0.remove(0)
+        };
+        assert_eq!(c("exited", "Exited (3) 2 minutes ago").trouble().as_deref(), Some("Failed with exit code 3"));
+        assert_eq!(c("exited", "Exited (143) 2 minutes ago").trouble(), None);
+        assert_eq!((c("exited", "Exited (0) 1 second ago").exit_code(), c("running", "Up 2 minutes").exit_code()), (Some(0), None));
+        assert!(c("running", "Up 2 minutes (unhealthy)").trouble().is_some() && c("running", "Up 2 minutes (healthy)").trouble().is_none());
+        assert!(c("restarting", "Restarting (1) 4 seconds ago").trouble().is_some() && c("created", "Created").trouble().is_none());
     }
 
     #[test]

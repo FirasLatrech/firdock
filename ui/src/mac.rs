@@ -15,6 +15,18 @@ pub fn reveal(path: &Path) {
     run(vec!["-R".into(), path.display().to_string()]);
 }
 
+/// The window every Mac app has, with its icon, name and version.
+pub fn about() {
+    #[cfg(not(feature = "drive"))]
+    unsafe {
+        use objc::{class, msg_send, sel, sel_impl};
+        let app: *mut objc::runtime::Object = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![app, orderFrontStandardAboutPanel: app];
+    }
+    #[cfg(feature = "drive")]
+    run(vec!["About".into()]);
+}
+
 /// Where saved files go unless the user says otherwise.
 pub fn downloads() -> PathBuf {
     let home = if cfg!(feature = "drive") { crate::channel::home() } else { std::env::var("HOME").unwrap_or_default() };

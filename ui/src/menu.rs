@@ -127,10 +127,6 @@ pub fn close(window: &mut Window, cx: &mut App) {
     take(window, cx);
 }
 
-pub fn is_open(cx: &App) -> bool {
-    cx.try_global::<Current>().is_some_and(|c| c.0.is_some())
-}
-
 /// Makes a button open a menu under itself.
 pub fn button(button: Stateful<Div>, items: impl Fn(&mut Window, &mut App) -> Vec<Item> + 'static) -> Stateful<Div> {
     let place = Rc::new(Cell::new(Bounds::default()));
