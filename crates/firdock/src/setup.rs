@@ -210,10 +210,14 @@ impl Setup<'_> {
         let docker = Docker::new(&self.mac);
         let current = docker.current()?;
         let ours = current.as_deref() == Some(channel::context()) && self.context().on;
-        let who = docker.whom(current.as_deref());
+        let other = docker.whom(current.as_deref()).filter(|_| !ours);
         let wins = docker.overruled.map(|v| format!("{v} is set in your shell's startup files, and docker goes by that instead. Take it out there."));
-        let other = (!ours && !who.starts_with("nothing")).then(|| who.clone());
-        Ok(State { other, ..State::new(ours, format!("docker goes to {}.", if ours { channel::name() } else { &who })).but(wins) })
+        let says = match &other {
+            _ if ours => format!("docker goes to {}.", channel::name()),
+            Some(o) => format!("docker goes to {o}."),
+            None => "docker finds no engine.".into(),
+        };
+        Ok(State { other, ..State::new(ours, says).but(wins) })
     }
 
     fn make_current(&mut self) -> Result<(), String> {

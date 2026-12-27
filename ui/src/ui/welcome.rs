@@ -24,6 +24,7 @@ struct Found {
 }
 
 pub(super) struct Welcome {
+    focus: FocusHandle,
     left_out: HashSet<&'static str>,
     /// Whether plain `docker` should go to Firdock, if the user has said so.
     take_over: Option<bool>,
@@ -42,11 +43,14 @@ fn holds(items: &[ImportItem]) -> Option<String> {
 
 impl Root {
     pub(super) fn open_welcome(&mut self, cx: &mut Context<Self>) {
-        self.welcome = Some(Welcome { left_out: HashSet::new(), take_over: None, outcomes: HashMap::new(), working: false, finished: false, found: None });
+        self.welcome = Some(Welcome { focus: cx.focus_handle(), left_out: HashSet::new(), take_over: None, outcomes: HashMap::new(), working: false, finished: false, found: None });
         self.look_at_steps(&LOOKED_AT, cx);
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async {
+                    if cfg!(test) {
+                        return None;
+                    }
                     data::import_sources().into_iter().enumerate().find_map(|(source, s)| {
                         let holds = holds(&data::import_inventory(&s.socket).ok()?)?;
                         Some(Found { source, label: s.label, holds })
@@ -189,7 +193,8 @@ impl Root {
 
     pub(super) fn render_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let w = self.welcome.as_ref()?;
-        let (working, finished, found) = (w.working, w.finished, w.found.clone());
+        let (working, finished, found, focus) = (w.working, w.finished, w.found.clone(), w.focus.clone());
+        keep_keyboard(&focus, window, cx);
         let failed = w.outcomes.values().any(|o| matches!(o, Outcome::Failed(_)));
         let (name, context) = (crate::channel::name(), crate::channel::context());
         let other = self.step("current").and_then(|s| s.other.clone());
@@ -253,6 +258,7 @@ impl Root {
         let room = window.viewport_size().height - px(220.);
         Some(
             overlay()
+                .track_focus(&focus)
                 .child(
                     modal_card(540.)
                         .child(div().text_size(px(17.)).text_color(text()).child(title))
@@ -284,10 +290,11 @@ impl Root {
                                 }),
                         ),
                 )
-                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                     "escape" if !working => t.close_welcome(cx),
-                    "enter" if !working && !finished && !nothing_left => t.set_up(cx),
-                    "enter" if !working => t.close_welcome(cx),
+                    "enter" if working || !focus.is_focused(window) => {}
+                    "enter" if !finished && !nothing_left => t.set_up(cx),
+                    "enter" => t.close_welcome(cx),
                     _ => {}
                 }))
                 .into_any_element(),
@@ -298,6 +305,43 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn the_sheet_works_from_the_keyboard() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        root.update(cx, |r, cx| r.open_welcome(cx));
+        cx.run_until_parked();
+        let left_out = |cx: &mut VisualTestContext| root.read_with(cx, |r, _| r.welcome.as_ref().map(|w| w.left_out.clone()));
+        assert!(left_out(cx).is_some_and(|l| l.is_empty()), "everything is on at first");
+        // The first switch, and not the button that Return stands for.
+        cx.simulate_keystrokes("tab space");
+        cx.run_until_parked();
+        assert_eq!(left_out(cx).unwrap(), HashSet::from(["start"]));
+        assert!(root.read_with(cx, |r, _| !r.welcome.as_ref().unwrap().working));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(left_out(cx).is_none(), "Escape means not now");
+    }
+
+    #[::core::prelude::v1::test]
+    fn it_never_takes_docker_from_another_engine_by_itself() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        root.update(cx, |r, cx| {
+            r.open_welcome(cx);
+            let current = |on, other: Option<&str>| Step { on, other: other.map(String::from), ..Default::default() };
+            assert!(!r.takes_over(), "not before it's known");
+            r.setup.steps.insert("current".into(), current(false, Some("OrbStack")));
+            assert!(!r.takes_over());
+            r.welcome.as_mut().unwrap().take_over = Some(true);
+            assert!(r.takes_over(), "but when it's told to");
+            r.welcome.as_mut().unwrap().take_over = None;
+            r.setup.steps.insert("current".into(), current(false, None));
+            assert!(r.takes_over(), "and when nobody has it");
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn what_another_engine_holds() {

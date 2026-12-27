@@ -23,6 +23,10 @@ fn text(v: &Value) -> Option<String> {
 
 /// Runs the tool. Each line it prints goes to `each`, and what it complains about at the end is the error.
 fn run(args: &[&str], input: &str, mut each: impl FnMut(Value)) -> Result<(), String> {
+    // A test of the window mustn't reach whatever `firdock` this Mac has.
+    if cfg!(test) {
+        return Err("not in a test".into());
+    }
     let mut c = Command::new(data::cli());
     let mut child = c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Firdock's command line tool doesn't start: {e}"))?;
     // It has to end before the tool goes on.
@@ -42,15 +46,22 @@ fn step(v: &Value) -> Step {
     Step { on: v["on"] == true, says: text(&v["says"]).unwrap_or_default(), problem: text(&v["problem"]), other: text(&v["other"]) }
 }
 
-/// Looks at these steps, and passes each on as soon as it's known: asking the shell takes longer than the rest.
+/// Looks at these steps, and passes each on as soon as it's known.
 pub fn look(names: &[&str], found: impl Fn(String, Result<Step, String>) + Sync) {
+    // These ask the user's shell, which may take a second, so they share one answer. The others needn't wait for it.
+    let (shell, rest): (Vec<&str>, Vec<&str>) = names.iter().partition(|n| matches!(**n, "context" | "current" | "path"));
     std::thread::scope(|scope| {
-        for name in names {
+        for group in [shell].into_iter().chain(rest.into_iter().map(|n| vec![n])).filter(|g| !g.is_empty()) {
             let found = &found;
             scope.spawn(move || {
-                let mut state = None;
-                let done = run(&["setup", "--status", "--json", name], "", |v| state = Some(step(&v)));
-                found(name.to_string(), state.ok_or(done.err().unwrap_or("It isn't known how this is.".into())));
+                let mut left = group.clone();
+                let done = run(&[&["setup", "--status", "--json"], &group[..]].concat(), "", |v| {
+                    left.retain(|n| v["step"] != **n);
+                    found(text(&v["step"]).unwrap_or_default(), Ok(step(&v)));
+                });
+                for name in left {
+                    found(name.into(), Err(done.clone().err().unwrap_or("It isn't known how this is.".into())));
+                }
             });
         }
     });
@@ -214,6 +225,9 @@ pub fn first_time() -> bool {
 }
 
 pub fn welcomed() {
+    if cfg!(test) {
+        return;
+    }
     let _ = std::fs::create_dir_all(crate::channel::home());
     let _ = std::fs::write(seen(), "");
 }

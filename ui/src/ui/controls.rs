@@ -60,6 +60,14 @@ pub(super) fn switch(id: impl Into<SharedString>, on: bool, busy: bool) -> State
         .child(div().size(px(KNOB)).rounded_full().bg(if on { on_accent() } else { rgb(0xc4c4cc) }))
 }
 
+/// Gives a dialog the keyboard as long as it's open. Return and Escape are for it while `focus` itself has the
+/// keyboard, and for whatever Tab has reached in it otherwise.
+pub(super) fn keep_keyboard(focus: &FocusHandle, window: &mut Window, cx: &App) {
+    if !focus.contains_focused(window, cx) {
+        window.focus(focus);
+    }
+}
+
 /// Something is being done. It turns, unless macOS has been asked for less motion.
 pub(super) fn spinner(size: f32) -> AnyElement {
     let still = icon("loading", size).text_color(accent());

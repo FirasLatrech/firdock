@@ -60,7 +60,7 @@ eq "undone, nothing is left" "$CLEAN" "$(tree)"
 
 echo "== a Mac with another engine"
 other_engine() {
-    mkdir -p "$H/.docker/cli-plugins"
+    mkdir -p "$H/.docker/cli-plugins" "$M/Applications/OrbStack.app"
     D_ context create orbstack --description OrbStack --docker host=unix:///nowhere/orb.sock >/dev/null
     printf '{\n\t"auths": {\n\t\t"ghcr.io": {}\n\t},\n\t"credsStore": "osxkeychain",\n\t"currentContext": "orbstack",\n\t"unknown to docker": [1, {"currentContext": "x"}]\n}' > "$H/.docker/config.json"
     chmod 640 "$H/.docker/config.json"
@@ -70,6 +70,9 @@ other_engine() {
 new_mac; other_engine
 CLEAN="$(tree)"
 eq "it says who docker goes to" "OrbStack" "$(state current .other)"
+mv "$M/Applications/OrbStack.app" "$M/gone"
+has "an app that's gone isn't asked for its place" "docker finds no engine." "$(state current .says)"
+mv "$M/gone" "$M/Applications/OrbStack.app"
 s >/dev/null
 eq "a context doesn't change that" "OrbStack" "$(state current .other)"
 s current >/dev/null; s current >/dev/null

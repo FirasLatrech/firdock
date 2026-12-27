@@ -289,6 +289,7 @@ impl Root {
             setup: settings::State::new(cx),
             welcome: None,
         };
+        cx.observe_window_activation(window, |t, window, cx| t.window_activated(window, cx)).detach();
         if crate::setup::first_time() {
             this.open_welcome(cx);
         }

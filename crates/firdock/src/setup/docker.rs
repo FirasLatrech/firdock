@@ -167,26 +167,30 @@ impl Docker<'_> {
         format!(r#"{{"Name":{},"Metadata":{{"Description":{}}},"Endpoints":{{"docker":{{"Host":{},"SkipTLSVerify":false}}}}}}"#, json!(name), json!(about), json!(host))
     }
 
-    /// Whom the docker command talks to with this context, in words.
-    pub fn whom(&self, context: Option<&str>) -> String {
-        match context {
-            Some("orbstack") => "OrbStack".into(),
-            Some("desktop-linux") => "Docker Desktop".into(),
+    /// Its context outlives an app that was thrown away.
+    fn app(&self, name: &str, file: &str, context: &str) -> Option<String> {
+        let there = [self.mac.at("/Applications"), PathBuf::from(&self.mac.home).join("Applications")].iter().any(|d| d.join(format!("{file}.app")).exists());
+        let listens = || self.host(context).and_then(|h| Some(std::path::Path::new(h.strip_prefix("unix://")?).exists()));
+        (there || listens() == Some(true)).then(|| name.into())
+    }
+
+    /// Whom the docker command talks to with this context, in words. None if nobody would answer.
+    pub fn whom(&self, context: Option<&str>) -> Option<String> {
+        Some(match context {
+            Some("orbstack") => self.app("OrbStack", "OrbStack", "orbstack")?,
+            Some("desktop-linux") => self.app("Docker Desktop", "Docker", "desktop-linux")?,
             None | Some("default") => {
                 let sock = self.mac.at("/var/run/docker.sock");
                 let to = std::fs::read_link(&sock).unwrap_or(sock.clone()).display().to_string();
                 match to {
-                    _ if !sock.exists() => "nothing: no engine listens at /var/run/docker.sock".into(),
+                    _ if !sock.exists() => return None,
                     t if t.contains("/.orbstack/") => "OrbStack".into(),
                     t if t.contains("/.docker/") => "Docker Desktop".into(),
                     t => t,
                 }
             }
-            Some(name) => match self.context(name) {
-                Some(c) => c["Metadata"]["Description"].as_str().filter(|d| !d.is_empty() && d.len() < 30).unwrap_or(name).into(),
-                None => format!("nothing: its context {name} is gone"),
-            },
-        }
+            Some(name) => self.context(name)?["Metadata"]["Description"].as_str().filter(|d| !d.is_empty() && d.len() < 30).unwrap_or(name).into(),
+        })
     }
 }
 
@@ -237,12 +241,13 @@ mod tests {
         std::fs::write(mac.at("/home/.zshenv"), "export DOCKER_HOST=tcp://1.2.3.4\n").unwrap();
         let d = Docker::new(&mac);
         assert_eq!((d.overruled, d.current()), (Some("DOCKER_HOST"), Ok(None)));
-        assert!(d.whom(None).starts_with("nothing"));
+        assert_eq!(d.whom(None), None);
         std::fs::create_dir_all(d.context_file("colima").parent().unwrap()).unwrap();
         std::fs::write(d.context_file("colima"), Docker::context_text("colima", "", "unix:///c")).unwrap();
-        assert_eq!((d.whom(Some("colima")).as_str(), d.host("colima").as_deref()), ("colima", Some("unix:///c")));
-        assert_eq!(d.whom(Some("orbstack")), "OrbStack");
-        assert!(d.whom(Some("gone")).contains("gone"));
+        assert_eq!((d.whom(Some("colima")).as_deref(), d.host("colima").as_deref()), (Some("colima"), Some("unix:///c")));
+        assert_eq!((d.whom(Some("orbstack")), d.whom(Some("gone"))), (None, None));
+        std::fs::create_dir_all(mac.at("/Applications/OrbStack.app")).unwrap();
+        assert_eq!(d.whom(Some("orbstack")).as_deref(), Some("OrbStack"));
         std::fs::write(d.config_file(), "{ half").unwrap();
         assert!(d.set_current(Some("firdock")).unwrap_err().contains("isn't valid JSON"));
         assert_eq!(std::fs::read_to_string(d.config_file()).unwrap(), "{ half");

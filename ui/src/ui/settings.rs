@@ -44,11 +44,15 @@ pub(super) struct State {
     /// The VM's processors in use, as of the last two looks.
     cpu: Option<f32>,
     looking: bool,
+    /// The window is in front, so somebody may be looking.
+    pub active: bool,
     question: Option<Question>,
     /// What's going on that keeps everything else on the page waiting.
     working: Option<&'static str>,
     mistake: Option<Mistake>,
     applied: bool,
+    /// The keyboard while a question is asked.
+    focus: FocusHandle,
     word: Entity<TextInput>,
     editor: Entity<CodeField>,
 }
@@ -76,10 +80,12 @@ impl State {
             moving: None,
             cpu: None,
             looking: false,
+            active: true,
             question: None,
             working: None,
             mistake: None,
             applied: false,
+            focus: cx.focus_handle(),
             word,
             editor,
         }
@@ -93,6 +99,14 @@ impl Root {
         self.load_config(cx);
         self.look_at_use(cx);
         cx.notify();
+    }
+
+    /// Someone comes back from a terminal or from System Settings, where they may have changed something.
+    pub(super) fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup.active = window.is_window_active();
+        if self.setup.active && self.section == Section::Settings && self.setup.working.is_none() {
+            self.open_settings(cx);
+        }
     }
 
     /// Finds out how these steps are, in the background.
@@ -213,7 +227,7 @@ impl Root {
                         t.setup.cpu = used;
                         cx.notify();
                     }
-                    t.setup.looking = t.section == Section::Settings && t.setup.page == Page::Resources;
+                    t.setup.looking = t.setup.active && t.section == Section::Settings && t.setup.page == Page::Resources;
                     t.setup.looking
                 });
                 if !go_on.unwrap_or(false) {
@@ -528,7 +542,7 @@ impl Root {
         let busy = self.setup.working;
         let row = |title: &str, says: String, id: &'static str, label: &str, q: Question, working: &'static str, cx: &mut Context<Self>| {
             let doing = busy == Some(working);
-            setting_row(title, vec![Line::Says(if doing { "One moment…".into() } else { says })], button(id, label, false).when(busy.is_some(), |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| if t.setup.working.is_none() { t.ask_or_do(q, cx) }))).into_any_element()
+            setting_row(title, vec![Line::Says(if doing { "One moment…".into() } else { says })], button(id, label, false).when(q == Question::Reset, |b| b.text_color(red())).when(busy.is_some(), |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| if t.setup.working.is_none() { t.ask_or_do(q, cx) }))).into_any_element()
         };
         let all = vec![
             row("Settings", "Puts everything under Resources and Updates back to how it was on the first day.".into(), "reset-settings", "Use defaults", Question::Defaults, "defaults", cx),
@@ -642,9 +656,15 @@ impl Root {
         };
         let typed = self.setup.word.read(cx).value.trim().eq_ignore_ascii_case(RESET_WORD);
         let ready = q != Question::Reset || typed;
-        let word = self.setup.word.clone();
+        let (word, focus) = (self.setup.word.clone(), self.setup.focus.clone());
+        let writing = word.read(cx).focus.clone();
+        if q == Question::Reset && !focus.contains_focused(window, cx) {
+            window.focus(&writing);
+        }
+        keep_keyboard(&focus, window, cx);
         Some(
             overlay()
+                .track_focus(&focus)
                 .child(
                     modal_card(420.)
                         .child(div().text_color(text()).child(title))
@@ -669,12 +689,12 @@ impl Root {
                                 }))),
                         ),
                 )
-                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                     "escape" => {
                         t.setup.question = None;
                         cx.notify();
                     }
-                    "enter" if ready => t.do_it(q, cx),
+                    "enter" if ready && (focus.is_focused(window) || writing.is_focused(window)) => t.do_it(q, cx),
                     _ => {}
                 }))
                 .into_any_element(),
@@ -700,6 +720,48 @@ fn setup_word(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn asked(q: Question, f: impl FnOnce(&Entity<Root>, &mut VisualTestContext)) {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        root.update(cx, |r, cx| {
+            (r.section, r.setup.page) = (Section::Settings, Page::Reset);
+            r.setup.question = Some(q);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        f(&root, cx);
+    }
+
+    #[::core::prelude::v1::test]
+    fn everything_is_deleted_only_after_the_word() {
+        asked(Question::Reset, |root, cx| {
+            let open = |cx: &mut VisualTestContext| root.read_with(cx, |r, _| r.setup.question.is_some());
+            cx.simulate_keystrokes("enter");
+            assert!(open(cx), "Return alone does nothing");
+            cx.simulate_input("delet");
+            cx.simulate_keystrokes("enter");
+            assert!(open(cx), "nor does half the word");
+            cx.simulate_input("e");
+            cx.simulate_keystrokes("enter");
+            assert!(!open(cx) && root.read_with(cx, |r, _| r.setup.working == Some("reset")));
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_question_can_be_left() {
+        asked(Question::Undo, |root, cx| {
+            // On the button to cancel, Return means just that.
+            cx.simulate_keystrokes("tab enter");
+            cx.run_until_parked();
+            assert!(root.read_with(cx, |r, _| r.setup.question.is_none() && r.setup.working.is_none()));
+        });
+        asked(Question::Undo, |root, cx| {
+            cx.simulate_keystrokes("escape");
+            assert!(root.read_with(cx, |r, _| r.setup.question.is_none() && r.setup.working.is_none()));
+        });
+    }
 
     #[::core::prelude::v1::test]
     fn times_are_short() {
