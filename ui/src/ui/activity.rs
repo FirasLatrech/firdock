@@ -118,29 +118,23 @@ fn trace(line: Option<&Line>, now: Duration, column: Column, top: f32) -> Vec<Ve
     runs
 }
 
+/// A step for each measurement over a light area. It's made of rectangles, because GPUI's own paths take some
+/// 70 MB for textures, and keep them for as long as the window is open.
 fn paint(runs: &[Vec<(f32, f32)>], b: Bounds<Pixels>, window: &mut Window) {
     let hue = Hsla::from(accent());
-    let place = |p: (f32, f32)| spot(p, b);
+    let (thick, usual) = (px(1.5), b.size.width * (usage::EVERY.as_secs_f32() / usage::SPAN.as_secs_f32()));
     for run in runs {
-        let (Some(first), Some(end)) = (run.first(), run.last()) else { continue };
-        // One point alone still shows.
-        let start = (first.0 - if run.len() == 1 { 0.02 } else { 0. }, first.1);
-        let mut area = PathBuilder::fill();
-        let mut line = PathBuilder::stroke(px(1.5));
-        area.move_to(point(place(start).x, b.bottom()));
-        area.line_to(place(start));
-        line.move_to(place(start));
+        let mut before: Option<Point<Pixels>> = None;
         for p in run {
-            area.line_to(place(*p));
-            line.line_to(place(*p));
-        }
-        area.line_to(point(place(*end).x, b.bottom()));
-        area.close();
-        if let Ok(p) = area.build() {
-            window.paint_path(p, hue.opacity(0.16));
-        }
-        if let Ok(p) = line.build() {
-            window.paint_path(p, hue);
+            let at = spot(*p, b);
+            let from = before.map_or(at.x - usual, |b| b.x).max(b.left());
+            window.paint_quad(fill(Bounds::new(point(from, at.y), size(at.x - from, b.bottom() - at.y)), hue.opacity(0.16)));
+            window.paint_quad(fill(Bounds::new(point(from, at.y - thick / 2.), size(at.x - from, thick)), hue));
+            if let Some(last) = before {
+                let (top, low) = (last.y.min(at.y), last.y.max(at.y));
+                window.paint_quad(fill(Bounds::new(point(from - thick / 2., top - thick / 2.), size(thick, low - top + thick)), hue));
+            }
+            before = Some(at);
         }
     }
 }
