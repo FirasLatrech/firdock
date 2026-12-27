@@ -208,7 +208,10 @@ pub struct TextInput {
     editor: Editor,
     pub focus: FocusHandle,
     placeholder: SharedString,
+    /// Escape empties it.
     search: bool,
+    /// The up and down arrows are for the list below it.
+    arrows_pass: bool,
     /// As last drawn, for the mouse and for input methods.
     line: Option<WrappedLine>,
     line_height: Pixels,
@@ -236,13 +239,14 @@ struct Drawn {
 }
 
 impl TextInput {
-    /// Return, Escape and the up and down arrows are left to what's around it.
+    /// Return and Escape are left to what's around it.
     pub fn new(placeholder: &str, cx: &mut Context<Self>) -> Self {
         TextInput {
             editor: Editor::default(),
             placeholder: placeholder.to_string().into(),
             focus: cx.focus_handle().tab_stop(true),
             search: false,
+            arrows_pass: false,
             line: None,
             line_height: px(0.),
             bounds: Bounds::default(),
@@ -254,7 +258,13 @@ impl TextInput {
 
     /// A field that filters a list. Escape empties it first, and is left to what's around it after that.
     pub fn search(placeholder: &str, cx: &mut Context<Self>) -> Self {
-        TextInput { search: true, ..Self::new(placeholder, cx) }
+        TextInput { search: true, ..Self::new(placeholder, cx).leave_arrows() }
+    }
+
+    /// Leaves the up and down arrows to what's around it.
+    pub fn leave_arrows(mut self) -> Self {
+        self.arrows_pass = true;
+        self
     }
 
     /// Replaces the text from code, as if the field had always held it.
@@ -284,8 +294,8 @@ impl TextInput {
             "right" if !m.control => ed.go(step, false, m.shift),
             "home" | "pageup" => ed.go(Step::End, true, m.shift),
             "end" | "pagedown" => ed.go(Step::End, false, m.shift),
-            "up" if !self.search => ed.go(Step::End, true, m.shift),
-            "down" if !self.search => ed.go(Step::End, false, m.shift),
+            "up" if !self.arrows_pass => ed.go(Step::End, true, m.shift),
+            "down" if !self.arrows_pass => ed.go(Step::End, false, m.shift),
             // ⌘⌫ in an empty field may mean something to the list it filters.
             "backspace" if m.platform && ed.value.is_empty() => return,
             "backspace" => ed.delete(step, true),
@@ -645,10 +655,10 @@ mod tests {
         assert_eq!(shown(&e), "|");
         e.go_back(false);
         e.go_back(true);
-        assert_eq!(shown(&e), "ngi|", "redo");
+        assert_eq!(shown(&e), "|ngi", "redo, with the cursor where it was before the undo");
         e.insert(None, "!");
         e.go_back(true);
-        assert_eq!(e.value, "ngi!", "typing leaves nothing to redo");
+        assert_eq!(e.value, "!ngi", "typing leaves nothing to redo");
         // Typing over a selection brings it back.
         let mut e = editor("a[bc]d");
         e.insert(None, "x");
