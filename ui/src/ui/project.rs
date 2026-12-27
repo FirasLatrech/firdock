@@ -226,10 +226,16 @@ impl Root {
         newer
     }
 
-    /// Whether the name a container's image goes by leads to another image now.
+    /// Whether the name a container was made with leads to another image now. Docker's list shows such a container
+    /// with its image's ID in place of the name, which only its details still have.
     pub(super) fn has_newer_image(&self, c: &Container) -> bool {
-        let tag = crate::pull::Reference::parse(&c.image).map(|r| r.name()).unwrap_or_default();
-        self.images.iter().any(|i| i.id != c.image_id && i.tags.contains(&tag))
+        if !c.image.starts_with("sha256:") {
+            return false;
+        }
+        match self.made_from(&c.id).and_then(|name| crate::pull::Reference::parse(&name).ok()) {
+            Some(r) => self.images.iter().any(|i| i.id != c.image_id && i.tags.contains(&r.name())),
+            None => c.project.is_some(),
+        }
     }
 
     /// The page of a project: its logs as one, or its services, volumes and files.

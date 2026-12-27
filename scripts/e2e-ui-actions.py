@@ -53,8 +53,10 @@ class Window(App):
         if not self.until(text, seconds):
             sys.exit(f"'{text}' didn't show up within {seconds} s. On the screen: {[t[0] for t in self.texts()]}")
 
-    def click(self, text, beside=None, last=False, verb="click"):
+    def click(self, text, beside=None, last=False, verb="click", exact=False):
         """Clicks a text. An icon is a text in brackets, and `beside` picks the one in the same row as another text."""
+        if exact and not self.until(lambda: any(t[0] == text for t in self.texts())):
+            sys.exit(f"'{text}' isn't on the screen: {[t[0] for t in self.texts()]}")
         self.need(text)
         all_ = self.texts()
         hits = [t for t in all_ if t[0] == text] or [t for t in all_ if text in t[0]]
@@ -242,10 +244,15 @@ def compose(app, tmp):
     folder = tmp / "t-shop"
     folder.mkdir()
     port = free_port()
-    (folder / "compose.yaml").write_text(
+    # A volume without a name, and someone's own that the project uses under its name. Compose's `down --volumes`
+    # deletes the first, before version 5 the second too, and says so only afterwards.
+    docker("volume", "create", "t-mine")
+    text = (
         f"services:\n  web:\n    image: nginx:alpine\n    ports: ['{port}:80']\n  worker:\n    image: {SMALL}\n"
-        "    command: ['sh', '-c', 'trap exit TERM; while true; do echo tick; sleep 1 & wait; done']\n    volumes: ['data:/data']\nvolumes:\n  data:\n"
+        "    command: ['sh', '-c', 'trap exit TERM; while true; do echo tick; sleep 1 & wait; done']\n    volumes: ['data:/data', 'mine:/mine', '/unnamed']\n"
+        "volumes:\n  data:\n  mine:\n    name: t-mine\n"
     )
+    (folder / "compose.yaml").write_text(text)
     bad = tmp / "bad.yaml"
     bad.write_text("services:\n  a:\n    imag: x\n")
     app.section("Containers")
@@ -271,8 +278,13 @@ def compose(app, tmp):
     app.shot("project-logs")
     app.click("[Stop all]", beside="t-shop")
     check("it stops", app.until(lambda: not docker("ps", "-q", "--filter", "label=com.docker.compose.project=t-shop"), 30))
-    app.click("Start")
-    check("and starts again", app.until(up, 30))
+    # The file has changed meanwhile. Starting may not make the containers again, which would delete these ones.
+    ids = lambda: set(docker("ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=t-shop").split())
+    was = ids()
+    (folder / "compose.yaml").write_text(text.replace("    ports:", "    environment: {NEW: '1'}\n    ports:"))
+    app.until("0 of 2 running")
+    app.click("Start", exact=True)
+    check("and starts again, with the same containers", app.until(up, 30) and ids() == was, (names("containers"), ids() == was))
 
     app.click("[More]")
     app.shot("project-menu")
@@ -296,9 +308,16 @@ def compose(app, tmp):
     app.click("Take down…")
     app.click("Delete its volume too")
     check("deleting its data is a choice of its own", app.until("Their data can't be brought back."))
+    shown = {t[0].split(" (")[0] for t in app.texts() if t[0].startswith("t-shop_")}
     app.shot("project-ask-down-volumes")
+    before = set(names("volumes"))
     app.click("Take down and delete data")
-    check("then the volume goes too", app.until(lambda: gone() and "t-shop_data" not in names("volumes"), 40), names("volumes"))
+    app.until(lambda: gone() and "t-shop_data" not in names("volumes"), 40)
+    time.sleep(1)
+    lost = before - set(names("volumes"))
+    check("then exactly the volumes that were named are deleted", lost == shown == {"t-shop_data"}, (lost, shown))
+    check("and not someone's own, nor one without a name", "t-mine" in names("volumes") and any(len(v) == 64 for v in names("volumes")), names("volumes"))
+    docker("volume", "rm", "t-mine")
 
 
 def container(app):
@@ -331,10 +350,10 @@ def container(app):
     app.until("Copied the docker run command")
     command = app.copied()
     text = command.replace("\\\n", " ").replace("t-old", "t-same").replace("docker run -d", "docker create")
-    subprocess.run(text, shell=True, capture_output=True)
+    made = subprocess.run(text, shell=True, capture_output=True, text=True)
     a, b = inspect("t-old"), inspect("t-same")
     alike = b and all(a["Config"][k] == b["Config"][k] for k in ("Env", "Cmd", "Labels", "Healthcheck", "Image")) and a["HostConfig"]["Binds"] == b["HostConfig"]["Binds"]
-    check("copied as docker run, it makes the same container", bool(alike), command)
+    check("copied as docker run, it makes the same container", bool(alike), [(a["Config"][k], b.get("Config", {}).get(k)) for k in ("Env", "Cmd", "Labels", "Healthcheck", "Image")] + [made.stderr])
     docker("rm", "t-same")
 
     app.click("[More]")
@@ -376,7 +395,8 @@ def container(app):
     docker("run", "-d", "--name", "t-new", "--label", "team=blue", "-e", "KEEP=me", "-v", "t-keep:/data", "-v", "/anon", SMALL, "sleep", "100000")
     docker("exec", "t-new", "sh", "-c", "echo here > /anon/f")
     was = inspect("t-new")
-    app.until("t-new")
+    # The one before had the same name, so its row looks the same until the list is fresh.
+    time.sleep(1.5)
     app.click("t-new")
     app.until("Running")
     app.click("[More]")
@@ -392,6 +412,9 @@ def container(app):
     docker("tag", "nginx:alpine", "t-app:1")
     docker("run", "-d", "--name", "t-back", "t-app:1", "nginx", "-g", "daemon off;")
 
+    # A new row moves the others down.
+    app.until("t-back")
+    time.sleep(0.5)
     app.click("t-stubborn")
     app.click("[Stop]", beside="t-stubborn")
     check("a container that won't stop is noticed", app.until("isn't stopping", 8))
@@ -552,8 +575,12 @@ def clean(app, tmp):
     promised = next(t[0] for t in app.texts() if t[0].startswith("Frees about"))
     app.click("Clean up…")
     app.need("Delete this and free")
-    listed = {t[0] for t in app.texts()}
-    check("what goes is named", "t-done" in listed and "The build cache" in listed and "t-kept" not in listed)
+    # What's written after the question's title is in it. What comes before lies behind it.
+    asked = [t[0] for t in app.texts()]
+    asked = asked[next(i for i, t in enumerate(asked) if t.startswith("Delete this and free")) :]
+    check("what goes is named", "t-done" in asked and "The build cache" in asked and "t-kept" not in asked, asked)
+    there = lambda: {k: set(docker(*a).split()) for k, a in {"containers": ["ps", "-a", "--format", "{{.Names}}"], "images": ["images", "-aq"], "volumes": ["volume", "ls", "-q"]}.items()}
+    had = there()
     app.shot("clean-ask")
     full = disk()
     app.click("Delete", last=True)
@@ -563,19 +590,27 @@ def clean(app, tmp):
     app.shot("clean-done")
     words = next((t[0] for t in app.texts() if "Your Mac got" in t[0]), "")
     check("the Mac gets the space back", said and back > 60_000_000, (words, back))
-    near = lambda text, n: abs(megabytes(text) - n / 1e6) <= max(12, n / 1e6 * 0.15)
-    check("as much as it says, and about as much as it promised", near(words, back) and near(promised, back), (promised, words, back))
+    check("as much as it says", abs(megabytes(words) - back / 1e6) <= 12, (words, back))
+    # Docker's figures leave out what still waits to be collected, so it can only promise about as much.
+    check("and about as much as it promised", abs(megabytes(promised) - back / 1e6) <= back / 1e6 * 0.25, (promised, back))
     after = {k: set(names(k)) for k in before}
-    check("only what was named is gone", before["containers"] - after["containers"] == {"t-done"} and before["volumes"] == after["volumes"] and before["images"] - after["images"] <= {"<none>:<none>"}, (before, after))
+    has = there()
+    gone = {k: had[k] - has[k] for k in had}
+    named = set(asked)
+    check("exactly what was named is gone, and nothing else", gone["containers"] == {"t-done"} and not gone["volumes"] and gone["images"] <= named and before["images"] - after["images"] <= {"<none>:<none>"}, (gone, asked))
     check("the build cache is empty", "0B" in docker("system", "df", "--format", "{{.Type}} {{.Size}}").split("Build Cache")[1])
 
+    app.do("size 1600 1000")
     app.click("Volumes nobody uses")
     app.click("t-data")
     app.click("Clean up…")
     check("deleting data says so", app.until("Data in volumes can't be brought back."))
     app.shot("clean-ask-volume")
+    had = there()
     app.click("Delete", last=True)
-    check("a volume goes when it's picked", app.until(lambda: "t-data" not in names("volumes"), 20))
+    app.until(lambda: "t-data" not in names("volumes"), 20)
+    has = there()
+    check("only the volume that was picked goes", {k: had[k] - has[k] for k in had} == {"containers": set(), "images": set(), "volumes": {"t-data"}}, (had, has))
 
 
 def megabytes(text):
@@ -617,9 +652,9 @@ def main():
         sys.exit("That engine has containers. This script deletes things, so it only takes an engine without any.")
     if not docker("version", "--format", "{{.Server.Version}}"):
         sys.exit(f"Docker doesn't answer at {HOME}/run/docker.sock. Start it with: FIRDOCK_HOME={HOME} firdock start")
+    # Pulled even if they're there: a run that was broken off may have given their names to other images.
     for i in (SMALL, "nginx:alpine", "postgres:16-alpine"):
-        if i not in names("images"):
-            docker("pull", "-q", i)
+        docker("pull", "-q", i)
 
     binary = HERE.parent / "ui/target/debug/Firdock"
     log = open(tmp / "app.log", "w")

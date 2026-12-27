@@ -50,6 +50,12 @@ impl Root {
         self.containers.iter().find(|c| c.id == id)
     }
 
+    /// The name of the image a container was made from, if its details are known.
+    pub(super) fn made_from(&self, id: &str) -> Option<String> {
+        let d = self.actions.details.as_ref().filter(|d| d.id == id)?;
+        d.inspect.as_ref()?["Config"]["Image"].as_str().map(String::from)
+    }
+
     /// Asks Docker about the container on screen, if that isn't known yet or has changed since.
     fn sync_details(&mut self, c: &Container, cx: &mut Context<Self>) {
         let status = (c.state.clone(), c.name.clone());
