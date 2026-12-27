@@ -120,13 +120,13 @@ pub fn check_subnet(subnet: &str) -> Option<&'static str> {
 pub fn create(name: &str, subnet: &str, internal: bool) -> Result<String, String> {
     let config = if subnet.is_empty() { json!([]) } else { json!([{"Subnet": subnet}]) };
     let body = json!({"Name": name, "Driver": "bridge", "Attachable": true, "Internal": internal, "IPAM": {"Driver": "default", "Config": config}});
-    let answer = data::docker_send("POST", "/networks/create", &body.to_string()).map_err(|e| explain(&e))?;
+    let answer = data::docker_send("POST", "/networks/create", &body.to_string())?;
     let v: Value = serde_json::from_slice(&answer).unwrap_or_default();
     Ok(v["Id"].as_str().unwrap_or("").to_string())
 }
 
 pub fn delete(id: &str) -> Result<(), String> {
-    data::docker("DELETE", &format!("/networks/{id}")).map(|_| ()).map_err(|e| explain(&e))
+    data::docker("DELETE", &format!("/networks/{id}")).map(|_| ())
 }
 
 /// Connects a container. Others then find it by its service's name too, as if Compose had done it.
@@ -135,29 +135,11 @@ pub fn connect(network: &str, container: &str, service: Option<&str>) -> Result<
     if let Some(s) = service {
         body["EndpointConfig"] = json!({"Aliases": [s]});
     }
-    data::docker_send("POST", &format!("/networks/{network}/connect"), &body.to_string()).map(|_| ()).map_err(|e| explain(&e))
+    data::docker_send("POST", &format!("/networks/{network}/connect"), &body.to_string()).map(|_| ())
 }
 
 pub fn disconnect(network: &str, container: &str) -> Result<(), String> {
-    data::docker_send("POST", &format!("/networks/{network}/disconnect"), &json!({"Container": container}).to_string()).map(|_| ()).map_err(|e| explain(&e))
-}
-
-// Docker's words for what people can run into, with what to do about it.
-fn explain(e: &str) -> String {
-    let e2 = e.to_lowercase();
-    if e2.contains("fully subnetted") || e2.contains("non-overlapping") {
-        "Docker has no free subnet left. Enter one yourself, like 10.50.0.0/24, or delete networks you don't need.".into()
-    } else if e2.contains("overlaps") {
-        "Another network already uses these addresses. Enter a different subnet.".into()
-    } else if e2.contains("active endpoints") {
-        "Containers are still connected to it. Disconnect them first.".into()
-    } else if e2.contains("already exists in network") {
-        "It's on this network already.".into()
-    } else if e2.contains("sharing network namespace") || e2.contains("private (none) mode") {
-        "This container uses the VM's or another container's network, so it can't join others.".into()
-    } else {
-        e.to_string()
-    }
+    data::docker_send("POST", &format!("/networks/{network}/disconnect"), &json!({"Container": container}).to_string()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -204,13 +186,5 @@ mod tests {
         for bad in ["10.50.0.0", "10.50.0/24", "10.50.0.1/24", "10.0.0.0/30", "10.0.0.0/99", "::1/64", "x/24"] {
             assert!(check_subnet(bad).is_some(), "{bad}");
         }
-    }
-
-    #[test]
-    fn errors_say_what_to_do() {
-        assert!(explain("invalid pool request: Pool overlaps with other one on this address space").contains("different subnet"));
-        assert!(explain("all predefined address pools have been fully subnetted").contains("10.50.0.0/24"));
-        assert!(explain("error while removing network: network x has active endpoints (name:\"web\" id:\"1\")").contains("Disconnect them first"));
-        assert_eq!(explain("something else"), "something else");
     }
 }

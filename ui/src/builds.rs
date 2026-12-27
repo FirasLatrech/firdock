@@ -1,6 +1,7 @@
 //! The builds that BuildKit remembers and the ones it's working on, with their steps, their output and what
 //! went wrong. All of it comes over Docker's socket, so no plugin has to be there.
 use crate::grpc::{self, fields, Field, Tied};
+use crate::lines::{self, About, Ansi, Level, Lines};
 use crate::{data, logs};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -10,9 +11,9 @@ const HISTORY: &str = "/moby.buildkit.v1.Control/ListenBuildHistory";
 const STATUS: &str = "/moby.buildkit.v1.Control/Status";
 const FORGET: &str = "/moby.buildkit.v1.Control/UpdateBuildHistory";
 const READ: &str = "/containerd.services.content.v1.Content/Read";
-/// Lines kept of a build's output. Older ones make room in chunks, so it rarely happens.
-const KEEP: usize = 20_000;
-const DROP: usize = 4_000;
+/// What's kept of a build's output. Older lines make room.
+pub const KEEP: usize = 50_000;
+pub const KEEP_BYTES: usize = 16_000_000;
 const CANCELED: u64 = 1;
 
 /// Seconds since 1970.
@@ -84,6 +85,11 @@ impl Build {
             (None, None) => State::Running,
             (None, Some(_)) => State::Done,
         }
+    }
+
+    /// What BuildKit said when it failed.
+    pub fn raw_error(&self) -> Option<&str> {
+        self.error.as_ref().map(|e| e.1.as_str())
     }
 
     pub fn took(&self) -> f64 {
@@ -225,15 +231,7 @@ pub fn awake() -> bool {
     data::overview().is_some_and(|o| !o.asleep && o.docker)
 }
 
-/// A line of output.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Line {
-    /// Which of the steps wrote it.
-    pub step: usize,
-    pub text: String,
-}
-
-#[derive(Clone, Default, PartialEq, Debug)]
+#[derive(Clone, Default)]
 pub struct Step {
     id: String,
     /// The steps it needs.
@@ -243,8 +241,11 @@ pub struct Step {
     /// Each time it was worked on.
     spans: Vec<(Time, Option<Time>)>,
     pub error: Option<String>,
-    /// Its last line in the output, while that isn't finished.
-    open: Option<usize>,
+    /// How many lines of the output are its own.
+    pub lines: usize,
+    /// The beginning of a line it hasn't finished yet, and the colours it writes in.
+    begun: String,
+    ansi: Ansi,
     /// What's being moved, like the layers of an image: how much of how much.
     moved: HashMap<String, (u64, u64)>,
 }
@@ -296,14 +297,13 @@ impl Step {
 }
 
 /// The steps of one build, put together from what BuildKit says about them.
-#[derive(Clone, Default, PartialEq, Debug)]
+#[derive(Default)]
 pub struct Steps {
     /// In the order BuildKit first spoke of them.
     pub list: Vec<Step>,
-    /// What they wrote, in the order it was written.
-    pub output: Vec<Line>,
-    /// How many lines had to make room.
-    pub dropped: usize,
+    /// What they wrote, in the order it was written, and which of them did.
+    pub output: Lines,
+    writers: Vec<usize>,
     pub warnings: Vec<Warning>,
 }
 
@@ -323,29 +323,24 @@ impl Steps {
     }
 
     /// Takes a piece of a step's output, which can begin and end anywhere in a line.
-    fn write(&mut self, step: usize, piece: &str) {
-        let mut parts = piece.split_inclusive('\n').peekable();
-        while let Some(part) = parts.next() {
-            let whole = part.ends_with('\n');
-            let part = part.trim_end_matches('\n').trim_end_matches(if whole { "\r" } else { "" });
-            let at = self.list[step].open.unwrap_or(self.output.len());
-            if at == self.output.len() {
-                self.output.push(Line { step, text: String::new() });
-            }
-            let line = &mut self.output[at].text;
-            line.push_str(part);
-            // A progress bar writes over itself.
-            if let Some(cut) = line.trim_end_matches('\r').rfind('\r') {
-                line.drain(..=cut);
-            }
-            self.list[step].open = (!whole).then_some(at);
+    fn write(&mut self, step: usize, piece: &str, nanos: i64, stderr: bool) {
+        let whole = std::mem::take(&mut self.list[step].begun) + piece;
+        let (done, rest) = whole.rsplit_once('\n').map_or((None, whole.as_str()), |(d, r)| (Some(d), r));
+        self.list[step].begun = rest.to_string();
+        for raw in done.into_iter().flat_map(|d| d.split('\n')) {
+            self.write_line(step, raw, nanos, stderr);
         }
-        if self.output.len() > KEEP {
-            self.output.drain(..DROP);
-            self.dropped += DROP;
-            for s in &mut self.list {
-                s.open = s.open.and_then(|at| at.checked_sub(DROP));
-            }
+    }
+
+    fn write_line(&mut self, step: usize, raw: &str, nanos: i64, stderr: bool) {
+        let (mut text, mut spans) = (String::new(), Vec::new());
+        self.list[step].ansi.read(raw, &mut text, &mut spans);
+        let level = lines::level(&text);
+        self.output.push(&text, &spans, About { nanos, source: step.min(u8::MAX as usize) as u8, stderr, level: level.unwrap_or(Level::Plain), says: level.is_some() });
+        self.writers.push(step);
+        self.list[step].lines += 1;
+        for gone in self.writers.drain(..self.output.trim(KEEP, KEEP_BYTES)) {
+            self.list[gone].lines -= 1;
         }
     }
 
@@ -385,7 +380,8 @@ impl Steps {
                 }
                 3 => {
                     let at = self.index(field(v, 1).text());
-                    self.write(at, &data::strip_colors(&field(v, 4).text()));
+                    let when = field(v, 2);
+                    self.write(at, &field(v, 4).text(), (number(when, 1) * 1_000_000_000 + number(when, 2)) as i64, number(v, 3) == 2);
                 }
                 4 => {
                     let line = field(field(field(v, 7), 1), 1).number();
@@ -395,6 +391,13 @@ impl Steps {
                     }
                 }
                 _ => {}
+            }
+        }
+        // Whoever has ended doesn't finish its line any more.
+        for at in 0..self.list.len() {
+            if self.list[at].ended().is_some() && !self.list[at].begun.is_empty() {
+                let last = std::mem::take(&mut self.list[at].begun);
+                self.write_line(at, &last, 0, false);
             }
         }
     }
@@ -420,12 +423,36 @@ impl Steps {
 
     /// What one of them wrote.
     pub fn output_of(&self, step: usize) -> impl Iterator<Item = &str> {
-        self.output.iter().filter(move |l| l.step == step).map(|l| l.text.as_str())
+        self.writers.iter().enumerate().filter(move |(_, w)| **w == step).map(|(i, _)| self.output.line(i).text)
+    }
+
+    /// The output from a line on, counted from the very first one.
+    pub fn output_from(&self, line: u64) -> Lines {
+        let mut out = Lines::default();
+        for i in line.saturating_sub(self.output.dropped) as usize..self.output.len() {
+            let l = self.output.line(i);
+            out.push(l.text, l.spans, l.about);
+        }
+        out
+    }
+
+    /// The whole output, with the name of each step above what it wrote.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (i, step) in self.writers.iter().enumerate() {
+            if i == 0 || self.writers[i - 1] != *step {
+                let (tag, what) = self.list[*step].name();
+                out += &format!("{}[{tag}] {what}\n", if i > 0 { "\n" } else { "" });
+            }
+            out += self.output.line(i).text;
+            out.push('\n');
+        }
+        out
     }
 }
 
 /// Follows a build's steps until it ends or the cord is pulled. A finished one is told in full, at once.
-pub fn steps(id: &str, cord: &Tied, all: &std::sync::Mutex<Steps>, mut changed: impl FnMut() -> bool) -> Result<(), Trouble> {
+pub fn follow_steps(id: &str, cord: &Tied, all: &std::sync::Mutex<Steps>, mut changed: impl FnMut() -> bool) -> Result<(), Trouble> {
     grpc::call(&data::docker_socket(), STATUS, &grpc::text(1, id), cord, |m| {
         all.lock().unwrap().add(m);
         changed()
@@ -601,7 +628,8 @@ mod tests {
     fn the_history_as_buildkit_sends_it() {
         let all = history();
         assert_eq!(all.iter().map(|b| (b.name(), b.state(), b.steps, b.cached)).collect::<Vec<_>>(), [
-            ("Build".to_string(), State::Done, 17, 0),
+            // Its note is only on the Mac that built it.
+            (all[0].name(), State::Done, 17, 0),
             ("uia-one".to_string(), State::Done, 10, 1),
             ("uia-two".to_string(), State::Failed, 6, 1),
             ("uia-one".to_string(), State::Done, 10, 4),
@@ -639,20 +667,26 @@ mod tests {
 
     #[test]
     fn output_comes_in_pieces() {
-        let mut s = Steps { list: vec![Step::default(); 2], ..Default::default() };
-        for piece in ["one\ntw", "o\n", "\n", "10%\r50%\r", "100%\r\nlast"] {
-            s.write(0, piece);
+        let ended = Step { spans: vec![(1., Some(2.))], ..Default::default() };
+        let mut s = Steps { list: vec![Step::default(), ended], ..Default::default() };
+        for piece in ["one\ntw", "o\n", "\n", "10%\r50%\r", "100%\r\n\x1b[31mlast"] {
+            s.write(0, piece, 5, false);
             // Another step writes at the same time.
-            s.write(1, ".");
+            s.write(1, ".", 0, true);
         }
-        assert_eq!(s.output_of(0).collect::<Vec<_>>(), ["one", "two", "", "100%", "last"]);
-        assert_eq!((s.output_of(1).collect::<Vec<_>>(), s.output[2].step), (vec!["....."], 1));
-        for i in 0..KEEP {
-            s.write(0, &format!("{i}\n"));
+        assert_eq!((s.output_of(0).collect::<Vec<_>>(), s.output_of(1).count()), (vec!["one", "two", "", "100%"], 0));
+        // The end of a step is the end of its last line. The other one isn't done yet.
+        s.add(&[]);
+        assert_eq!((s.output_of(1).collect::<Vec<_>>(), s.output_of(0).count()), (vec!["....."], 4));
+        s.write(0, "\n", 0, false);
+        assert_eq!((s.output.line(5).text, s.output.line(5).spans.len(), s.output.line(0).about.nanos), ("last", 1, 5));
+        assert_eq!((s.output_from(4).len(), s.output_from(4).line(0).about.source, s.output_from(9).len()), (2, 1, 0));
+        for i in 0..KEEP + 2000 {
+            s.write(0, &format!("{i}\n"), 0, false);
         }
-        s.write(1, "gone");
-        assert!(s.output.len() <= KEEP && s.dropped == DROP);
-        assert_eq!((s.output[s.output.len() - 2].text.clone(), s.output.last().unwrap().text.as_str()), (format!("{}", KEEP - 1), "gone"));
+        assert!(s.output.len() <= KEEP + 1000 && s.output.dropped > 0 && s.writers.len() == s.output.len());
+        assert_eq!((s.output_of(0).last(), s.list[1].lines, s.list[0].lines), (Some(format!("{}", KEEP + 1999).as_str()), 0, s.output.len()));
+        assert_eq!(s.output_from(s.output.dropped + s.output.len() as u64 - 1).line(0).text, format!("{}", KEEP + 1999));
     }
 
     #[test]

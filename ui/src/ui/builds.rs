@@ -3,7 +3,6 @@
 use super::*;
 use crate::builds::{self, fmt_clock, fmt_so_far, fmt_time, Build, News, Place, State, Step, Steps, Trouble};
 use crate::grpc::Cord;
-use crate::menu::{self, At, Item};
 use std::sync::{Arc, Mutex};
 
 /// Lines shown under a step. The log has all of them.
@@ -12,14 +11,8 @@ const PEEK: usize = 200;
 const AROUND: usize = 3;
 /// How often a running build is drawn at most.
 const REDRAW: Duration = Duration::from_millis(150);
-
-#[derive(Clone, Copy, PartialEq, Default)]
-enum Page {
-    #[default]
-    Steps,
-    Log,
-    Info,
-}
+/// Of the names beside the log.
+const TAG: u32 = 0x9a9aa5;
 
 #[derive(Default)]
 pub(super) struct Builds {
@@ -31,9 +24,8 @@ pub(super) struct Builds {
     /// The builds are followed for as long as this is held.
     cord: Option<Cord>,
     turn: u64,
-    selected: Option<String>,
+    pub(super) selected: Option<String>,
     open: Option<Open>,
-    page: Page,
     /// What the build cache takes, and how much of it can go.
     cache: Option<(u64, u64)>,
     clearing: bool,
@@ -51,8 +43,9 @@ struct Open {
     asked_place: bool,
     /// Steps that show what they wrote.
     unfolded: HashSet<usize>,
-    log: ListState,
-    log_dropped: usize,
+    log: Entity<Pane>,
+    /// The log shows everything before this line.
+    logged: u64,
 }
 
 fn look(state: State) -> (&'static str, Rgba, &'static str) {
@@ -70,8 +63,12 @@ fn badge(state: State, size: f32) -> Div {
 }
 
 impl Builds {
-    fn picked(&self) -> Option<&Build> {
-        self.list.iter().find(|b| Some(&b.id) == self.selected.as_ref())
+    pub(super) fn with(selected: Option<String>) -> Builds {
+        Builds { selected, ..Default::default() }
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<&Build> {
+        self.list.iter().find(|b| b.id == id)
     }
 
     fn put(&mut self, b: Build) {
@@ -86,6 +83,9 @@ impl Builds {
 impl Root {
     /// Nothing is followed while something else is on screen.
     pub(super) fn leave_builds(&mut self) {
+        if self.section == Section::Builds && self.engine == Engine::Running {
+            return;
+        }
         self.builds.cord = None;
         self.builds.open = None;
         if self.builds.trouble != Some(Trouble::Unsupported) {
@@ -175,7 +175,7 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn clear_build_cache(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn delete_build_cache(&mut self, cx: &mut Context<Self>) {
         self.builds.clearing = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -207,28 +207,39 @@ impl Root {
         .detach();
     }
 
-    fn ask_to_forget_build(&mut self, b: &Build, cx: &mut Context<Self>) {
-        self.confirm = Some(Confirm { title: format!("Delete the build of {}?", b.name()), body: "Its steps and its log are gone then. What it made stays.".into(), action: Action::DeleteBuild(b.id.clone()) });
-        cx.notify();
+    /// The one whose page is open.
+    pub(super) fn build(&self) -> Option<Build> {
+        self.builds.get(self.builds.selected.as_ref()?).cloned()
     }
 
-    /// Follows the steps of the selected build, or reads them if it's over.
-    fn open_build(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.builds.picked().map(|b| b.id.clone()) else {
-            self.builds.open = None;
-            return;
-        };
-        if self.builds.open.as_ref().is_some_and(|o| o.id == id) || self.builds.cord.is_none() {
+    pub(super) fn build_rows(&self) -> Vec<Row> {
+        let shown = |b: &&Build| self.matches(&b.name()) || b.images.iter().any(|i| self.matches(i)) || b.source().is_some_and(|s| self.matches(s));
+        self.builds.list.iter().filter(shown).map(|b| Row::Build(b.id.clone())).collect()
+    }
+
+    /// Follows the steps of a build, or reads them if it's over.
+    fn open_build(&mut self, id: &str, cx: &mut Context<Self>) {
+        // Passing by with an arrow key doesn't ask for every build on the way.
+        if self.builds.open.as_ref().is_some_and(|o| o.id == id) || self.builds.cord.is_none() || self.walking {
             return;
         }
+        let id = id.to_string();
+        let wrap = self.memory.wrap.unwrap_or(true);
+        let log = cx.new(|cx| {
+            let mut p = Pane::new(Gutter::Log, cx);
+            p.set_wrap(wrap, cx);
+            p.follow(cx);
+            p
+        });
+        cx.observe(&log, |_, _, cx| cx.notify()).detach();
         let cord = Cord::default();
         let tied = cord.tie();
         let steps = Arc::new(Mutex::new(Steps::default()));
-        self.builds.open = Some(Open { id: id.clone(), _cord: cord, steps: steps.clone(), done: None, place: None, asked_place: false, unfolded: HashSet::new(), log: ListState::new(0, ListAlignment::Bottom, px(400.)).glide(), log_dropped: 0 });
+        self.builds.open = Some(Open { id: id.clone(), _cord: cord, steps: steps.clone(), done: None, place: None, asked_place: false, unfolded: HashSet::new(), log, logged: 0 });
         let (tx, mut rx) = unbounded();
         let build = id.clone();
         std::thread::spawn(move || {
-            let r = builds::steps(&build, &tied, &steps, || tx.unbounded_send(None).is_ok());
+            let r = builds::follow_steps(&build, &tied, &steps, || tx.unbounded_send(None).is_ok());
             let _ = tx.unbounded_send(Some(r));
         });
         cx.spawn(async move |this, cx| {
@@ -292,90 +303,51 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_builds(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn wake_and_follow(&mut self, cx: &mut Context<Self>) {
+        self.builds.trouble = None;
+        self.follow_builds(true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_builds(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.follow_builds(false, cx);
         self.tick_builds(cx);
-        let wake = |label: &str, cx: &mut Context<Self>| {
-            button("builds-wake", label, false).on_click(cx.listener(|t, _, _, cx| {
-                t.builds.trouble = None;
-                t.follow_builds(true, cx);
-                cx.notify();
-            }))
-        };
         let quiet = self.asleep || self.builds.trouble == Some(Trouble::Asleep);
         if self.builds.trouble == Some(Trouble::Unsupported) {
             return empty_state("hammer", "Not with this engine", "Its Docker is too old to tell what was built. Update the engine to see your builds here.").into_any_element();
         }
         if self.builds.list.is_empty() {
             return match (&self.builds.trouble, self.builds.seen) {
-                _ if quiet && self.builds.cord.is_none() => empty_state("hammer", "Asleep", "The VM is off because nothing runs, and your builds are in it.").child(div().mt_3().child(wake("Wake it up", cx))),
-                (Some(_), _) => empty_state("alert", "Couldn't load the builds", "Docker hung up before it told all of them.").child(div().mt_3().child(wake("Try again", cx))),
-                (None, None) => empty_state("hammer", "Loading…", ""),
-                _ => empty_state("hammer", "No builds yet", "What you build with docker build or Compose shows up here, with each step and the log."),
-            }
-            .into_any_element();
-        }
-        let shown: Vec<Build> = self.builds.list.iter().filter(|b| self.matches(&b.name()) || b.images.iter().any(|i| self.matches(i)) || b.source().is_some_and(|s| self.matches(s))).cloned().collect();
-        let mut rows = div().id("builds").flex().flex_col().flex_1().gap(px(1.)).overflow_y_scroll().px_2().pb_2();
-        for b in &shown {
-            let state = b.state();
-            let selected = self.builds.selected.as_ref() == Some(&b.id);
-            let group = SharedString::from(format!("b-{}", b.id));
-            let sub = match state {
-                State::Running => format!("running · {}", fmt_so_far(b.took())),
-                State::Done => format!("{} · {}{}", data::fmt_ago(b.started as u64), fmt_time(b.took()), if b.cached > 0 { format!(" · {}% cached", b.cached * 100 / b.steps.max(1)) } else { String::new() }),
-                _ => format!("{} · {} after {}", data::fmt_ago(b.started as u64), look(state).2.to_lowercase(), fmt_time(b.took())),
+                _ if quiet && self.builds.cord.is_none() => {
+                    let wake = button("builds-wake", "Wake it up", false).on_click(cx.listener(|t, _, _, cx| t.wake_and_follow(cx)));
+                    empty_state("hammer", "Asleep", "The VM is off because nothing runs, and your builds are in it.").child(div().mt_3().child(wake)).into_any_element()
+                }
+                (Some(_), _) => self.trouble("Couldn't load the builds", "Docker hung up before it told all of them.", None, |t, cx| t.wake_and_follow(cx), cx),
+                (None, None) => empty_state("hammer", "Loading…", "").into_any_element(),
+                _ => empty_state("hammer", "No builds yet", "What you build with docker build or Compose shows up here, with each step and the log.").into_any_element(),
             };
-            let (pick, gone, this) = (b.id.clone(), b.clone(), b.clone());
-            rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("build-{}", b.id)))
-                    .group(group.clone())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .pl(px(10.))
-                    .pr_1()
-                    .h(px(48.))
-                    .rounded_lg()
-                    .when(selected, |d| d.bg(white(0.06)))
-                    .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-                    .child(badge(state, 30.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().text_color(text()).child(b.name()))
-                            .child(div().truncate().text_xs().text_color(muted()).child(sub)),
-                    )
-                    .when(state != State::Running && !quiet, |d| {
-                        d.child(row_action(format!("del-{}", b.id), "delete", "Delete from the history", &group).on_click(cx.listener(move |t, _, _, cx| {
-                            cx.stop_propagation();
-                            t.ask_to_forget_build(&gone, cx);
-                        })))
-                    })
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, window, cx| {
-                        let (id, copy) = (this.id.clone(), this.name());
-                        let gone = this.clone();
-                        let items = vec![
-                            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(copy.clone(), cx))),
-                            Item::new("Copy ID").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(id.clone(), cx))),
-                            Item::separator(),
-                            Item::new("Delete from the history…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_to_forget_build(&gone, cx))).enabled(this.ended.is_some() && !t.asleep),
-                        ];
-                        menu::open(At::Point(e.position), items, window, cx);
-                    }))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        t.builds.selected = Some(pick.clone());
-                        cx.notify();
-                    })),
-            );
         }
-        let clearing = self.builds.clearing;
+        let note = quiet.then(|| {
+            let seen: String = self.builds.seen.map(fmt_clock).unwrap_or_default().chars().take(5).collect();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .mx_2()
+                .mb_2()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .rounded_md()
+                .bg(white(0.04))
+                .text_xs()
+                .text_color(muted())
+                .child(div().flex_1().min_w_0().child(format!("Asleep. This is the list from {seen}.")))
+                .child(button("builds-wake", "Wake it up", false).h(px(24.)).px_2().text_xs().on_click(cx.listener(|t, _, _, cx| t.wake_and_follow(cx))))
+        });
         let foot = self.builds.cache.map(|(size, free)| {
+            let can = size > 0 && !quiet;
             div()
                 .flex()
                 .flex_none()
@@ -389,97 +361,55 @@ impl Root {
                 .text_xs()
                 .child(icon("drive", 13.).text_color(muted()))
                 .child(div().flex_1().min_w_0().truncate().text_color(muted()).child(format!("Build cache {}", data::fmt_bytes(size))))
-                .when(size > 0 && !quiet, |d| {
-                    d.child(
-                        div()
-                            .id("clear-cache")
-                            .flex_none()
-                            .px_2()
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .text_color(if clearing { muted() } else { text() })
-                            .bg(white(0.06))
-                            .when(!clearing, |d| {
-                                d.hover(|s| s.bg(white(0.1))).cursor_pointer().on_click(cx.listener(move |t, _, _, cx| {
-                                    let body = format!("{} are freed. What images need stays, and the next builds take longer.", if free > 0 { format!("About {}", data::fmt_bytes(free)) } else { "Only a few MB".into() });
-                                    t.confirm = Some(Confirm { title: "Delete the build cache?".into(), body, action: Action::ClearBuildCache });
-                                    cx.notify();
-                                }))
-                            })
-                            .child(if clearing { "Deleting…" } else { "Delete" }),
-                    )
+                .when(self.builds.clearing, |d| d.child(div().flex_none().px_2().text_color(muted()).child("Deleting…")))
+                .when(can && !self.builds.clearing, |d| {
+                    d.child(button("delete-cache", "Delete…", false).h(px(24.)).px_2().text_xs().on_click(cx.listener(move |t, _, _, cx| {
+                        let freed = if free > 0 { format!("This frees about {}.", data::fmt_bytes(free)) } else { "This frees next to nothing, because images still use most of it.".into() };
+                        t.confirm = Some(Confirm { title: "Delete the build cache?".into(), body: format!("{freed} What images need stays. The next builds take longer."), action: Action::DeleteBuildCache });
+                        cx.notify();
+                    })))
                 })
         });
-        let note = quiet.then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .mx_2()
-                .mb_2()
-                .p_2()
-                .rounded_md()
-                .bg(white(0.04))
-                .text_xs()
-                .text_color(muted())
-                .child(div().flex_1().min_w_0().child(format!("Asleep. This is the list from {}.", self.builds.seen.map(fmt_clock).unwrap_or_default().chars().take(5).collect::<String>())))
-                .child(div().id("wake").flex_none().text_color(text()).cursor_pointer().hover(|s| s.text_color(accent())).child("Wake it up").on_click(cx.listener(|t, _, _, cx| {
-                    t.builds.trouble = None;
-                    t.follow_builds(true, cx);
-                    cx.notify();
-                })))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.search_box(cx))
-            .children(note)
-            .map(|d| if shown.is_empty() { d.child(no_matches()) } else { d.child(rows) })
-            .children(foot)
-            .into_any_element()
+        div().flex().flex_col().flex_1().min_h_0().children(note).child(self.render_rows(window, cx)).children(foot).into_any_element()
     }
 
-    pub(super) fn render_build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.open_build(cx);
-        let Some(b) = self.builds.picked().cloned() else {
-            return empty_state("hammer", "Nothing selected", "Select a build to see its steps, its log and what went wrong.").into_any_element();
+    pub(super) fn build_face(&mut self, id: &str, group: &SharedString, cx: &mut Context<Self>) -> Option<rows::Face> {
+        let b = self.builds.get(id)?.clone();
+        let state = b.state();
+        let ago = data::fmt_ago(b.started as u64);
+        let sub = match state {
+            State::Running => format!("running · {}", fmt_so_far(b.took())),
+            State::Done if b.cached > 0 => format!("{ago} · {} · {}% cached", fmt_time(b.took()), b.cached * 100 / b.steps.max(1)),
+            State::Done => format!("{ago} · {}", fmt_time(b.took())),
+            _ => format!("{ago} · {} after {}", look(state).2.to_lowercase(), fmt_time(b.took())),
         };
+        let gone = state != State::Running && !self.asleep;
+        Some(rows::Face { badge: badge(state, 30.).into_any_element(), title: b.name(), sub, tint: None, actions: if gone { vec![self.delete_action(&Row::Build(id.to_string()), "Delete from the history", group, cx)] } else { Vec::new() } })
+    }
+
+    pub(super) fn render_build(&mut self, b: Build, cx: &mut Context<Self>) -> AnyElement {
+        self.open_build(&b.id, cx);
         self.find_place(&b, cx);
-        let page = self.builds.page;
-        let tab = |p: Page, label: &'static str, cx: &mut Context<Self>| {
-            let on = page == p;
-            div()
-                .id(label)
-                .flex()
-                .items_center()
-                .h(px(26.))
-                .px_3()
-                .rounded_md()
-                .text_xs()
-                .text_color(if on { text() } else { muted() })
-                .when(on, |d| d.bg(white(0.08)))
-                .when(!on, |d| d.hover(|s| s.bg(white(0.04))))
-                .child(label)
-                .on_click(cx.listener(move |t, _, _, cx| {
-                    t.builds.page = p;
-                    cx.notify();
-                }))
-        };
-        let bar = top_bar().child(pane_title(b.name())).child(tab(Page::Steps, "Steps", cx)).child(tab(Page::Log, "Log", cx)).child(tab(Page::Info, "Info", cx));
-        // 224 and 320 are what the sidebar and the list take.
-        let width = f32::from(window.viewport_size().width) - 544.;
-        let body = match page {
-            Page::Info => self.build_info(&b, cx),
-            _ if self.builds.open.is_none() => empty_state("hammer", "Asleep", "The steps and the log are in the VM, which is off. Wake it up to see them.").into_any_element(),
-            Page::Steps => self.build_steps(&b, width, cx),
-            Page::Log => self.build_log(cx),
+        let row = Row::Build(b.id.clone());
+        let bar = top_bar()
+            .child(pane_title(b.name()))
+            .child(self.tab_bar(cx))
+            .when(b.ended.is_some() && !self.asleep, |d| d.child(div().flex_none().w(px(4.))).child(icon_button("build-delete", "delete", 14., tip_keys("Delete from the history", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_delete(&row, cx)))));
+        let known = self.builds.open.as_ref().is_some_and(|o| o.id == b.id);
+        let body = match self.tab {
+            Tab::Info => self.build_info(&b, cx),
+            _ if !known && self.walking => div().into_any_element(),
+            _ if !known => empty_state("hammer", "Asleep", "The steps and the log are in the VM, which is off. Wake it up to see them.").into_any_element(),
+            Tab::Logs => self.build_log(cx),
+            _ => self.build_steps(&b, cx),
         };
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).into_any_element()
+    }
+
+    pub(super) fn enter_build_log(&self, window: &mut Window, cx: &App) {
+        if let Some(o) = &self.builds.open {
+            window.focus(&o.log.read(cx).focus);
+        }
     }
 
     /// How it went, in a line.
@@ -509,7 +439,7 @@ impl Root {
             .child(part(data::fmt_ago(b.started as u64)))
     }
 
-    fn build_steps(&mut self, b: &Build, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn build_steps(&mut self, b: &Build, cx: &mut Context<Self>) -> AnyElement {
         let Some(o) = self.builds.open.as_ref() else { return div().into_any_element() };
         // It takes a look at the steps itself, so it can't wait until they're in use here.
         let summary = self.build_summary(b).into_any_element();
@@ -529,7 +459,7 @@ impl Root {
         // Each bar shows when a step ran, within the time of the whole build.
         let end = b.ended.unwrap_or_else(builds::now);
         let begin = b.started.min(end - 0.001);
-        let bars = width >= 440.;
+        let bars = self.page_width >= 440.;
         let unfolded = o.unfolded.clone();
         for (at, s) in &order {
             rows = rows.child(self.step_row(*at, s, &steps, (begin, end), bars, unfolded.contains(at), b.ended.is_some(), cx));
@@ -564,7 +494,7 @@ impl Root {
             div().relative().w_full().h(px(4.)).rounded_full().bg(white(0.05)).child(div().absolute().top_0().bottom_0().left(relative(a.min(0.985))).w(relative((z - a).max(0.015))).rounded_full().bg(color))
         });
         let quiet = s.internal() || s.started().is_none();
-        let has_output = all.output.iter().any(|l| l.step == at);
+        let has_output = s.lines > 0;
         let row = div()
             .id(("step", at))
             .flex()
@@ -575,7 +505,7 @@ impl Root {
             .rounded_md()
             .text_sm()
             .when(has_output, |d| {
-                d.cursor_pointer().hover(|s| s.bg(white(0.035))).tooltip(tip(if unfolded { "Hide the output" } else { "Show the output" })).on_click(cx.listener(move |t, _, _, cx| {
+                d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.07))).on_click(cx.listener(move |t, _, _, cx| {
                     if let Some(o) = t.builds.open.as_mut() {
                         if !o.unfolded.remove(&at) {
                             o.unfolded.insert(at);
@@ -585,7 +515,9 @@ impl Root {
                 }))
             })
             .child(state)
-            .child(div().flex_1().min_w_0().truncate().text_color(if quiet { muted() } else { text() }).child(what))
+            .child(name(format!("step-name-{at}"), &what).flex_1().text_color(if quiet { muted() } else { text() }))
+            // Its output is under it.
+            .when(has_output, |d| d.child(icon(if unfolded { "chevron_up" } else { "chevron_down" }, 10.).text_color(faint())))
             .when(!tag.is_empty() && !s.internal() && bars, |d| d.child(div().flex_none().text_xs().text_color(muted()).child(tag.to_string())))
             .when(bars, |d| d.child(div().flex_none().w(px(110.)).children(bar)))
             .child(div().flex_none().min_w(px(52.)).text_xs().text_right().text_color(muted()).child(time));
@@ -594,7 +526,7 @@ impl Root {
 
     /// The end of what a step wrote.
     fn step_output(&self, at: usize, all: &Steps) -> Div {
-        let count = all.output_of(at).count();
+        let count = all.list[at].lines;
         output_box().when(count > PEEK, |d| d.child(div().text_color(muted()).child(format!("The log has {} more lines above this.", count - PEEK)))).children(all.output_of(at).skip(count.saturating_sub(PEEK)).map(|l| div().min_h(px(17.)).child(l.to_string())))
     }
 
@@ -604,6 +536,7 @@ impl Root {
         let place = self.builds.open.as_ref().and_then(|o| o.place.clone());
         let failed = steps.in_order().into_iter().find(|(_, s)| s.error.is_some()).map(|(at, _)| at);
         let said: Vec<String> = failed.map(|at| steps.output_of(at).map(String::from).collect()).unwrap_or_default();
+        let raw = b.raw_error().unwrap_or_default().to_string();
         let copy = [vec![reason.clone()], place.iter().map(|p| format!("{}:{}: {}", p.file, p.from, p.lines[p.from - 1].trim())).collect(), said.clone()].concat().join("\n");
         let color = if b.state() == State::Failed { red() } else { muted() };
         let copied = self.copied.as_ref().is_some_and(|c| c.as_ref() == copy.as_str());
@@ -623,7 +556,11 @@ impl Root {
                     .p_3()
                     .child(div().pt(px(3.)).child(icon("alert", 14.).text_color(color)))
                     .child(div().flex_1().min_w_0().text_sm().text_color(text()).child(reason))
-                    .child(icon_button("copy-error", if copied { "check" } else { "copy" }, 12., if copied { "Copied" } else { "Copy the error" }).on_click(cx.listener(move |t, _, _, cx| t.copy(copy.clone(), cx)))),
+                    .child(icon_button("copy-error", if copied { "check" } else { "copy" }, 12., if copied { "Copied" } else { "Copy the error" }).on_click(cx.listener({
+                        let copy = copy.clone();
+                        move |t, _, _, cx| t.copy(copy.clone(), cx)
+                    })))
+                    .child(button("error-details", "Details", false).h(px(24.)).px_2().text_xs().on_click(cx.listener(move |t, _, _, cx| t.show_details("What BuildKit said", &format!("{raw}\n\n{copy}"), cx)))),
             );
         if let Some(p) = place {
             let (from, to) = (p.from.saturating_sub(AROUND + 1), (p.to + AROUND).min(p.lines.len()));
@@ -650,17 +587,20 @@ impl Root {
 
     fn build_log(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(o) = self.builds.open.as_mut() else { return div().into_any_element() };
-        let steps = o.steps.clone();
+        let (steps, log) = (o.steps.clone(), o.log.clone());
         let steps = steps.lock().unwrap();
-        // The list only has to hear about lines that are new, and keeps its place otherwise.
-        let (known, count) = (o.log.item_count(), steps.output.len());
-        if o.log_dropped != steps.dropped || count < known {
-            o.log_dropped = steps.dropped;
-            o.log.reset(count);
-        } else if count > known {
-            o.log.splice(known..known, count - known);
+        let end = steps.output.dropped + steps.output.len() as u64;
+        if end > o.logged {
+            let more = steps.output_from(o.logged);
+            o.logged = end;
+            // Beside each line stands which step wrote it.
+            let names = steps.list.iter().take(u8::MAX as usize).map(|s| (s.name().0.to_string().into(), TAG)).collect();
+            log.update(cx, |p, cx| {
+                p.set_names(names);
+                p.append(&more, builds::KEEP, builds::KEEP_BYTES, cx);
+            });
         }
-        if count == 0 {
+        if end == 0 {
             let text = match &o.done {
                 None => "Nothing written yet",
                 Some(Err(_)) => "BuildKit has already forgotten the log of this build",
@@ -668,8 +608,6 @@ impl Root {
             };
             return div().flex().flex_1().items_center().justify_center().px_6().text_center().text_xs().text_color(muted()).child(text).into_any_element();
         }
-        let list_state = o.log.clone();
-        let following = list_state.is_following();
         let bar = div()
             .flex()
             .flex_none()
@@ -681,66 +619,24 @@ impl Root {
             .border_b_1()
             .border_color(border())
             .text_xs()
-            .child(div().flex_1().min_w_0().truncate().text_color(muted()).child(match steps.dropped {
-                0 if count == 1 => "1 line".into(),
-                0 => format!("{count} lines"),
-                n => format!("The last {count} lines of {}", count + n),
+            .child(div().flex_1().min_w_0().truncate().text_color(muted()).child(match steps.output.dropped {
+                0 => plural(steps.output.len(), "line"),
+                _ => format!("The last {} of {}", plural(steps.output.len(), "line"), data::fmt_count(end as usize)),
             }))
-            .when(!following, |d| {
+            .when(!log.read(cx).is_following(), |d| {
                 d.child(icon_button("build-log-end", "chevron_down", 12., "Jump to the end").on_click(cx.listener(|t, _, _, cx| {
                     if let Some(o) = &t.builds.open {
-                        o.log.scroll_to_end();
+                        o.log.update(cx, |p, cx| p.follow(cx));
                     }
-                    cx.notify();
                 })))
             })
             .child(icon_button("build-log-copy", "copy", 12., "Copy the whole log").on_click(cx.listener(|t, _, _, cx| {
                 let Some(o) = &t.builds.open else { return };
-                let all = log_text(&o.steps.lock().unwrap());
+                let all = o.steps.lock().unwrap().text();
                 t.copy(all, cx);
                 t.show_info("Copied the log".into(), cx);
             })));
-        drop(steps);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(bar)
-            .child(list(list_state, cx.processor(|t, ix, _, _| t.build_log_row(ix))).flex_1().py_1())
-            .into_any_element()
-    }
-
-    /// A line of the log. Where another step goes on, its name is above.
-    fn build_log_row(&self, ix: usize) -> AnyElement {
-        let Some(o) = &self.builds.open else { return div().into_any_element() };
-        let steps = o.steps.lock().unwrap();
-        let Some(line) = steps.output.get(ix) else { return div().into_any_element() };
-        let new = ix == 0 || steps.output[ix - 1].step != line.step;
-        let (tag, what) = steps.list[line.step].name();
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .font_family(MONO)
-            .text_size(px(11.5))
-            .line_height(px(17.))
-            .px_3()
-            .when(new, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .when(ix > 0, |d| d.mt_3())
-                        .mb(px(2.))
-                        .font_family(FONT)
-                        .text_xs()
-                        .child(div().flex_1().min_w_0().truncate().text_color(accent()).child(what))
-                        .child(div().flex_none().text_color(muted()).child(tag.to_string())),
-                )
-            })
-            .child(div().min_h(px(17.)).text_color(rgb(0xc8c8d0)).child(line.text.clone()))
-            .into_any_element()
+        div().flex().flex_col().flex_1().min_h_0().child(bar).child(div().flex_1().min_h_0().child(log)).into_any_element()
     }
 
     fn build_info(&mut self, b: &Build, cx: &mut Context<Self>) -> AnyElement {
@@ -760,11 +656,7 @@ impl Root {
                     .text_sm()
                     .child(div().flex_1().min_w_0().truncate().text_color(text()).child(tag))
                     .map(|d| match image {
-                        Some(id) => d.cursor_pointer().hover(|s| s.bg(white(0.04))).tooltip(tip("Show the image")).child(icon("chevron_right", 12.).text_color(muted())).on_click(cx.listener(move |t, _, _, cx| {
-                            t.section = Section::Images;
-                            t.selected_image = Some(id.clone());
-                            cx.notify();
-                        })),
+                        Some(id) => d.hover(|s| s.bg(white(0.04))).active(|s| s.bg(white(0.08))).child(icon("chevron_right", 12.).text_color(muted())).on_click(cx.listener(move |t, _, window, cx| t.go_to(Section::Images, &Row::Image(id.clone()), window, cx))),
                         None => d.child(div().flex_none().text_xs().text_color(muted()).child(match b.state() {
                             State::Running => "not yet",
                             State::Done => "not there any more",
@@ -828,18 +720,5 @@ impl Root {
 
 /// Where a program's own words are shown.
 fn output_box() -> Div {
-    div().flex().flex_col().mt_1().mb_2().p_2().rounded_md().bg(hsla(0., 0., 0., 0.25)).font_family(MONO).text_size(px(11.5)).line_height(px(17.)).text_color(rgb(0xc8c8d0))
-}
-
-/// The whole log, with the name of each step above what it wrote.
-fn log_text(steps: &Steps) -> String {
-    let mut out = String::new();
-    for (i, l) in steps.output.iter().enumerate() {
-        if i == 0 || steps.output[i - 1].step != l.step {
-            let (tag, what) = steps.list[l.step].name();
-            out += &format!("{}[{tag}] {what}\n", if i > 0 { "\n" } else { "" });
-        }
-        out += &format!("{}\n", l.text);
-    }
-    out
+    div().flex().flex_col().mt_1().mb_2().p_2().rounded_md().bg(hsla(0., 0., 0., 0.25)).font_family("Menlo").text_size(px(11.5)).line_height(px(17.)).text_color(rgb(0xc8c8d0))
 }

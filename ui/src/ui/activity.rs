@@ -1,6 +1,6 @@
 //! What uses the CPU, the memory, the network and the disk right now, and a way to stop it.
 use super::*;
-use crate::menu::{self, At, Item};
+use crate::menu::{At, Item};
 use crate::usage::{self, fmt_cpu, fmt_rate, Line, Meter, Reading, Silence, Use, Who};
 
 const ROW: f32 = 36.;
@@ -64,21 +64,39 @@ pub(super) struct Activity {
     /// Where each row was, for as long as the pointer is over them: they mustn't move away under it.
     places: HashMap<Who, usize>,
     pointed: bool,
-    folded: HashSet<String>,
-    stopping: HashSet<String>,
     /// The graph under the pointer, and how far along.
     hover: Option<(SharedString, f32)>,
-    /// The page beside a list has little room.
-    pub(super) narrow: bool,
+    /// The table as it was last drawn, and the row the arrows are on.
+    entries: Vec<Entry>,
+    pub(super) picked: Option<Row>,
 }
 
 /// A row of the table.
 #[derive(Clone)]
-struct Row {
+struct Entry {
     who: Who,
     name: String,
     note: String,
     inside: bool,
+}
+
+impl Entry {
+    /// The same in the other lists. Docker and Linux themselves aren't in any.
+    fn row(&self) -> Option<Row> {
+        match &self.who {
+            Who::Container(id) => Some(Row::Container(id.clone(), self.inside)),
+            Who::Project(name) => Some(Row::Project(name.clone())),
+            Who::Machine(name) => Some(Row::Machine(name.clone())),
+            _ => None,
+        }
+    }
+}
+
+impl Activity {
+    /// The rows the arrows go through.
+    pub(super) fn rows(&self) -> Vec<Row> {
+        self.entries.iter().filter_map(Entry::row).collect()
+    }
 }
 
 /// The last two minutes of one number, as places from 0 to 1. Each run of points is a line of its own, so
@@ -198,38 +216,45 @@ impl Root {
         on
     }
 
-    fn stop_machine(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.activity.stopping.insert(name.clone()) {
-            self.machine_call("stop", name, cx);
+    /// Stops containers, or ends them at once, without giving them time to finish.
+    fn stop_running(&mut self, ids: &[String], at_once: bool, cx: &mut Context<Self>) {
+        for id in ids {
+            if at_once {
+                self.docker_call("POST", format!("/containers/{id}/kill"), cx);
+            } else {
+                self.run_container(id, "stop", cx);
+            }
         }
     }
 
-    /// Stops containers, or ends them at once, without giving them time to finish.
-    fn stop_running(&mut self, ids: Vec<String>, at_once: bool, cx: &mut Context<Self>) {
-        for id in ids {
-            self.activity.stopping.insert(id.clone());
-            let how = if at_once { "kill" } else { "stop" };
-            cx.spawn(async move |this, cx| {
-                let path = format!("/containers/{id}/{how}");
-                let r = cx.background_spawn(async move { data::docker("POST", &path) }).await;
-                let _ = this.update(cx, |t, cx| {
-                    // One that ended by itself in the meantime needn't be ended.
-                    let on = t.containers.iter().any(|c| c.id == id && c.running());
-                    if let (Err(e), true) = (r, on) {
-                        t.activity.stopping.remove(&id);
-                        t.show_error(e, cx);
-                    }
-                });
-            })
-            .detach();
+    /// The running containers of a row, by ID.
+    fn containers_of(&self, who: &Who) -> Vec<String> {
+        match who {
+            Who::Container(id) => vec![id.clone()],
+            Who::Project(p) => self.containers.iter().filter(|c| c.running() && c.project.as_ref() == Some(p)).map(|c| c.id.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn pick_activity(&mut self, row: &Row, cx: &mut Context<Self>) {
+        self.activity.picked = Some(row.clone());
+        // Some rows can't be picked, so its place is another one than among those that can.
+        if let Some(i) = self.activity.entries.iter().position(|e| e.row().as_ref() == Some(row)) {
+            self.list_scroll.scroll_to_item(i, ScrollStrategy::Top);
         }
         cx.notify();
     }
 
-    /// Stopping ends when it isn't listed as running any more.
-    fn forget_stopped(&mut self) {
-        let running: HashSet<&str> = self.containers.iter().filter(|c| c.running()).map(|c| c.id.as_str()).chain(self.machines.iter().filter(|m| m.running()).map(|m| m.name.as_str())).collect();
-        self.activity.stopping.retain(|id| running.contains(id.as_str()));
+    /// Opens the page of what a row is about.
+    pub(super) fn open_from_activity(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        self.activity.picked = Some(row.clone());
+        let section = if matches!(row, Row::Machine(_)) { Section::Machines } else { Section::Containers };
+        self.go_to(section, row, window, cx);
+        // Its graphs go on there.
+        if !matches!(row, Row::Project(_)) {
+            self.show_tab(Tab::Info, window, cx);
+            window.focus(&self.list_focus);
+        }
     }
 
     fn weight(&self, who: &Who) -> f32 {
@@ -238,27 +263,25 @@ impl Root {
         recent.iter().sum::<f32>() / recent.len().max(1) as f32
     }
 
-    fn activity_rows(&mut self) -> Vec<Row> {
-        let mut groups: Vec<(Row, Vec<Row>)> = Vec::new();
+    fn entries(&mut self) -> Vec<Entry> {
+        let mut groups: Vec<(Entry, Vec<Entry>)> = Vec::new();
         for c in self.containers.iter().filter(|c| c.running() || c.state == "paused") {
             let named = |p: &String| self.matches(p);
             if !(self.matches(&c.name) || self.matches(&c.image) || c.project.as_ref().is_some_and(named)) {
                 continue;
             }
-            let note = if self.activity.stopping.contains(&c.id) {
-                "stopping…".to_string()
-            } else if c.state == "paused" {
-                "paused".to_string()
-            } else {
-                c.image.clone()
+            let note = match self.busy.get(&c.id) {
+                Some(b) => format!("{}…", b.to_lowercase()),
+                None if c.state == "paused" => "paused".to_string(),
+                None => c.trouble().map_or_else(|| c.image.clone(), |t| t.to_lowercase()),
             };
-            let row = Row { who: Who::Container(c.id.clone()), name: c.label().to_string(), note, inside: c.project.is_some() };
+            let row = Entry { who: Who::Container(c.id.clone()), name: c.label().to_string(), note, inside: c.project.is_some() };
             match &c.project {
                 None => groups.push((row, Vec::new())),
                 Some(p) => {
                     let who = Who::Project(p.clone());
                     let at = groups.iter().position(|(g, _)| g.who == who).unwrap_or_else(|| {
-                        groups.push((Row { who, name: p.clone(), note: String::new(), inside: false }, Vec::new()));
+                        groups.push((Entry { who, name: p.clone(), note: String::new(), inside: false }, Vec::new()));
                         groups.len() - 1
                     });
                     groups[at].1.push(row);
@@ -266,20 +289,20 @@ impl Root {
             }
         }
         for m in self.machines.iter().filter(|m| m.running() && (self.matches(&m.name) || self.matches(&m.distro))) {
-            let note = if self.activity.stopping.contains(&m.name) { "stopping…".to_string() } else { format!("{} {}", m.distro, m.release) };
-            groups.push((Row { who: Who::Machine(m.name.clone()), name: m.name.clone(), note, inside: false }, Vec::new()));
+            let note = self.busy.get(&format!("machine:{}", m.name)).map_or_else(|| format!("{} {}", m.distro, m.release), |b| format!("{}…", b.to_lowercase()));
+            groups.push((Entry { who: Who::Machine(m.name.clone()), name: m.name.clone(), note, inside: false }, Vec::new()));
         }
         if self.search.is_empty() {
             for (who, name) in [(Who::Brief, "Builds and short runs"), (Who::Engine, "Docker engine"), (Who::Linux, "Linux and shared files")] {
                 if who != Who::Brief || self.activity.meter.now(&who).is_some() {
-                    groups.push((Row { who, name: name.into(), note: String::new(), inside: false }, Vec::new()));
+                    groups.push((Entry { who, name: name.into(), note: String::new(), inside: false }, Vec::new()));
                 }
             }
         }
-        let own = |r: &Row| matches!(r.who, Who::Brief | Who::Engine | Who::Linux);
-        let order = |a: &Row, b: &Row| {
+        let own = |r: &Entry| matches!(r.who, Who::Brief | Who::Engine | Who::Linux);
+        let order = |a: &Entry, b: &Entry| {
             let by_name = a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.note.cmp(&b.note));
-            let place = |r: &Row| self.activity.places.get(&r.who).copied().unwrap_or(usize::MAX);
+            let place = |r: &Entry| self.activity.places.get(&r.who).copied().unwrap_or(usize::MAX);
             let held = if self.activity.pointed { place(a).cmp(&place(b)) } else { std::cmp::Ordering::Equal };
             let by_use = match self.activity.sort {
                 // What can't be stopped or opened isn't looked for by its name.
@@ -293,8 +316,9 @@ impl Root {
         for (mut head, mut members) in groups {
             members.sort_by(order);
             if let Who::Project(p) = &head.who {
-                head.note = if members.len() == 1 { "1 container".into() } else { format!("{} containers", members.len()) };
-                if self.activity.folded.contains(p) {
+                head.note = plural(members.len(), "container");
+                // Who filters wants to see what's found, folded or not.
+                if self.collapsed.contains(p) && self.search.is_empty() {
                     members.clear();
                 }
             }
@@ -309,7 +333,6 @@ impl Root {
 
     pub(super) fn render_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.measure(None, cx);
-        self.forget_stopped();
         let pane = |body: AnyElement, search: Option<AnyElement>| div().flex().flex_col().flex_1().min_w_0().h_full().child(top_bar().child(pane_title("Activity".into())).children(search)).child(body).into_any_element();
         if self.asleep || self.activity.silence == Some(Silence::Asleep) {
             return pane(empty_state("activity", "Nothing is running", "So the VM is off, and uses neither memory nor CPU. It starts by itself when it's needed.").into_any_element(), None);
@@ -317,10 +340,11 @@ impl Root {
         if self.activity.silence == Some(Silence::Outdated) {
             return pane(empty_state("refresh", "Restart the engine to see this", "It still runs the version from before the update. Stop it and start it again at the bottom left.").into_any_element(), None);
         }
-        let width = f32::from(window.viewport_size().width) - 224.;
+        let width = f32::from(window.viewport_size().width) - sidebar_width(window);
         // Four numbers and a name always fit. What's left over goes to the graphs first.
         let spark = Some(((width - 600.) / 3.5).min(MAX_SPARK)).filter(|w| *w >= MIN_SPARK);
-        let rows = self.activity_rows();
+        let rows = self.entries();
+        self.activity.entries = rows.clone();
         let nothing = !rows.iter().any(|r| matches!(r.who, Who::Container(_) | Who::Machine(_)));
         // One scale for each column, so the graphs of different rows can be compared.
         let top = |column: Column| {
@@ -351,7 +375,8 @@ impl Root {
             .child(div().flex_none().w(px(32.)));
         let count = rows.len();
         let found = !(rows.is_empty() && !self.search.is_empty());
-        let table = uniform_list("activity", count, cx.processor(move |t, range: std::ops::Range<usize>, _, cx| range.map(|i| t.activity_row(&rows[i], spark, tops, cx)).collect::<Vec<_>>())).flex_1().px_1();
+        let focused = self.list_focus.is_focused(window);
+        let table = uniform_list("activity", count, cx.processor(move |t, range: Range<usize>, _, cx| range.map(|i| t.activity_row(&rows[i], spark, tops, focused, cx)).collect::<Vec<_>>())).size_full().px_1().track_scroll(self.list_scroll.clone());
         let body = div()
             .flex()
             .flex_col()
@@ -362,39 +387,27 @@ impl Root {
             .child(
                 div()
                     .id("activity-rows")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(white(0.))
+                    .track_focus(&self.list_focus)
+                    .focus_visible(ring)
+                    .on_key_down(cx.listener(Self::list_key))
                     .on_hover(cx.listener(|t, over: &bool, _, cx| {
                         t.activity.pointed = *over;
                         cx.notify();
                     }))
-                    .map(|d| if found { d.child(table) } else { d.child(no_matches()) }),
+                    .map(|d| if found { d.child(table).child(scroll_bar("activity-bar", self.list_scroll.0.borrow().base_handle.clone())) } else { d.child(no_matches()) }),
             )
             .when(nothing && self.search.is_empty(), |d| d.child(div().flex_none().pb_4().text_center().text_xs().text_color(muted()).child("Containers and machines show up here while they run.")));
-        let search = self.bar_search(cx).into_any_element();
+        // It has room below it for a list, which a bar hasn't.
+        let search = div().flex_none().w(px(190.)).mt_2().child(self.search_box(cx)).into_any_element();
         pane(body.into_any_element(), Some(search))
-    }
-
-    /// The filter field, for the bar at the top of a wide pane.
-    fn bar_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.search_input.read(cx).focus.clone();
-        div()
-            .id("search")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .w(px(170.))
-            .h(px(26.))
-            .px_2()
-            .rounded_md()
-            .bg(white(0.04))
-            .text_xs()
-            .child(icon("search", 12.).text_color(faint()))
-            .child(self.search_input.clone())
-            .on_click(cx.listener(move |_, _, window, _| window.focus(&focus)))
     }
 
     fn column_head(&self, column: Column, label: &str, width: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -426,7 +439,7 @@ impl Root {
             }))
     }
 
-    fn activity_row(&mut self, row: &Row, spark_width: Option<f32>, tops: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+    fn activity_row(&mut self, row: &Entry, spark_width: Option<f32>, tops: (f32, f32), focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let now = self.activity.meter.now(&row.who);
         let line = self.activity.meter.line(&row.who);
         let at = self.activity.meter.at();
@@ -462,12 +475,13 @@ impl Root {
             other => format!("a-{other:?}"),
         };
         let group = SharedString::from(key.clone());
-        let stopping = row.note == "stopping…";
-        let stop = |ids: Vec<String>, label: &str| {
+        let ids = self.containers_of(&row.who);
+        let stopping = !ids.is_empty() && ids.iter().all(|id| self.busy.get(id) == Some(&"Stopping"));
+        let stop = |label: &str| {
             let label = if stopping { "Still stopping. End it now".to_string() } else { label.to_string() };
             row_action(format!("{key}-stop"), if stopping { "x" } else { "stop" }, label, &group).on_click(cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
-                t.stop_running(ids.clone(), stopping, cx);
+                t.stop_running(&ids, stopping, cx);
             }))
         };
         let own = div().flex().flex_none().items_center().justify_center().size(px(22.));
@@ -476,18 +490,15 @@ impl Root {
             Who::Container(id) => {
                 let image = self.containers.iter().find(|c| &c.id == id).map(|c| c.image.clone()).unwrap_or_default();
                 let logo = self.logos.get(&image).copied().flatten();
-                (avatar(&image_base(&image), image_kind(&image), logo, None, 22.).into_any_element(), Some(stop(vec![id.clone()], "Stop").into_any_element()), None)
+                (avatar(&image_base(&image), image_kind(&image), logo, None, 22.).into_any_element(), Some(stop("Stop").into_any_element()), None)
             }
-            Who::Project(p) => {
-                let ids: Vec<String> = self.containers.iter().filter(|c| c.running() && c.project.as_ref() == Some(p)).map(|c| c.id.clone()).collect();
-                (stack_icon().size(px(22.)).into_any_element(), Some(stop(ids, "Stop all").into_any_element()), None)
-            }
+            Who::Project(_) => (stack_icon().size(px(22.)).into_any_element(), Some(stop("Stop all").into_any_element()), None),
             Who::Machine(name) => {
                 let distro = self.machines.iter().find(|m| &m.name == name).map(|m| m.distro.clone()).unwrap_or_default();
                 let n = name.clone();
-                let action = row_action(format!("{key}-stop"), "stop", if stopping { "Stopping" } else { "Stop" }, &group).on_click(cx.listener(move |t, _, _, cx| {
+                let action = row_action(format!("{key}-stop"), "stop", "Stop", &group).on_click(cx.listener(move |t, _, _, cx| {
                     cx.stop_propagation();
-                    t.stop_machine(n.clone(), cx);
+                    t.machine_call("stop", n.clone(), cx);
                 }));
                 (avatar(&distro, "monitor", data::distro_logo(&distro), None, 22.).into_any_element(), Some(action.into_any_element()), None)
             }
@@ -496,11 +507,12 @@ impl Root {
             _ => (mark("monitor").into_any_element(), None, Some("The rest of the VM, with the Mac's side of its files, disk and network")),
         };
         let fold = match &row.who {
-            Who::Project(p) => Some(self.activity.folded.contains(p)),
+            Who::Project(p) => Some((p.clone(), self.collapsed.contains(p) && self.search.is_empty())),
             _ => None,
         };
-        let who = row.who.clone();
-        let plain = matches!(row.who, Who::Engine | Who::Linux);
+        let (open, menu) = (row.row(), row.clone());
+        let on = open.is_some() && open == self.activity.picked;
+        let builds = row.who == Who::Brief;
         div()
             .id(SharedString::from(key.clone()))
             .group(group.clone())
@@ -512,9 +524,17 @@ impl Root {
             .pl(px(if row.inside { 50. } else { 8. }))
             .pr_2()
             .rounded_lg()
-            .when(!plain, |d| d.cursor_pointer().hover(|s| s.bg(white(0.035))))
+            .when(on, |d| d.bg(white(if focused { 0.11 } else { 0.065 })))
+            .when(!on && (open.is_some() || builds), |d| d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.07))))
             .when_some(hint, |d, h| d.tooltip(tip(h)))
-            .when(!row.inside, |d| d.child(div().flex().flex_none().w(px(12.)).children(fold.map(|f| icon(if f { "chevron_right" } else { "chevron_down" }, 12.).text_color(muted())))))
+            .when(!row.inside, |d| {
+                d.child(div().flex().flex_none().w(px(16.)).children(fold.map(|(p, folded)| {
+                    icon_button(format!("afold-{p}"), if folded { "chevron_right" } else { "chevron_down" }, 12., if folded { "Unfold" } else { "Fold" }).size(px(18.)).on_click(cx.listener(move |t, _, _, cx| {
+                        cx.stop_propagation();
+                        t.fold(&p, !folded, cx);
+                    }))
+                })))
+            })
             .child(badge)
             .child(
                 div()
@@ -528,67 +548,39 @@ impl Root {
             )
             .child(cells)
             .child(div().flex().flex_none().w(px(24.)).justify_end().children(action))
-            .on_mouse_down(MouseButton::Right, {
-                let row = row.clone();
-                cx.listener(move |t, e: &MouseDownEvent, window, cx| {
-                    let items = t.row_menu(&row, cx);
-                    if !items.is_empty() {
-                        menu::open(At::Point(e.position), items, window, cx);
-                    }
-                })
-            })
-            .on_click(cx.listener(move |t, _, _, cx| t.open_row(&who, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, window, cx| {
+                window.focus(&t.list_focus);
+                if let Some(row) = menu.row() {
+                    t.activity.picked = Some(row.clone());
+                    let items = t.activity_menu(&menu, row, cx);
+                    menu::open(At::Point(e.position), items, window, cx);
+                }
+            }))
+            .on_click(cx.listener(move |t, _, window, cx| match &open {
+                Some(row) => t.open_from_activity(row, window, cx),
+                None if builds => t.open_section(Section::Builds, cx),
+                None => {}
+            }))
             .into_any_element()
     }
 
-    fn row_menu(&mut self, row: &Row, cx: &mut Context<Self>) -> Vec<Item> {
-        let (who, name) = (row.who.clone(), row.name.clone());
-        let ids: Vec<String> = match &row.who {
-            Who::Container(id) => vec![id.clone()],
-            Who::Project(p) => self.containers.iter().filter(|c| c.running() && c.project.as_ref() == Some(p)).map(|c| c.id.clone()).collect(),
-            Who::Machine(_) => Vec::new(),
-            _ => return Vec::new(),
-        };
-        let folded = matches!(&row.who, Who::Project(p) if self.activity.folded.contains(p));
-        let open = match &row.who {
-            Who::Project(_) if folded => "Show its containers",
-            Who::Project(_) => "Hide its containers",
-            Who::Machine(_) => "Show machine",
-            _ => "Show container",
-        };
-        let mut items = vec![Item::new(open).icon("chevron_right").on_click(cx.listener(move |t, _, _, cx| t.open_row(&who, cx))), Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))), Item::separator()];
-        if let Who::Machine(m) = &row.who {
-            let m = m.clone();
-            items.push(Item::new("Stop").icon("stop").on_click(cx.listener(move |t, _, _, cx| t.stop_machine(m.clone(), cx))));
+    fn activity_menu(&mut self, entry: &Entry, row: Row, cx: &mut Context<Self>) -> Vec<Item> {
+        let name = entry.name.clone();
+        let mut items = vec![
+            Item::new("Show details").icon("chevron_right").on_click(cx.listener(move |t, _, window, cx| t.open_from_activity(&row, window, cx))),
+            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))),
+            Item::separator(),
+        ];
+        let stop = |label: &str| Item::new(label.to_string()).icon("stop").keys_of(commands::StartStop);
+        if let Who::Machine(m) = entry.who.clone() {
+            items.push(stop("Stop").on_click(cx.listener(move |t, _, _, cx| t.machine_call("stop", m.clone(), cx))));
             return items;
         }
-        let (again, now) = (ids.clone(), ids);
-        items.push(Item::new(if matches!(row.who, Who::Project(_)) { "Stop all" } else { "Stop" }).icon("stop").on_click(cx.listener(move |t, _, _, cx| t.stop_running(again.clone(), false, cx))));
-        items.push(Item::new("End at once").icon("x").danger().on_click(cx.listener(move |t, _, _, cx| t.stop_running(now.clone(), true, cx))));
+        let ids = self.containers_of(&entry.who);
+        let now = ids.clone();
+        items.push(stop(if ids.len() == 1 { "Stop" } else { "Stop all" }).on_click(cx.listener(move |t, _, _, cx| t.stop_running(&ids, false, cx))));
+        items.push(Item::new("End at once").icon("x").danger().on_click(cx.listener(move |t, _, _, cx| t.stop_running(&now, true, cx))));
         items
-    }
-
-    /// A row leads to the page of what it's about.
-    fn open_row(&mut self, who: &Who, cx: &mut Context<Self>) {
-        match who {
-            Who::Container(id) => {
-                self.section = Section::Containers;
-                self.selected = Some(id.clone());
-                self.tab = Tab::Info;
-            }
-            Who::Machine(name) => {
-                self.section = Section::Machines;
-                self.selected_machine = Some(name.clone());
-                self.tab = Tab::Info;
-            }
-            Who::Project(p) => {
-                if !self.activity.folded.remove(p) {
-                    self.activity.folded.insert(p.clone());
-                }
-            }
-            _ => return,
-        }
-        cx.notify();
     }
 
     /// One number, what it's made of, and its last two minutes. Pointing at the graph shows an earlier moment.
@@ -644,7 +636,7 @@ impl Root {
             _ => "Read ↓ and written ↑ on the VM's disk. Files in Mac folders aren't in it",
         };
         let (root, pointed) = (cx.entity(), id.clone());
-        let compact = self.activity.narrow && *who != Who::Vm;
+        let compact = self.page_width < ROOMY && *who != Who::Vm;
         let graph = canvas(
             |_, _, _| (),
             move |b, _, window, _| {
@@ -718,10 +710,11 @@ mod tests {
             let containers = json!({"web": used(cpu[0]), "db": used(cpu[1]), "api": used(cpu[2]), "job": used(cpu[3])});
             usage::parse(&json!({"at": secs * 1_000_000, "cpus": 8, "memory": 1, "containers": containers, "machines": {}, "engine": used(0)})).unwrap()
         };
-        root.update(cx, |t, _| {
+        root.update(cx, |t, cx| {
+            t.engine = Engine::Running;
             t.containers = data::parse_containers(&list).unwrap().0;
             let shop = |id: &str| (id == "db" || id == "api").then(|| "shop".to_string());
-            let names = |t: &mut Root| t.activity_rows().into_iter().map(|r| r.name).collect::<Vec<_>>();
+            let names = |t: &mut Root| t.entries().into_iter().map(|r| r.name).collect::<Vec<_>>();
             t.activity.meter.add(reading(1, [0; 4]), shop);
             t.activity.meter.add(reading(2, [500_000, 100_000, 700_000, 10_000]), shop);
             // The project counts as the sum of its two.
@@ -737,11 +730,17 @@ mod tests {
             // By name, what isn't a container comes last.
             t.activity.sort = Column::Name;
             assert_eq!(names(t), ["job", "shop", "api", "db", "web", "Docker engine", "Linux and shared files"]);
-            t.activity.folded.insert("shop".into());
+            t.collapsed.insert("shop".into());
             assert_eq!(names(t)[..3], ["job", "shop", "web"]);
             t.search = "db".into();
-            t.activity.folded.clear();
-            assert_eq!(names(t), ["shop", "db"]);
+            assert_eq!(names(t), ["shop", "db"], "found, although it's folded");
+            // The arrows skip what can't be picked.
+            t.search.clear();
+            t.activity.entries = t.entries();
+            t.section = Section::Activity;
+            assert_eq!(t.rows().iter().map(|r| r.key().to_string()).collect::<Vec<_>>(), ["job", "shop", "web"]);
+            t.pick(&Row::Project("shop".into()), cx);
+            assert_eq!((t.current(), t.selected_project.clone()), (Some(Row::Project("shop".into())), None));
         });
     }
 

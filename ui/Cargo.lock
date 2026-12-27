@@ -1727,6 +1727,7 @@ dependencies = [
  "portable-pty",
  "serde_json",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

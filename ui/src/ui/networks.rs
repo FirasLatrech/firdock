@@ -1,6 +1,6 @@
 //! Docker's networks: the list, who is on one of them and how to reach them, and the sheet that makes one.
 use super::*;
-use crate::menu::{self, At, Item};
+use crate::menu::Item;
 use crate::networks::{self, Network, Place};
 
 #[derive(Default)]
@@ -9,7 +9,7 @@ pub(super) struct Networks {
     list: Option<Vec<Network>>,
     asked: bool,
     error: Option<String>,
-    selected: Option<String>,
+    pub(super) selected: Option<String>,
     /// The names of containers on each network, by container. Docker is asked for them when they're shown.
     names: HashMap<String, Vec<(String, Vec<String>)>>,
     sheet: Option<NewNetwork>,
@@ -36,27 +36,62 @@ fn about(n: &Network) -> Option<&'static str> {
 }
 
 impl Networks {
+    pub(super) fn with(selected: Option<String>) -> Networks {
+        Networks { selected, ..Default::default() }
+    }
+
     /// How many there are apart from Docker's own.
     pub(super) fn own(&self) -> usize {
         self.list.iter().flatten().filter(|n| !n.built_in()).count()
+    }
+
+    /// Each one's ID and name.
+    pub(super) fn names(&self) -> Vec<(String, String)> {
+        self.list.iter().flatten().map(|n| (n.id.clone(), n.name.clone())).collect()
+    }
+
+    /// Whether a dialog of theirs is open.
+    pub(super) fn asks(&self) -> bool {
+        self.sheet.is_some() || self.joining.is_some()
+    }
+
+    /// It's a list to pick from, without a field to type in.
+    pub(super) fn picks(&self) -> bool {
+        self.joining.is_some()
+    }
+
+    /// Closes it. Returns whether there was one.
+    pub(super) fn close(&mut self) -> bool {
+        self.sheet.take().is_some() | self.joining.take().is_some()
     }
 }
 
 impl Root {
     /// Takes the list along with the others. An engine from before an update doesn't send it.
-    pub(super) fn take_networks(&mut self, list: Option<Vec<Network>>) -> bool {
-        let changed = list.is_some() && list != self.networks.list;
-        if changed {
+    pub(super) fn take_networks(&mut self, list: Option<Vec<Network>>, cx: &mut Context<Self>) {
+        if list.is_some() && list != self.networks.list {
             self.networks.list = list;
             self.networks.error = None;
+            cx.notify();
         }
         // Whatever happened may have given containers other names.
         self.networks.names.clear();
-        changed
+    }
+
+    /// The one whose page is open.
+    pub(super) fn network(&self) -> Option<Network> {
+        self.networks.list.iter().flatten().find(|n| Some(&n.id) == self.networks.selected.as_ref()).cloned()
+    }
+
+    pub(super) fn network_rows(&self) -> Vec<Row> {
+        let shown = |n: &&Network| self.matches(&n.name) || n.project.as_ref().is_some_and(|p| self.matches(p)) || n.subnets.iter().any(|(s, _)| self.matches(s));
+        self.networks.list.iter().flatten().filter(shown).map(|n| Row::Network(n.id.clone())).collect()
     }
 
     fn load_networks(&mut self, cx: &mut Context<Self>) {
         self.networks.asked = true;
+        self.networks.error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async { networks::load() }).await;
             let _ = this.update(cx, |t, cx| {
@@ -79,7 +114,6 @@ impl Root {
                     Ok(()) => t.load_networks(cx),
                     Err(e) => t.show_error(e, cx),
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -103,7 +137,11 @@ impl Root {
         all
     }
 
-    fn ask_to_delete_network(&mut self, n: &Network, cx: &mut Context<Self>) {
+    pub(super) fn ask_to_delete_network(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(n) = self.networks.list.iter().flatten().find(|n| n.id == id).cloned() else { return };
+        if n.built_in() {
+            return self.show_error(format!("{} belongs to Docker itself and can't be deleted.", n.name), cx);
+        }
         let members = self.members(&n.id);
         let on: Vec<&str> = members.iter().filter(|(c, _)| c.running()).map(|(c, _)| c.label()).collect();
         if !on.is_empty() {
@@ -119,97 +157,54 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_networks(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.networks.list.is_none() && !self.networks.asked && !self.asleep {
+    pub(super) fn render_networks(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.networks.list.is_some() {
+            return self.render_rows(window, cx);
+        }
+        if self.asleep {
+            return empty_state("network", "Asleep", "The VM is off, so the networks aren't known yet. They show up once something runs.").into_any_element();
+        }
+        if let Some(e) = self.networks.error.clone() {
+            let said = explain(&e);
+            return self.trouble("Couldn't load the networks", &said.short, said.details, |t, cx| t.load_networks(cx), cx);
+        }
+        if !self.networks.asked {
             self.load_networks(cx);
         }
-        let Some(list) = self.networks.list.clone() else {
-            return match &self.networks.error {
-                Some(e) => empty_state("alert", "Couldn't load the networks", e).child(div().mt_3().child(button("net-retry", "Try again", false).on_click(cx.listener(|t, _, _, cx| {
-                    t.networks.error = None;
-                    t.load_networks(cx);
-                    cx.notify();
-                })))),
-                None if self.asleep => empty_state("network", "Asleep", "The VM is off, so the networks aren't known yet. They show up once something runs."),
-                None => empty_state("network", "Loading…", ""),
-            }
-            .into_any_element();
-        };
-        let shown: Vec<Network> = list.into_iter().filter(|n| self.matches(&n.name) || n.subnets.iter().any(|(s, _)| self.matches(s))).collect();
-        if shown.is_empty() {
-            return div().flex().flex_col().flex_1().min_h_0().child(self.search_box(cx)).child(no_matches()).into_any_element();
-        }
-        let mut rows = div().id("networks").flex().flex_col().flex_1().gap(px(1.)).overflow_y_scroll().px_2().pb_2();
-        let mut own = true;
-        for n in shown {
-            if own && n.built_in() {
-                own = false;
-                rows = rows.child(section_label("Made by Docker").flex_none().px_2());
-            }
-            let users = self.members(&n.id).iter().filter(|(c, _)| c.running()).count();
-            let sub = [Some(match users {
-                0 => "unused".to_string(),
-                1 => "1 container".into(),
-                u => format!("{u} containers"),
-            }), n.subnets.first().map(|(s, _)| s.clone()), n.internal.then(|| "internal".into())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            let selected = self.networks.selected.as_ref() == Some(&n.id);
-            let group = SharedString::from(format!("n-{}", n.id));
-            let (pick, gone, this) = (n.id.clone(), n.clone(), n.clone());
-            rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("net-{}", n.id)))
-                    .group(group.clone())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .pl(px(10.))
-                    .pr_1()
-                    .h(px(48.))
-                    .rounded_lg()
-                    .when(selected, |d| d.bg(white(0.06)))
-                    .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-                    .child(avatar(&n.name, "network", None, (users > 0).then(green), 30.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().text_color(text()).child(n.name.clone()))
-                            .child(div().truncate().text_xs().text_color(muted()).child(sub)),
-                    )
-                    .when(!n.built_in(), |d| {
-                        d.child(row_action(format!("del-{}", n.id), "delete", "Delete network", &group).on_click(cx.listener(move |t, _, _, cx| {
-                            cx.stop_propagation();
-                            t.ask_to_delete_network(&gone, cx);
-                        })))
-                    })
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, window, cx| {
-                        let items = t.network_menu(&this, cx);
-                        menu::open(At::Point(e.position), items, window, cx);
-                    }))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        t.networks.selected = Some(pick.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        div().flex().flex_col().flex_1().min_h_0().child(self.search_box(cx)).child(rows).into_any_element()
+        empty_state("network", "Loading…", "").into_any_element()
     }
 
-    fn network_menu(&self, n: &Network, cx: &mut Context<Self>) -> Vec<Item> {
-        let (name, id, join, gone) = (n.name.clone(), n.id.clone(), n.id.clone(), n.clone());
+    pub(super) fn network_face(&mut self, id: &str, group: &SharedString, cx: &mut Context<Self>) -> Option<rows::Face> {
+        let n = self.networks.list.iter().flatten().find(|n| n.id == id)?.clone();
+        let users = self.members(id).iter().filter(|(c, _)| c.running()).count();
+        let used = if users == 0 { "unused".to_string() } else { plural(users, "container") };
+        let of_docker = n.built_in().then(|| "made by Docker".to_string());
+        let sub = [Some(used), of_docker, n.subnets.first().map(|(s, _)| s.clone()), n.internal.then(|| "internal".into())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        Some(rows::Face {
+            badge: avatar(&n.name, "network", None, (users > 0).then(green), 30.).into_any_element(),
+            title: n.name.clone(),
+            sub,
+            tint: None,
+            actions: if n.built_in() { Vec::new() } else { vec![self.delete_action(&Row::Network(id.to_string()), "Delete network", group, cx)] },
+        })
+    }
+
+    pub(super) fn network_menu(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<Item> {
+        let Some(n) = self.networks.list.iter().flatten().find(|n| n.id == id).cloned() else { return Vec::new() };
+        let (name, id, join, gone) = (n.name.clone(), n.id.clone(), n.id.clone(), n.id.clone());
         vec![
-            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))),
-            Item::new("Copy ID").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(id.clone(), cx))),
+            Item::new("Connect a container…")
+                .icon("plus")
+                .on_click(cx.listener(move |t, _, _, cx| {
+                    t.networks.joining = Some(join.clone());
+                    cx.notify();
+                }))
+                .enabled(n.joinable()),
             Item::separator(),
-            Item::new("Connect a container…").icon("plus").on_click(cx.listener(move |t, _, _, cx| {
-                t.networks.joining = Some(join.clone());
-                cx.notify();
-            }))
-            .enabled(n.joinable()),
-            Item::new("Delete…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_to_delete_network(&gone, cx))).enabled(!n.built_in()),
+            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))),
+            Item::new("Copy ID").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(id.chars().take(12).collect(), cx))),
+            Item::separator(),
+            Item::new("Delete…").icon("delete").danger().keys_of(commands::Delete).on_click(cx.listener(move |t, _, _, cx| t.ask_to_delete_network(&gone, cx))).enabled(!n.built_in()),
         ]
     }
 
@@ -232,16 +227,13 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_network(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(n) = self.networks.list.iter().flatten().find(|n| Some(&n.id) == self.networks.selected.as_ref()).cloned() else {
-            return empty_state("network", "Nothing selected", "Select a network to see who is on it and how to reach them.").into_any_element();
-        };
+    pub(super) fn render_network(&mut self, n: Network, cx: &mut Context<Self>) -> AnyElement {
         let members = self.members(&n.id);
         // Only a network of one's own has names.
         if !n.built_in() {
             self.load_names(&members, cx);
         }
-        let (gone, join) = (n.clone(), n.id.clone());
+        let (gone, join) = (n.id.clone(), n.id.clone());
         let bar = top_bar()
             .child(pane_title(n.name.clone()))
             .when(n.joinable(), |d| {
@@ -250,7 +242,7 @@ impl Root {
                     cx.notify();
                 })))
             })
-            .when(!n.built_in(), |d| d.child(icon_button("net-del", "delete", 14., "Delete network").on_click(cx.listener(move |t, _, _, cx| t.ask_to_delete_network(&gone, cx)))));
+            .when(!n.built_in(), |d| d.child(icon_button("net-del", "delete", 14., tip_keys("Delete network", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_to_delete_network(&gone, cx)))));
         let kind = match (&n.project, n.built_in()) {
             (Some(p), _) => format!("Made by Compose for {p}"),
             (_, true) => "Made by Docker".into(),
@@ -311,7 +303,7 @@ impl Root {
             .pr_1()
             .text_sm()
             .child(div().flex_none().text_color(muted()).child(label.to_string()))
-            .child(div().flex_1().min_w_0().truncate().text_right().text_color(text()).child(value))
+            .child(div().flex_1().min_w_0().flex().justify_end().child(name(format!("{id}-value"), &value).text_color(text())))
             .child(icon_button(id, if copied { "check" } else { "copy" }, 13., if copied { "Copied" } else { "Copy" }).on_click(cx.listener(move |t, _, _, cx| t.copy(v.clone(), cx))))
     }
 
@@ -353,7 +345,7 @@ impl Root {
     fn member_card(&self, n: &Network, c: &Container, place: &Place, cx: &mut Context<Self>) -> impl IntoElement {
         let running = c.running();
         let logo = self.logos.get(&c.image).copied().flatten();
-        let (open, network, id, name) = (c.id.clone(), n.id.clone(), c.id.clone(), c.label().to_string());
+        let (open, network, id, title) = (Row::Container(c.id.clone(), c.project.is_some()), n.id.clone(), c.id.clone(), c.label().to_string());
         let network_name = n.name.clone();
         let key = |what: &str| format!("{what}-{}-{}", c.id, n.id);
         let addresses: Vec<AnyElement> = [&place.address, &place.address6].into_iter().filter(|a| !a.is_empty()).enumerate().map(|(i, a)| div().flex_none().child(self.chip(key(&format!("ip{i}")), a.clone(), None, cx)).into_any_element()).collect();
@@ -373,19 +365,15 @@ impl Root {
                     .hover(|s| s.opacity(0.8))
                     .tooltip(tip("Show the container"))
                     .child(avatar(&image_base(&c.image), image_kind(&c.image), logo, None, 22.))
-                    .child(div().min_w_0().truncate().text_sm().text_color(text()).child(name.clone()))
+                    .child(name(format!("member-name-{}", c.id), &title).text_sm().text_color(text()))
                     .when(!running, |d| d.child(div().flex_none().text_xs().text_color(muted()).child("stopped")))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        t.section = Section::Containers;
-                        t.selected = Some(open.clone());
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |t, _, window, cx| t.go_to(Section::Containers, &open, window, cx))),
             )
             .children(addresses)
             .when(n.joinable(), |d| {
                 d.child(icon_button(format!("leave-{}", c.id), "x", 12., "Disconnect").on_click(cx.listener(move |t, _, _, cx| {
                     t.confirm = Some(Confirm {
-                        title: format!("Disconnect {name} from {network_name}?"),
+                        title: format!("Disconnect {title} from {network_name}?"),
                         body: "It loses its connections there, and the others can't reach it any more. You can connect it again.".into(),
                         action: Action::LeaveNetwork(network.clone(), id.clone()),
                     });
@@ -442,7 +430,7 @@ impl Root {
                     }
                     Err(e) => {
                         if let Some(s) = t.networks.sheet.as_mut() {
-                            (s.working, s.error) = (false, Some(e));
+                            (s.working, s.error) = (false, Some(explain(&e).short));
                         }
                     }
                 }
@@ -468,12 +456,9 @@ impl Root {
         Some(
             overlay()
                 .on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => t.networks.sheet = None,
-                        "enter" if ready => t.create_network(cx),
-                        _ => return,
+                    if e.keystroke.key == "enter" && ready {
+                        t.create_network(cx);
                     }
-                    cx.notify();
                 }))
                 .child(
                     modal_card(400.)
@@ -493,7 +478,7 @@ impl Root {
                                 .text_sm()
                                 .cursor_pointer()
                                 .text_color(if internal { text() } else { muted() })
-                                .child(icon("check", 13.).text_color(if internal { accent() } else { faint() }))
+                                .child(check_box(internal))
                                 .child("No way to the internet or the Mac")
                                 .on_click(cx.listener(|t, _, _, cx| {
                                     if let Some(s) = t.networks.sheet.as_mut() {
@@ -533,7 +518,7 @@ impl Root {
         let mut rows = div().id("join-rows").flex().flex_col().mt_3().max_h(px(300.)).overflow_y_scroll();
         for c in &others {
             let logo = self.logos.get(&c.image).copied().flatten();
-            let (network, id, service, name) = (network.clone(), c.id.clone(), c.service.clone(), c.label().to_string());
+            let (network, id, service, title) = (network.clone(), c.id.clone(), c.service.clone(), c.label().to_string());
             let on = n.name.clone();
             rows = rows.child(
                 div()
@@ -545,16 +530,19 @@ impl Root {
                     .h(px(36.))
                     .px_2()
                     .rounded_md()
-                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(white(0.11)))
                     .hover(|s| s.bg(white(0.05)))
+                    .active(|s| s.bg(white(0.09)))
                     .child(avatar(&image_base(&c.image), image_kind(&c.image), logo, None, 22.))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text()).child(name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text()).child(title.clone()))
                     .child(div().flex_none().text_xs().text_color(muted()).child(c.project.clone().unwrap_or_else(|| if c.running() { String::new() } else { "stopped".into() })))
                     .on_click(cx.listener(move |t, _, _, cx| {
                         t.networks.joining = None;
                         let (network, id, service) = (network.clone(), id.clone(), service.clone());
                         t.change_network(move || networks::connect(&network, &id, service.as_deref()), cx);
-                        t.show_info(format!("Connecting {name} to {on}"), cx);
+                        t.show_info(format!("Connecting {title} to {on}"), cx);
                     })),
             );
         }
@@ -570,7 +558,7 @@ impl Root {
                         .child(div().text_color(text()).child(format!("Connect to {}", n.name)))
                         .child(div().mt_1().text_sm().text_color(muted()).child(if others.is_empty() { "Every container that can join is on this network already." } else { "It keeps the networks it has." }))
                         .child(rows)
-                        .child(div().flex().justify_end().mt_4().child(button("join-cancel", "Cancel", false).on_click(cx.listener(move |t, _, _, cx| close(t, cx))))),
+                        .child(div().flex().justify_end().mt_4().child(button("join-cancel", "Cancel", false).track_focus(&self.dialog_focus).on_click(cx.listener(move |t, _, _, cx| close(t, cx))))),
                 )
                 .into_any_element(),
         )
