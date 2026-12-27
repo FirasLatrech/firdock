@@ -18,7 +18,7 @@ check() { # name, expected substring, command...
 
 M="$H/e2e-mac"; NET=e2e-corp; REG=172.30.7.2:5000; NAME=registry.e2e.corp; PORT=18770
 cleanup() {
-    docker rm -f e2e-registry e2e-stays e2e-peer >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1
+    docker rm -f e2e-registry e2e-stays e2e-peer e2e-proxy >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1
     "$D" machine delete e2e-mac >/dev/null 2>&1
     "$D" stop >/dev/null </dev/null
     jobs -p | xargs kill 2>/dev/null; [ ! -f "$M/agents" ] || xargs kill <"$M/agents" 2>/dev/null
@@ -149,6 +149,14 @@ check "the engine goes straight too" "alpine:3.23" docker pull alpine:3.23
 check "nobody used one" "lines=0" sh -c "sleep 0.2; echo lines=\$(wc -l <'$M/proxy.log' | tr -d ' ')"
 check "all that without a new engine" "$before" engine
 check "or a restarted container" "$stays" docker inspect -f '{{.State.StartedAt}}' e2e-stays
+# Someone runs their proxy in Docker. Its own connections mustn't come back to it.
+printf 'FROM alpine:3.23\nRUN apk add -q --no-cache tinyproxy && sed -i "/^Allow/d; /^LogFile/d" /etc/tinyproxy/tinyproxy.conf\nCMD tinyproxy -d\n' | docker build -q -t e2e-proxy - >/dev/null
+docker run -d --name e2e-proxy -p 127.0.0.1:$((PORT+4)):8888 e2e-proxy >/dev/null; sleep 1
+proxies HTTPSEnable 1 HTTPSProxy 127.0.0.1 HTTPSPort $((PORT+4)); changed
+check "a proxy that runs in a container itself" "fetched" web https://example.com/
+check "the engine uses it" "alpine:3.23" docker pull alpine:3.23
+check "and containers don't" "hosts=0" sh -c "echo hosts=\$(docker logs e2e-proxy 2>&1 | grep -c example.com) engine=\$(docker logs e2e-proxy 2>&1 | grep -c docker.io)"
+docker rm -f e2e-proxy >/dev/null
 if [ -e "$H/config/daemon.json" ]; then echo "skipped: this VM has a daemon.json of its own"; else
     proxies "${H1[@]}"; "$D" stop >/dev/null </dev/null
     sed 's/^{/{ "proxies": { "https-proxy": "http:\/\/own.corp:3128" },/' image/daemon.json >"$H/config/daemon.json"; start; forget

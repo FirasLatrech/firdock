@@ -7,7 +7,7 @@
 // from containers, builds, machines, and a Docker that was running already. What they say first names the server.
 //
 // If someone has set proxies of their own in daemon.json, none of this happens.
-use crate::{mac, ports, relay};
+use crate::{mac, machines, ports, relay, state};
 use std::io::{Error, ErrorKind, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::AsRawFd;
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 // Only the engine and containers on the VM's own network get to this one. It can reach every container, and the
 // others mustn't.
@@ -27,6 +27,9 @@ const MARK: u32 = 0xf1d0;
 /// No proxy is needed for these: this VM, home and company networks, VPNs, and names made up by proxy apps.
 const NEAR: [&str; 9] = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3"];
 const OPENING: Duration = Duration::from_secs(30);
+/// More than this at once can only be a proxy whose own connections come back here, each of them starting another
+/// one. Refusing the last ends them all.
+const MAX_LED: usize = 2000;
 /// Web clients speak first. If one doesn't, it's something else.
 const FIRST_WORDS: Duration = Duration::from_secs(1);
 const MAX_HEAD: usize = 64 * 1024;
@@ -142,16 +145,17 @@ async fn connect_name(host: &str, port: u16) -> std::result::Result<Link, String
     Err(failed)
 }
 
+/// The address that the VM has on the way to another one.
+fn own_address(to: Ipv4Addr) -> Option<IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect((to, 9)).ok()?;
+    s.local_addr().ok().map(|a| a.ip())
+}
+
 /// Whether an address belongs to the VM, one of its networks or the Mac. No proxy could get there.
 fn is_inside(host: &str) -> bool {
-    // The address that the VM has on the way to another one.
-    let from = |to: Ipv4Addr| {
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-        s.connect((to, 9)).ok()?;
-        s.local_addr().ok().map(|a| a.ip())
-    };
     let Ok(IpAddr::V4(to)) = host.parse() else { return false };
-    match (from(to), from(Ipv4Addr::new(1, 1, 1, 1))) {
+    match (own_address(to), own_address(Ipv4Addr::new(1, 1, 1, 1))) {
         // Out to the internet. The Mac is the VM's neighbour there.
         (Some(IpAddr::V4(a)), Some(IpAddr::V4(b))) if a == b => a.octets()[..3] == to.octets()[..3],
         _ => true,
@@ -173,41 +177,62 @@ fn host_and_port(s: &str, default: u16) -> Option<(&str, u16)> {
     (plain && !host.is_empty()).then_some((host, port))
 }
 
-/// Opens a connection the way macOS would. `to` is the server's address if it's known. With `through`, a proxy has
-/// to pass on whatever comes, and isn't sent URLs.
-async fn open(url: &str, host: &str, port: u16, to: Option<SocketAddr>, through: bool) -> std::result::Result<Way, String> {
-    if to.is_none() && is_inside(host) {
+/// Whether the proxy that macOS uses runs in this VM: in a container or machine whose port is on the Mac's localhost.
+fn runs_here(host: &str, port: u16) -> bool {
+    let local = host == "localhost" || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback() || ip.is_unspecified());
+    let machine = || machines::ports().as_array().is_some_and(|p| p.iter().any(|p| p["proto"] == "tcp" && p["port"] == port));
+    if local { state::published("tcp", port).is_some() || machine() } else { is_inside(host) }
+}
+
+/// Where someone wants to go.
+struct Target<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    /// The server's address, if it's known.
+    at: Option<SocketAddr>,
+    /// A proxy has to pass on whatever comes, and isn't sent URLs.
+    through: bool,
+    /// It's a container or a machine that asks.
+    contained: bool,
+}
+
+/// Opens a connection the way macOS would.
+async fn open(t: &Target<'_>) -> std::result::Result<Way, String> {
+    let (host, port) = (t.host, t.port);
+    if t.at.is_none() && is_inside(host) {
         return connect_name(host, port).await.map(Way::Server);
     }
     let ask = async {
-        let mut mac = mac::call(&format!("proxy {url}")).await?;
+        let mut mac = mac::call(&format!("proxy {}://{}", t.scheme, with_port(host, port))).await?;
         Some((crate::read_line(&mut mac).await?, mac))
     };
     let (ways, mac) = ask.await.ok_or("the Mac didn't say how to get there")?;
     let (mut mac, mut failed) = (Some(mac), String::new());
     for way in ways.split(' ') {
-        let (kind, at) = way.split_once(':').unwrap_or((way, ""));
+        // With a `=`, the connection to the Mac leads there now.
+        let (kind, proxy) = way.split_once(['=', ':']).unwrap_or((way, ""));
+        let at = host_and_port(proxy, 0);
+        // A proxy in a container would get its own connections back.
+        let kind = if t.contained && at.is_some_and(|(h, p)| runs_here(h, p)) { "direct" } else { kind };
         let link = match (kind, at) {
-            ("off", _) => Err(format!("the proxy {at} is set in macOS but isn't running")),
-            ("direct", _) => match to {
-                Some(to) => connect(to).await.map(|s| Box::new(s) as Link).map_err(|e| e.to_string()),
-                None => connect_name(host, port).await,
-            },
-            // The connection to the Mac leads to it.
-            (_, "") => mac.take().ok_or_else(String::new).and_then(|m| {
+            ("off", _) => Err(format!("the proxy {proxy} is set in macOS but isn't running")),
+            ("http" | "socks", Some(_)) if way.contains('=') => mac.take().ok_or_else(String::new).and_then(|m| {
                 let (near, far) = UnixStream::pair().map_err(|e| e.to_string())?;
                 tokio::spawn(relay::tunnel(far, m, relay::at_once, relay::as_is));
                 Ok(Box::new(near) as Link)
             }),
-            _ => match host_and_port(at, 0) {
-                Some((proxy, port)) => connect_name(proxy, port).await.map_err(|e| format!("the proxy set in macOS can't be reached: {e}")),
-                None => Err(format!("{at} isn't a proxy")),
+            ("http" | "socks", Some((h, p))) => connect_name(h, p).await.map_err(|e| format!("the proxy set in macOS can't be reached: {e}")),
+            ("http" | "socks", None) => Err(format!("{proxy} isn't a proxy")),
+            _ => match t.at {
+                Some(at) => connect(at).await.map(|s| Box::new(s) as Link).map_err(|e| e.to_string()),
+                None => connect_name(host, port).await,
             },
         };
         // Like a browser: only a proxy that can't be reached is left out. What one says is final.
         match link {
             Err(e) => failed = e,
-            Ok(link) if kind == "http" && !through => return Ok(Way::Proxy(link)),
+            Ok(link) if kind == "http" && !t.through => return Ok(Way::Proxy(link)),
             Ok(mut link) => {
                 let told = match kind {
                     "http" => tell_http(&mut link, host, port).await,
@@ -308,8 +333,8 @@ fn refusal(why: &str) -> Vec<u8> {
     format!("HTTP/1.1 502 {why}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
 }
 
-async fn open_in_time(url: &str, host: &str, port: u16, to: Option<SocketAddr>, through: bool) -> std::result::Result<Way, String> {
-    tokio::time::timeout(OPENING, open(url, host, port, to, through)).await.unwrap_or_else(|_| Err(format!("{host} didn't answer")))
+async fn open_in_time(t: Target<'_>) -> std::result::Result<Way, String> {
+    tokio::time::timeout(OPENING, open(&t)).await.unwrap_or_else(|_| Err(format!("{} didn't answer", t.host)))
 }
 
 async fn join(c: TcpStream, mut s: Link, first: &[u8]) -> Result<()> {
@@ -328,8 +353,8 @@ async fn asked(mut c: TcpStream) -> Result<()> {
     let Some((host, port)) = host_and_port(server, 80).filter(|_| through || target != server) else {
         return c.write_all(b"HTTP/1.1 400 This is a proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     };
-    let url = format!("{}://{}", if through { "https" } else { "http" }, with_port(host, port));
-    match open_in_time(&url, host, port, None, through).await {
+    let scheme = if through { "https" } else { "http" };
+    match open_in_time(Target { scheme, host, port, at: None, through, contained: false }).await {
         Err(e) => c.write_all(&refusal(&e)).await,
         Ok(Way::Server(s) | Way::Proxy(s)) if through => {
             c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
@@ -372,7 +397,8 @@ fn name_in_hello(said: &[u8]) -> Option<Option<String>> {
 
 /// Someone who thinks that this is a web server.
 async fn led(mut c: TcpStream) -> Result<()> {
-    let Some(to) = destination(&c) else { return Ok(()) };
+    static PLACES: Semaphore = Semaphore::const_new(MAX_LED);
+    let (Some(to), Ok(_place)) = (destination(&c), PLACES.try_acquire()) else { return Ok(()) };
     let (mut said, port) = (Vec::with_capacity(FIRST_READ), to.port());
     let (mut end, mut head, mut name) = (0, None, None);
     if port == 80 {
@@ -386,8 +412,10 @@ async fn led(mut c: TcpStream) -> Result<()> {
     let plain = |h: &String| h.split(' ').nth(1).is_some_and(|t| t.starts_with('/')) && header(h, "upgrade").is_none();
     let head = head.filter(|h| name.is_some() && plain(h));
     let host = name.unwrap_or_else(|| to.ip().to_string());
-    let url = format!("{}://{}", if port == 80 { "http" } else { "https" }, with_port(&host, port));
-    match (open_in_time(&url, &host, port, Some(to), head.is_none()).await, head) {
+    let scheme = if port == 80 { "http" } else { "https" };
+    // The VM itself comes with the address that it has on the way out.
+    let contained = c.peer_addr().is_ok_and(|p| Some(p.ip()) != own_address(Ipv4Addr::new(1, 1, 1, 1)));
+    match (open_in_time(Target { scheme, host: &host, port, at: Some(to), through: head.is_none(), contained }).await, head) {
         (Ok(Way::Proxy(s)), Some(head)) => {
             let path = head.split(' ').nth(1).unwrap_or("/");
             let first = readdressed(&head, &format!("http://{host}{path}"));

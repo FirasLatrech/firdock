@@ -112,10 +112,10 @@ fn on_this_mac(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
-/// Says how macOS would get to a URL, the best way first, like `http: direct`. If that's a proxy, this connection
-/// then leads to it. VPNs often let the Mac's own programs through but not a VM, and a proxy can listen on this Mac only.
-/// But macOS keeps us from the local network until its user allows it, so what we can't reach the VM can try:
-/// `http:proxy.corp:3128`.
+/// Says how macOS would get to a URL, the best way first, like `http=127.0.0.1:3128 direct`. If that's a proxy, this
+/// connection then leads to it: VPNs often let the Mac's own programs through but not a VM, and a proxy can listen on
+/// this Mac only. But macOS keeps us from the local network until its user allows it, so what we can't reach the VM
+/// can try: `http:proxy.corp:3128`.
 async fn lend_proxy(mut link: Link, url: String) -> Option<()> {
     let routes = tokio::task::spawn_blocking(move || macos::routes(&url)).await.ok()?;
     let (mut ways, mut here) = (Vec::new(), None);
@@ -129,7 +129,7 @@ async fn lend_proxy(mut link: Link, url: String) -> Option<()> {
             Route::Socks(host, port) => ("socks", host, port),
         };
         if let Ok(Ok(s)) = tokio::time::timeout(CONNECT, TcpStream::connect((host.as_str(), port))).await {
-            ways.push(format!("{kind}:"));
+            ways.push(format!("{kind}={host}:{port}"));
             here = Some(s);
             // There's only one connection to lend.
             break;
