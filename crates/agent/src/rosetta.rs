@@ -32,7 +32,7 @@ const MAX_CLIENTS: usize = 256;
 const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_WAITING: usize = 256;
 /// What the translations may take on the disk, and what's kept of them when they did.
-const FULL: u64 = 2 << 30;
+const FULL: u64 = 1 << 30;
 const TRIMMED: u64 = FULL / 4 * 3;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -102,8 +102,8 @@ fn all_memory() -> u64 {
 }
 
 /// Whether to translate a program now that it's used again. `spare` is what the VM has without growing.
-fn worth_it(uses: u32, need: u64, spare: u64, all: u64) -> bool {
-    need <= LITTLE.max(spare) || (uses >= OFTEN && need <= all / 2)
+fn worth_it(uses: u32, need: u64, spare: impl Fn() -> u64, all: u64) -> bool {
+    need <= LITTLE || need <= spare() || (uses >= OFTEN && need <= all / 2)
 }
 
 enum Found {
@@ -146,8 +146,8 @@ impl Cache {
         fs::rename(new, self.files.join(id))
     }
 
-    /// Takes over what the translator has written.
-    fn keep(&self, new: &Path, digest: &str) -> Result<()> {
+    /// Takes over what the translator has written. Returns its size.
+    fn keep(&self, new: &Path, digest: &str) -> Result<u64> {
         let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(new)?;
         let m = f.metadata()?;
         if !m.is_file() || m.len() == 0 || m.nlink() != 1 {
@@ -157,11 +157,13 @@ impl Cache {
         f.set_permissions(Permissions::from_mode(0o444))?;
         // A power cut must not leave half a translation behind.
         f.sync_all()?;
-        fs::rename(new, self.translations.join(digest))
+        fs::rename(new, self.translations.join(digest))?;
+        Ok(m.len())
     }
 
-    /// Forgets what hasn't been used for long, and more of it when the disk space is used up.
-    fn trim(&self, full: u64, trimmed: u64) {
+    /// Forgets what hasn't been used for long, and more of it when the disk space is used up. Returns how much of
+    /// that the rest takes.
+    fn trim(&self, full: u64, trimmed: u64) -> u64 {
         let now = SystemTime::now();
         let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), fs::symlink_metadata(e.path()).ok()?)));
         let old = |t: SystemTime| now.duration_since(t).is_ok_and(|age| age > MONTH);
@@ -179,6 +181,7 @@ impl Cache {
             let _ = fs::remove_file(path);
             total -= size;
         }
+        total
     }
 }
 
@@ -257,7 +260,7 @@ async fn run_translator(f: &File, need: u64, to: &Path) -> Result<()> {
             let ok = libc::setpriority(libc::PRIO_PROCESS as _, 0, 10) == 0
                 && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
                 && limit(libc::RLIMIT_AS, need + need / 4) == 0
-                && limit(libc::RLIMIT_FSIZE, FULL / 4) == 0
+                && limit(libc::RLIMIT_FSIZE, FULL / 2) == 0
                 && limit(libc::RLIMIT_CPU, 600) == 0
                 && limit(libc::RLIMIT_CORE, 0) == 0
                 && limit(libc::RLIMIT_NPROC, 1) == 0
@@ -278,17 +281,18 @@ async fn run_translator(f: &File, need: u64, to: &Path) -> Result<()> {
     if status.success() { Ok(()) } else { Err(Error::other(status.to_string())) }
 }
 
-/// The name of a file's translation, which is made if there's none.
-async fn translate(cache: &Cache, f: &Arc<File>, need: u64) -> Result<String> {
+/// The name of a file's translation, which is made if there's none, and how much disk space that took.
+async fn translate(cache: &Cache, f: &Arc<File>, need: u64) -> Result<(String, u64)> {
     let same = f.clone();
     let digest = hex(&tokio::task::spawn_blocking(move || digest(&same)).await??);
-    if !cache.translations.join(&digest).exists() {
-        let new = cache.fresh.join("new");
-        let _ = fs::remove_file(&new);
-        run_translator(f, need, &new).await?;
-        cache.keep(&new, &digest)?;
+    if cache.translations.join(&digest).exists() {
+        return Ok((digest, 0));
     }
-    Ok(digest)
+    let new = cache.fresh.join("new");
+    let _ = fs::remove_file(&new);
+    let made = run_translator(f, need, &new).await.and_then(|_| cache.keep(&new, &digest));
+    let _ = fs::remove_file(&new);
+    Ok((digest, made?))
 }
 
 struct Job {
@@ -305,33 +309,36 @@ struct Server {
 
 impl Server {
     async fn translate_all(&self, mut queue: mpsc::Receiver<Job>) {
+        let mut total = FULL + 1;
         while let Some(Job { id, file, need }) = queue.recv().await {
+            if total > FULL {
+                total = self.cache.trim(FULL, TRIMMED);
+            }
             let f = Arc::new(file);
             let made = translate(&self.cache, &f, need).await;
+            if RUNNING.load(Ordering::SeqCst) < 0 {
+                return;
+            }
             // Someone may have changed the file meanwhile.
             if f.metadata().is_ok_and(|m| identity(&m) == id) {
-                let _ = self.cache.remember(&id, made.as_deref().unwrap_or(NEVER));
+                let _ = self.cache.remember(&id, made.as_ref().map_or(NEVER, |(digest, _)| digest));
             }
-            self.cache.trim(FULL, TRIMMED);
+            total += made.map_or(0, |(_, size)| size);
             self.waiting.lock().unwrap().remove(&id);
         }
     }
 
     /// The program has been told already that there's no translation, and starts.
     fn missed(&self, id: String, file: File, uses: u32) {
-        let spare = crate::available().unwrap_or(0) << 10;
-        let need = memory_needed(&file);
-        match need.filter(|n| uses > 0 && worth_it(uses, *n, spare, all_memory())) {
-            Some(need) => {
-                if self.waiting.lock().unwrap().insert(id.clone()) {
-                    if let Err(e) = self.queue.try_send(Job { id, file, need }) {
-                        self.waiting.lock().unwrap().remove(&e.into_inner().id);
-                    }
-                }
-            }
-            None => {
-                let what = if need.is_some() { format!("{USED}{}", uses.saturating_add(1)) } else { NEVER.into() };
-                let _ = self.cache.remember(&id, &what);
+        let Some(need) = memory_needed(&file) else {
+            let _ = self.cache.remember(&id, NEVER);
+            return;
+        };
+        if uses == 0 || !worth_it(uses, need, || crate::available().unwrap_or(0) << 10, all_memory()) {
+            let _ = self.cache.remember(&id, &format!("{USED}{}", uses.saturating_add(1)));
+        } else if self.waiting.lock().unwrap().insert(id.clone()) {
+            if let Err(e) = self.queue.try_send(Job { id, file, need }) {
+                self.waiting.lock().unwrap().remove(&e.into_inner().id);
             }
         }
     }
@@ -466,10 +473,7 @@ async fn serve(clients: Socket) {
             let (queue, waiting) = mpsc::channel(MAX_WAITING);
             let new = Arc::new(Server { cache, waiting: Default::default(), queue });
             let translator = new.clone();
-            tokio::spawn(async move {
-                translator.cache.trim(FULL, TRIMMED);
-                translator.translate_all(waiting).await
-            });
+            tokio::spawn(async move { translator.translate_all(waiting).await });
             server = Some(new);
         }
         let Some(server) = server.clone() else { return };
@@ -530,10 +534,10 @@ mod tests {
     #[test]
     fn a_big_program_must_be_worth_its_memory() {
         let (mb, gb) = (1 << 20, 1 << 30);
-        assert!(worth_it(1, 100 * mb, 0, 3 * gb));
-        assert!(worth_it(1, gb, 2 * gb, 8 * gb), "the VM has it already");
-        assert!(!worth_it(4, gb, 100 * mb, 8 * gb) && worth_it(5, gb, 100 * mb, 8 * gb));
-        assert!(!worth_it(500, 5 * gb, gb, 8 * gb));
+        assert!(worth_it(1, 100 * mb, || 0, 3 * gb));
+        assert!(worth_it(1, gb, || 2 * gb, 8 * gb), "the VM has it already");
+        assert!(!worth_it(4, gb, || 100 * mb, 8 * gb) && worth_it(5, gb, || 100 * mb, 8 * gb));
+        assert!(!worth_it(500, 5 * gb, || gb, 8 * gb));
     }
 
     #[test]
@@ -564,7 +568,7 @@ mod tests {
             assert!(c.keep(&c.fresh.join(bad), "d").is_err(), "{bad}");
         }
         write(c.fresh.join("good"), "code", 0);
-        c.keep(&c.fresh.join("good"), "d").unwrap();
+        assert_eq!(c.keep(&c.fresh.join("good"), "d").unwrap(), 4);
         assert_eq!(fs::metadata(c.translations.join("d")).unwrap().mode() & 0o777, 0o444);
     }
 
@@ -575,12 +579,9 @@ mod tests {
         for (name, days) in [("a", 31), ("b", 3), ("c", 2), ("d", 1)] {
             write(c.translations.join(name), "0123456789", days);
         }
-        c.trim(100, 20);
-        assert_eq!(there(&c), "bcd", "unused for a month");
-        c.trim(29, 20);
-        assert_eq!(there(&c), "cd");
-        c.trim(20, 0);
-        assert_eq!(there(&c), "cd");
+        assert_eq!((c.trim(100, 20), there(&c)), (30, "bcd".into()), "unused for a month");
+        assert_eq!((c.trim(29, 20), there(&c)), (20, "cd".into()));
+        assert_eq!((c.trim(20, 0), there(&c)), (20, "cd".into()));
     }
 
     #[test]
