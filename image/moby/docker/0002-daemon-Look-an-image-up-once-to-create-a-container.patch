@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:21 +0000
+Subject: [PATCH] daemon: Look an image up once to create a container
+
+It was looked up to compare its platform with the host's, and then again for
+the container, with the same arguments.
+
+diff --git a/daemon/create.go b/daemon/create.go
+index 65c0928..998563d 100644
+--- a/daemon/create.go
++++ b/daemon/create.go
+@@ -37,6 +37,8 @@ type createOpts struct {
+ 	params                  backend.ContainerCreateConfig
+ 	managed                 bool
+ 	ignoreImagesArgsEscaped bool
++	// img is the image, if it has been looked up already.
++	img *image.Image
+ }
+ 
+ // CreateManagedContainer creates a container that is managed by a Service
+@@ -97,6 +99,7 @@ func (daemon *Daemon) containerCreate(ctx context.Context, daemonCfg *configStor
+ 		if err != nil {
+ 			return containertypes.CreateResponse{}, err
+ 		}
++		opts.img = img
+ 		if img != nil {
+ 			p := maximumSpec()
+ 			imgPlat := ocispec.Platform{
+@@ -174,9 +177,12 @@ func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts
+ 	)
+ 
+ 	if opts.params.Config.Image != "" {
+-		img, err = daemon.imageService.GetImage(ctx, opts.params.Config.Image, imagebackend.GetImageOpts{Platform: opts.params.Platform})
+-		if err != nil {
+-			return nil, err
++		img = opts.img
++		if img == nil {
++			img, err = daemon.imageService.GetImage(ctx, opts.params.Config.Image, imagebackend.GetImageOpts{Platform: opts.params.Platform})
++			if err != nil {
++				return nil, err
++			}
+ 		}
+ 		if img.Details != nil {
+ 			imgManifest = img.Details.ManifestDescriptor

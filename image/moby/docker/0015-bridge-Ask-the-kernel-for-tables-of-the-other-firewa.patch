@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:46:55 +0000
+Subject: [PATCH] bridge: Ask the kernel for tables of the other firewall
+ backend
+
+At each start the daemon ran nft twice, to delete what it may have left in
+nftables before it was told to use iptables. The kernel says in one message
+that there's nothing.
+
+diff --git a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
+index 94aa9ce..53e1d0c 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
++++ b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
+@@ -5,11 +5,14 @@ package nftabler
+ import (
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"os/exec"
+ 
+ 	"github.com/containerd/log"
+ 	"github.com/moby/moby/v2/daemon/libnetwork/drivers/bridge/internal/firewaller"
+ 	"github.com/moby/moby/v2/daemon/libnetwork/internal/nftables"
++	"github.com/vishvananda/netlink/nl"
++	"golang.org/x/sys/unix"
+ )
+ 
+ // Cleanup deletes all rules created by Nftabler; it's intended to be used
+@@ -25,6 +28,9 @@ func Cleanup(ctx context.Context, config firewaller.Config) {
+ }
+ 
+ func tryCleanup(ctx context.Context, family nftables.Family, label string) {
++	if !mayExist(family, dockerTable) {
++		return
++	}
+ 	cmd := exec.CommandContext(ctx, "nft", "delete", "table", string(family), dockerTable)
+ 	out, err := cmd.CombinedOutput()
+ 	if err != nil {
+@@ -42,3 +48,17 @@ func tryCleanup(ctx context.Context, family nftables.Family, label string) {
+ func (nft *Nftabler) SetFirewallCleaner(fc firewaller.FirewallCleaner) {
+ 	nft.cleaner = fc
+ }
++
++// mayExist returns false if the kernel says that there's no such table, which
++// saves a process that would find out the same.
++func mayExist(family nftables.Family, table string) bool {
++	nfproto := uint8(unix.NFPROTO_IPV4)
++	if family == nftables.IPv6 {
++		nfproto = unix.NFPROTO_IPV6
++	}
++	req := nl.NewNetlinkRequest(unix.NFNL_SUBSYS_NFTABLES<<8|unix.NFT_MSG_GETTABLE, 0)
++	req.AddData(&nl.Nfgenmsg{NfgenFamily: nfproto, Version: unix.NFNETLINK_V0})
++	req.AddData(nl.NewRtAttr(unix.NFTA_TABLE_NAME, nl.ZeroTerminated(table)))
++	_, err := req.Execute(unix.NETLINK_NETFILTER, 0)
++	return !errors.Is(err, unix.ENOENT)
++}
+diff --git a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go
+new file mode 100644
+index 0000000..0891d32
+--- /dev/null
++++ b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go
+@@ -0,0 +1,24 @@
++//go:build linux
++
++package nftabler
++
++import (
++	"testing"
++
++	"github.com/moby/moby/v2/daemon/libnetwork/internal/nftables"
++	"github.com/moby/moby/v2/internal/testutil/netnsutils"
++	"gotest.tools/v3/assert"
++	"gotest.tools/v3/icmd"
++)
++
++func TestMayExist(t *testing.T) {
++	defer netnsutils.SetupTestOSContext(t)()
++
++	assert.Check(t, !mayExist(nftables.IPv4, dockerTable))
++	assert.Check(t, !mayExist(nftables.IPv6, dockerTable))
++	icmd.RunCommand("nft", "add", "table", "ip6", dockerTable).Assert(t, icmd.Success)
++	assert.Check(t, !mayExist(nftables.IPv4, dockerTable))
++	assert.Check(t, mayExist(nftables.IPv6, dockerTable))
++	tryCleanup(t.Context(), nftables.IPv6, "IPv6")
++	assert.Check(t, !mayExist(nftables.IPv6, dockerTable))
++}

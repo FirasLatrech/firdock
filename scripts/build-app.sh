@@ -53,6 +53,12 @@ version 2 only (linux-GPL-2.0.txt), and starts containers with crun, with change
 the same license. Their complete source is a file named linux-$KERNEL_VERSION-firdock-….tar, published next to
 the app.
 TXT
+cp image/moby/LICENSE "$APP/Contents/Resources/licenses/docker-Apache-2.0.txt"
+cp image/moby/NOTICE "$APP/Contents/Resources/licenses/docker-NOTICE.txt"
+cat > "$APP/Contents/Resources/licenses/docker.txt" <<TXT
+The virtual machine in $NAME runs Docker Engine and containerd, both with changes, under the Apache License,
+version 2.0 (docker-Apache-2.0.txt, docker-NOTICE.txt). The changes are in the same file, in the folder moby.
+TXT
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

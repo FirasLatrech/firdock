@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:12:23 +0000
+Subject: [PATCH] bridge: Filter direct access with one rule for a network
+
+Packets that are sent straight to a container's address from outside its
+network are dropped by a rule in the raw table. There was one for each
+container, and each took two iptables processes when it started and two more
+when it stopped, one to look and one to change.
+
+One rule for the network's subnet does the same. It leaves out the host's own
+address in the network, which isn't a container's. Networks where direct access
+is allowed still have no rule.
+
+The recorded rules of iptabler's test change with it: `go test -update`.
+
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
+index 1de527b..98960d6 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
+@@ -74,24 +74,17 @@ func (ic iptablesCleaner) DelNetwork(ctx context.Context, nc firewaller.NetworkC
+ 	if ic.config.IPv4 && nc.Config4.Prefix.IsValid() {
+ 		_ = deleteLegacyFilterRules(iptables.IPv4, nc.IfName)
+ 		_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv4, nc.Config4, false)
++		_ = n.filterDirectAccess(ctx, iptables.IPv4, nc.Config4, false)
+ 	}
+ 	if ic.config.IPv6 && nc.Config6.Prefix.IsValid() {
+ 		_ = deleteLegacyFilterRules(iptables.IPv6, nc.IfName)
+ 		_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv6, nc.Config6, false)
++		_ = n.filterDirectAccess(ctx, iptables.IPv6, nc.Config6, false)
+ 	}
+ }
+ 
++// DelEndpoint has nothing to do, see [network.AddEndpoint].
+ func (ic iptablesCleaner) DelEndpoint(ctx context.Context, nc firewaller.NetworkConfig, epIPv4, epIPv6 netip.Addr) {
+-	n := network{
+-		config: nc,
+-		ipt:    &Iptabler{config: ic.config},
+-	}
+-	if n.ipt.config.IPv4 && epIPv4.IsValid() {
+-		_ = n.filterDirectAccess(ctx, iptables.IPv4, n.config.Config4, epIPv4, false)
+-	}
+-	if n.ipt.config.IPv6 && epIPv6.IsValid() {
+-		_ = n.filterDirectAccess(ctx, iptables.IPv6, n.config.Config6, epIPv6, false)
+-	}
+ }
+ 
+ func (ic iptablesCleaner) DelPorts(ctx context.Context, nc firewaller.NetworkConfig, pbs []types.PortBinding) {
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
+index 69a5bbc..938567a 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
+@@ -10,30 +10,23 @@ import (
+ 	"github.com/moby/moby/v2/daemon/libnetwork/iptables"
+ )
+ 
++// AddEndpoint has nothing to do, the rules for the network apply to all of its
++// endpoints.
+ func (n *network) AddEndpoint(ctx context.Context, epIPv4, epIPv6 netip.Addr) error {
+-	return n.modEndpoint(ctx, epIPv4, epIPv6, true)
++	return nil
+ }
+ 
+ func (n *network) DelEndpoint(ctx context.Context, epIPv4, epIPv6 netip.Addr) error {
+-	return n.modEndpoint(ctx, epIPv4, epIPv6, false)
+-}
+-
+-func (n *network) modEndpoint(ctx context.Context, epIPv4, epIPv6 netip.Addr, enable bool) error {
+-	if n.ipt.config.IPv4 && epIPv4.IsValid() {
+-		if err := n.filterDirectAccess(ctx, iptables.IPv4, n.config.Config4, epIPv4, enable); err != nil {
+-			return err
+-		}
+-	}
+-	if n.ipt.config.IPv6 && epIPv6.IsValid() {
+-		if err := n.filterDirectAccess(ctx, iptables.IPv6, n.config.Config6, epIPv6, enable); err != nil {
+-			return err
+-		}
+-	}
+ 	return nil
+ }
+ 
+-// filterDirectAccess drops packets addressed directly to the container's IP address,
+-// when direct routing is not permitted by network configuration.
++// filterDirectAccess drops packets addressed directly to the IP address of a
++// container in the network, when direct routing is not permitted by network
++// configuration.
++//
++// There's one rule for the whole subnet, because a rule for each container
++// takes two iptables processes when it starts and two more when it stops. The
++// host's own address in the network isn't a container's, so it's left out.
+ //
+ // It is a no-op if:
+ //   - the network is internal
+@@ -47,21 +40,18 @@ func (n *network) modEndpoint(ctx context.Context, epIPv4, epIPv6 netip.Addr, en
+ // (it doesn't need to use the port mapped to its own addresses, although it can).
+ //
+ // "Trusted interfaces" are treated in the same way as the bridge itself.
+-func (n *network) filterDirectAccess(ctx context.Context, ipv iptables.IPVersion, config firewaller.NetworkConfigFam, epIP netip.Addr, enable bool) error {
+-	if n.config.Internal || config.Unprotected || config.Routed {
++func (n *network) filterDirectAccess(ctx context.Context, ipv iptables.IPVersion, config firewaller.NetworkConfigFam, enable bool) error {
++	if config.Unprotected || config.Routed {
+ 		return nil
+ 	}
+ 	// For config that may change between daemon restarts, make sure rules are
+-	// removed - if the container was left running when the daemon stopped, and
+-	// direct routing has since been disabled, the rules need to be deleted when
+-	// cleanup happens on restart. This also means a change in config over a
+-	// live-restore restart will take effect.
++	// removed. This means a change in config over a restart will take effect.
+ 	if n.ipt.config.AllowDirectRouting || rawRulesDisabled(ctx) {
+ 		enable = false
+ 	}
+ 	for _, ifName := range n.config.TrustedHostInterfaces {
+ 		accept := iptables.Rule{IPVer: ipv, Table: iptables.Raw, Chain: "PREROUTING", Args: []string{
+-			"-d", epIP.String(),
++			"-d", config.Prefix.String(),
+ 			"-i", ifName,
+ 			"-j", "ACCEPT",
+ 		}}
+@@ -69,10 +59,11 @@ func (n *network) filterDirectAccess(ctx context.Context, ipv iptables.IPVersion
+ 			return err
+ 		}
+ 	}
+-	accept := iptables.Rule{IPVer: ipv, Table: iptables.Raw, Chain: "PREROUTING", Args: []string{
+-		"-d", epIP.String(),
++	drop := iptables.Rule{IPVer: ipv, Table: iptables.Raw, Chain: "PREROUTING", Args: []string{
++		"-d", config.Prefix.String(),
+ 		"!", "-i", n.config.IfName,
++		"-m", "addrtype", "!", "--dst-type", "LOCAL",
+ 		"-j", "DROP",
+ 	}}
+-	return appendOrDelChainRule(accept, "DIRECT ACCESS FILTERING - DROP", enable)
++	return appendOrDelChainRule(drop, "DIRECT ACCESS FILTERING - DROP", enable)
+ }
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
+index 5eef4d6..a611994 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
+@@ -130,6 +130,13 @@ func (n *network) setupIPTables(ctx context.Context, ipVersion iptables.IPVersio
+ 		n.registerCleanFunc(func() error {
+ 			return appendOrDelChainRule(jumpToDockerRule, "jump to docker", false)
+ 		})
++
++		if err := n.filterDirectAccess(ctx, ipVersion, config, true); err != nil {
++			return err
++		}
++		n.registerCleanFunc(func() error {
++			return n.filterDirectAccess(ctx, ipVersion, config, false)
++		})
+ 	}
+ 	return nil
+ }

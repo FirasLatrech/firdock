@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 13:42:58 +0000
+Subject: [PATCH] bridge: Set up the firewall's chains at once
+
+At each start the daemon first removed nine chains, for IPv4 and for IPv6,
+and then made them and the jumps to them, one iptables process for each step:
+about a hundred.
+
+After a boot there's nothing of Docker in the tables. Then one process makes
+all of it, after two that make sure. If there is something, because the daemon
+is started again, it's done step by step as before.
+
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
+index ad8fbf4..83dcc6e 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
+@@ -3,8 +3,10 @@
+ package iptabler
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"fmt"
++	"strings"
+ 
+ 	"github.com/containerd/log"
+ 	"github.com/moby/moby/v2/daemon/libnetwork/drivers/bridge/internal/firewaller"
+@@ -43,10 +45,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
+ 	ipt := &Iptabler{config: config}
+ 
+ 	if ipt.config.IPv4 {
+-		removeIPChains(ctx, iptables.IPv4)
++		if !setupFirstIPChains(ctx, iptables.IPv4, ipt.config) {
++			removeIPChains(ctx, iptables.IPv4)
+ 
+-		if err := setupIPChains(ctx, iptables.IPv4, ipt.config); err != nil {
+-			return nil, err
++			if err := setupIPChains(ctx, iptables.IPv4, ipt.config); err != nil {
++				return nil, err
++			}
+ 		}
+ 
+ 		// Make sure on firewall reload, first thing being re-played is chains creation
+@@ -67,9 +71,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
+ 			log.G(ctx).WithError(err).Debug("Loading ip6_tables")
+ 		}
+ 
+-		removeIPChains(ctx, iptables.IPv6)
++		var err error
++		if !setupFirstIPChains(ctx, iptables.IPv6, ipt.config) {
++			removeIPChains(ctx, iptables.IPv6)
+ 
+-		err := setupIPChains(ctx, iptables.IPv6, ipt.config)
++			err = setupIPChains(ctx, iptables.IPv6, ipt.config)
++		}
+ 		if err != nil {
+ 			// If the chains couldn't be set up, it's probably because the kernel has no IPv6
+ 			// support, or it doesn't have module ip6_tables loaded. It won't be possible to
+@@ -118,6 +125,64 @@ func (ipt *Iptabler) FilterForwardDrop(ctx context.Context, ipv firewaller.IPVer
+ 	return nil
+ }
+ 
++// setupFirstIPChains does the same as setupIPChains if there's nothing of
++// Docker in the tables yet, like after a boot. It takes three processes, where
++// removing and making each chain and each jump by itself takes fifty. It
++// returns false if it has changed nothing.
++func setupFirstIPChains(ctx context.Context, version iptables.IPVersion, iptCfg firewaller.Config) bool {
++	if iptCfg.WSL2Mirrored {
++		return false
++	}
++	iptable := iptables.GetIptable(version)
++	var rules strings.Builder
++	for _, t := range []struct {
++		table  iptables.Table
++		chains []string
++		rules  []string
++	}{
++		{
++			table:  iptables.Nat,
++			chains: []string{dockerChain},
++			rules: []string{
++				"-A PREROUTING -m addrtype --dst-type LOCAL -j " + dockerChain,
++				"-A OUTPUT -m addrtype --dst-type LOCAL -j " + dockerChain + notLoopback(version, iptCfg.Hairpin),
++			},
++		},
++		{
++			table:  iptables.Filter,
++			chains: []string{dockerChain, DockerForwardChain, dockerBridgeChain, dockerCTChain, dockerInternalChain},
++			rules: []string{
++				"-I FORWARD -j " + DockerForwardChain,
++				"-A " + DockerForwardChain + " -j " + dockerCTChain,
++				"-A " + DockerForwardChain + " -j " + dockerInternalChain,
++				"-A " + DockerForwardChain + " -j " + dockerBridgeChain,
++			},
++		},
++	} {
++		// Every chain, and every rule that leads to one, has its name in it.
++		if out, err := iptable.Raw("-t", string(t.table), "-S"); err != nil || bytes.Contains(out, []byte(dockerChain)) {
++			return false
++		}
++		fmt.Fprintf(&rules, "*%s\n", t.table)
++		for _, chain := range t.chains {
++			fmt.Fprintf(&rules, ":%s - [0:0]\n", chain)
++		}
++		fmt.Fprintf(&rules, "%s\nCOMMIT\n", strings.Join(t.rules, "\n"))
++	}
++	if err := iptable.Restore(rules.String()); err != nil {
++		log.G(ctx).WithError(err).Warn("setting up the firewall step by step")
++		return false
++	}
++	return true
++}
++
++func notLoopback(version iptables.IPVersion, hairpin bool) string {
++	if hairpin {
++		return ""
++	}
++	return " ! --dst " + loopbackAddress(version)
++}
++
+ func setupIPChains(ctx context.Context, version iptables.IPVersion, iptCfg firewaller.Config) (retErr error) {
+ 	iptable := iptables.GetIptable(version)
+ 
+diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
+index 0124938..2bb6b86 100644
+--- a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
++++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"regexp"
+ 	"slices"
+ 	"strings"
+ 	"testing"
+@@ -16,6 +17,7 @@ import (
+ 	"github.com/moby/moby/v2/daemon/libnetwork/types"
+ 	"github.com/moby/moby/v2/internal/testutil/netnsutils"
+ 	"gotest.tools/v3/assert"
++	is "gotest.tools/v3/assert/cmp"
+ 	"gotest.tools/v3/golden"
+ 	"gotest.tools/v3/icmd"
+ 	"gotest.tools/v3/skip"
+@@ -148,6 +150,30 @@ func TestIptabler(t *testing.T) {
+ 	}
+ }
+ 
++// Chains are set up at once if there are none, and one by one if there are.
++func TestSetupChainsAgain(t *testing.T) {
++	skip.If(t, iptables.UsingFirewalld(), "firewalld is running in the host netns, it can't modify rules in the test's netns")
++	defer netnsutils.SetupTestOSContext(t, netnsutils.WithSetNsHandles(false))()
++
++	for _, version := range []iptables.IPVersion{iptables.IPv4, iptables.IPv6} {
++		config := firewaller.Config{IPv4: true, IPv6: true}
++		assert.Check(t, setupFirstIPChains(context.Background(), version, config))
++		cmd := "iptables-save"
++		if version == iptables.IPv6 {
++			cmd = "ip6tables-save"
++		}
++		rules := func() string {
++			out := icmd.RunCommand(cmd, "-t", "filter").Combined() + icmd.RunCommand(cmd, "-t", "nat").Combined()
++			return regexp.MustCompile("(?m)^#.*$").ReplaceAllString(out, "")
++		}
++		first := rules()
++		assert.Check(t, !setupFirstIPChains(context.Background(), version, config), "there's something of Docker in the tables")
++		removeIPChains(context.Background(), version)
++		assert.NilError(t, setupIPChains(context.Background(), version, config))
++		assert.Check(t, is.Equal(rules(), first))
++	}
++}
++
+ func testIptabler(t *testing.T, tn string, config firewaller.Config, netConfig firewaller.NetworkConfig, bindLocalhost bool, resName string) {
+ 	defer netnsutils.SetupTestOSContext(t, netnsutils.WithSetNsHandles(false))()
+ 
+diff --git a/daemon/libnetwork/iptables/iptables.go b/daemon/libnetwork/iptables/iptables.go
+index f6a53d2..4cfa306 100644
+--- a/daemon/libnetwork/iptables/iptables.go
++++ b/daemon/libnetwork/iptables/iptables.go
+@@ -403,6 +403,28 @@ func (iptable IPTable) RawCombinedOutputNative(args ...string) error {
+ 	return nil
+ }
+ 
++// Restore makes the changes in rules, which are in the format of iptables-save,
++// with a single process: all of those to a table, or none. It leaves everything
++// else that's in the tables alone.
++func (iptable IPTable) Restore(rules string) error {
++	if err := initCheck(); err != nil {
++		return err
++	}
++	path := iptablesPath
++	if iptable.ipVersion == IPv6 {
++		path = ip6tablesPath
++	}
++	if path == "" || firewalldRunning {
++		return errors.New("iptables-restore can't be used")
++	}
++	cmd := exec.CommandContext(context.TODO(), path+"-restore", "--wait", "--noflush")
++	cmd.Stdin = strings.NewReader(rules)
++	if output, err := cmd.CombinedOutput(); err != nil {
++		return fmt.Errorf("%s failed: %s (%w)", cmd.Path, output, err)
++	}
++	return nil
++}
++
+ // ExistChain checks if a chain exists
+ func (iptable IPTable) ExistChain(chain string, table Table) bool {
+ 	_, err := iptable.Raw("-t", string(table), "-nL", chain)

@@ -2,8 +2,8 @@
 //
 // `docker run --rm` needn't. Docker deletes such a container when it ends, and also when it finds one after a
 // power cut, so nothing is lost if it never got to the disk, unless it writes to something that stays. And who
-// waits for its removal is told when it has ended. The removal itself takes some 15 ms more, and only requests
-// that could notice wait for it.
+// waits for its removal is told when its process has ended (image/moby, patch 06). Taking down its network and
+// removing it takes some 20 ms more, and only requests that could notice wait for it.
 //
 // Whatever isn't a plain request like the docker command sends them takes the usual way.
 
@@ -26,6 +26,7 @@ const REMOVAL: Duration = Duration::from_secs(2);
 struct Brief {
     name: String,
     keeps: bool,
+    claims: bool,
     ended: Option<Instant>,
 }
 
@@ -46,6 +47,8 @@ pub fn forget() {
 }
 
 async fn until_removed() {
+    // Others may end in the meantime, all the time.
+    let asked = Instant::now();
     loop {
         let removed = GONE.notified();
         tokio::pin!(removed);
@@ -53,7 +56,7 @@ async fn until_removed() {
         let left = {
             let mut brief = BRIEF.lock().unwrap();
             brief.retain(|_, c| c.ended.is_none_or(|t| t.elapsed() < REMOVAL));
-            brief.values().filter_map(|c| c.ended).map(|t| REMOVAL.saturating_sub(t.elapsed())).max()
+            brief.values().filter_map(|c| c.ended).filter(|t| *t <= asked).map(|t| REMOVAL.saturating_sub(t.elapsed())).max()
         };
         let Some(left) = left else { return };
         let _ = tokio::time::timeout(left, removed).await;
@@ -79,6 +82,7 @@ struct Talk {
     create: Option<String>,
     login: bool,
     keeps: bool,
+    claims: bool,
     ends: Option<String>,
     /// Output, a log or files, which confirm nothing once they've begun.
     stream: bool,
@@ -119,6 +123,22 @@ fn keeps(create: &Value) -> bool {
                 _ => true,
             }
         })
+}
+
+/// Whether a container has something that others could want, or see, right after its process has ended: a published
+/// port, an address or a name of its own in a network, or other processes, which aren't stopped along with it.
+fn claims(create: &Value) -> bool {
+    let h = &create["HostConfig"];
+    let some = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    let mut networks = create["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flat_map(|e| e.values());
+    ["PortBindings", "PublishAllPorts", "PidMode"].iter().any(|k| some(&h[k])) || networks.any(|n| some(&n["IPAMConfig"]) || some(&n["Aliases"]))
 }
 
 impl Talk {
@@ -173,6 +193,7 @@ impl Talk {
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
             if v["HostConfig"]["AutoRemove"] == true {
                 self.keeps = keeps(&v);
+                self.claims = claims(&v);
                 self.at_once = !self.keeps;
             } else {
                 self.create = None;
@@ -211,7 +232,7 @@ impl Talk {
         upgrade |= raw;
         let mut brief = BRIEF.lock().unwrap();
         let mut hold = true;
-        let mut early = false;
+        let mut early = None;
         match parts[..] {
             ["_ping"] | ["version"] => (self.at_once, hold) = (true, false),
             ["containers", "create"] if method == "POST" => {
@@ -231,7 +252,8 @@ impl Talk {
                         self.at_once = !c.keeps;
                         hold = c.ended.is_some();
                         if *what == ["wait"] && param("condition") == "removed" {
-                            early = true;
+                            // What it wrote to something that stays goes to the disk with Docker's last steps.
+                            early = Some(if c.keeps || c.claims { "condition=next-exit" } else { "condition=firdock-ended" });
                             self.ends = Some(id);
                         }
                     }
@@ -245,9 +267,9 @@ impl Talk {
         }
         hold &= brief.values().any(|c| c.ended.is_some());
         drop(brief);
-        if early {
+        if let Some(condition) = early {
             let line = find(all, b"\r\n").unwrap_or(0);
-            let first = String::from_utf8_lossy(&all[..line]).replace("condition=removed", "condition=next-exit");
+            let first = String::from_utf8_lossy(&all[..line]).replace("condition=removed", condition);
             let shift = first.len() - line;
             all.splice(..line, first.into_bytes());
             return self.rest(all, end + shift, length, upgrade, chunked, hold);
@@ -284,7 +306,7 @@ impl Talk {
                 if brief.len() >= MAX_BRIEF {
                     brief.clear();
                 }
-                brief.insert(id.to_string(), Brief { name: name.clone(), keeps: self.keeps, ended: None });
+                brief.insert(id.to_string(), Brief { name: name.clone(), keeps: self.keeps, claims: self.claims, ended: None });
             }
             // Refused, or not like Docker answers.
             if id.is_some() || !self.buf.starts_with(b"HTTP/1.1 201") || self.buf.len() > MAX_HEAD {
@@ -348,7 +370,7 @@ mod tests {
         assert!(t.answer(&created(ID)), "nothing of it has to be on disk");
         // The same connection goes on with the wait.
         let (sent, hold) = t.ask(post(&format!("/containers/{ID}/wait?condition=removed"), ""));
-        assert!(String::from_utf8(sent).unwrap().starts_with(&format!("POST /v1.47/containers/{ID}/wait?condition=next-exit HTTP/1.1\r\n")) && !hold);
+        assert!(String::from_utf8(sent).unwrap().starts_with(&format!("POST /v1.47/containers/{ID}/wait?condition=firdock-ended HTTP/1.1\r\n")) && !hold);
         assert!(t.answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"));
         assert!(!other.ask(post("/containers/job/start", "")).1 && other.answer(b"HTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!other.ask(b"GET /v1.47/containers/json?all=1 HTTP/1.1\r\n\r\n".to_vec()).1, "it still runs");
@@ -437,6 +459,38 @@ mod tests {
             assert!(t.answer(&answer[half..]) && t.create.is_none());
         }
         gone(&id);
+    }
+
+    #[test]
+    fn what_others_could_want_is_given_back_first() {
+        let c = |v: Value| claims(&v);
+        let usual = json!({"HostConfig": {"PortBindings": {}, "PublishAllPorts": false, "PidMode": ""}, "NetworkingConfig": {"EndpointsConfig": {"default": {"IPAMConfig": null, "Aliases": null}}}});
+        assert!(!c(json!({})) && !c(usual));
+        assert!(c(json!({"HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}})) && c(json!({"HostConfig": {"PublishAllPorts": true}})));
+        assert!(c(json!({"HostConfig": {"PidMode": "host"}})));
+        assert!(c(json!({"NetworkingConfig": {"EndpointsConfig": {"n": {"IPAMConfig": {"IPv4Address": "10.0.0.5"}}}}})));
+        assert!(c(json!({"NetworkingConfig": {"EndpointsConfig": {"n": {"Aliases": ["db"]}}}})));
+        // It's told that it can go when it has stopped, not when its process has ended.
+        let id = "d".repeat(64);
+        let mut t = Talk::default();
+        t.ask(post("/containers/create", r#"{"HostConfig":{"AutoRemove":true,"PublishAllPorts":true}}"#));
+        t.answer(&created(&id));
+        let (sent, _) = t.ask(post(&format!("/containers/{id}/wait?condition=removed"), ""));
+        assert!(String::from_utf8(sent).unwrap().contains("condition=next-exit HTTP/1.1"));
+        gone(&id);
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_what_ends_later() {
+        let (first, later) = ("e".repeat(64), "f".repeat(64));
+        let ended = |id: &str| BRIEF.lock().unwrap().insert(id.to_string(), Brief { name: String::new(), keeps: false, claims: false, ended: Some(Instant::now()) });
+        ended(&first);
+        let wait = tokio::spawn(until_removed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ended(&later);
+        gone(&first);
+        assert!(tokio::time::timeout(Duration::from_millis(500), wait).await.is_ok());
+        gone(&later);
     }
 
     #[test]
