@@ -27,6 +27,8 @@ pub struct Config {
     /// Someone is already waiting for Docker, so it starts along with the VM.
     pub docker: bool,
     pub docker_sock: String,
+    /// macOS has a proxy.
+    pub proxies: bool,
 }
 
 // Linux starts with 384 MB, and the guest's agent adds the rest of the VM's memory when it's needed, each
@@ -134,7 +136,8 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         let docker = if c.docker { " firdock.docker" } else { "" };
         // For containers that get Docker's socket by this path (crates/agent/src/macsock.rs).
         let sock = c.docker_sock.replace('\\', "\\134").replace(' ', "\\040").replace('"', "\\042");
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{docker}{extra}")));
+        let proxies = if c.proxies { " firdock.proxies" } else { "" };
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{docker}{proxies}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);

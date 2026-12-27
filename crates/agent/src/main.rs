@@ -7,11 +7,13 @@ mod files;
 mod gateway;
 mod late;
 mod localhost;
+mod mac;
 mod machines;
 mod macsock;
 mod netlink;
 mod ports;
 mod queue;
+mod proxy;
 mod state;
 mod swarm;
 #[path = "../../../common/dns.rs"]
@@ -36,6 +38,7 @@ const PORT_DOCKER: u32 = 1024;
 const PORT_DIAL: u32 = 1025;
 const PORT_CONTROL: u32 = 1026;
 const PORT_API: u32 = 1027;
+const PORT_LEND: u32 = 1030;
 const HOST_CID: u32 = 2;
 const WORKERS: usize = 4;
 const DOCKER_WAIT_TRIES: u32 = 6000;
@@ -98,6 +101,7 @@ pub async fn docker_started() {
 // Starts Docker if needed, and connects once its socket is up.
 async fn connect_docker() -> Option<UnixStream> {
     want_docker();
+    mac::has_certificates().await;
     for _ in 0..DOCKER_WAIT_TRIES {
         if let Ok(d) = UnixStream::connect(DOCKER_SOCK).await {
             return Some(d);
@@ -186,7 +190,7 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
         let mut daemon = Command::new(name);
         daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null());
         // Builds don't look at Docker's default runtime.
-        daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun");
+        daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun").envs(proxy::for_docker());
         if let Some(group) = &group {
             let fd = group.as_raw_fd();
             // "0" is whoever writes it.
@@ -440,6 +444,15 @@ async fn control(mut s: VsockStream) {
             "machines" => u8::from(machines::any_running()).to_string(),
             "ip" => address::current().map(|i| i.to_string()).unwrap_or_default(),
             "ca" => edge::ca_pem().replace('\n', "\\n"),
+            // They have changed on the Mac.
+            "certificates" => {
+                mac::update_certificates().await;
+                "ok".into()
+            }
+            "proxies" => {
+                proxy::set(parts.next() == Some("true")).await;
+                "ok".into()
+            }
             "time" => {
                 if let (Some(secs), Some(nanos)) = (parts.next().and_then(|t| t.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
                     set_time(secs, nanos);
@@ -676,6 +689,9 @@ where
 
 async fn agent() {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(RUN_DIR);
+    listen(PORT_LEND, mac::offered);
+    mac::start();
+    proxy::start();
     tokio::spawn(run_engine());
     tokio::spawn(async {
         if let Err(e) = localhost::run().await {

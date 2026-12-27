@@ -1,6 +1,6 @@
 // Background daemon: boots the VM, then serves docker.sock, port forwards, DNS and control.
 use crate::lists::Lists;
-use crate::{dns, localhost, relay};
+use crate::{dns, lend, localhost, relay};
 use crate::vm::{self, Config, Vm};
 use crate::watch::{Batch, Watches};
 use crate::Paths;
@@ -61,7 +61,7 @@ fn load_mac(path: &str) -> std::io::Result<String> {
     Ok(m)
 }
 
-async fn control_call(vm: &Vm, line: &str) -> Result<String, String> {
+pub async fn control_call(vm: &Vm, line: &str) -> Result<String, String> {
     let call = async {
         let mut s = vm.connect(PORT_CONTROL).await?;
         s.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
@@ -926,6 +926,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         engine.asleep.store(false, Ordering::SeqCst);
     }
 
+    let mut lender = lend::start();
     let memory = env_num("FIRDOCK_MEMORY_GIB", DEFAULT_MAX_MEMORY_GIB.min(host_memory() / (2 << 30)).max(1)) << 30;
     let cfg = Config {
         kernel: p.kernel.clone(),
@@ -940,6 +941,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         fast_disk: std::env::var("FIRDOCK_DISK_SYNC").is_ok_and(|v| v == "fsync"),
         docker: engine.docker_wanted.load(Ordering::SeqCst),
         docker_sock: p.docker_sock.clone(),
+        proxies: lender.proxies(),
     };
     // A VM that was just stopped can still hold the disks for a moment, which macOS reports as an
     // invalid attachment. Starting again right after a stop must not fail on that.
@@ -985,6 +987,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
     // The app shows the address.
     state.send_modify(|_| {});
     tokio::spawn(time_sync(vm.clone()));
+    tokio::spawn(lender.serve(vm.clone()));
     tokio::spawn(follow_guest(vm.clone(), engine.clone(), state));
     tokio::spawn(tell_guest(vm.clone(), engine.watches.clone(), told));
     tokio::spawn(localhost::serve(vm.clone()));
