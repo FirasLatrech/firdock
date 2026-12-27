@@ -24,7 +24,6 @@ struct Found {
 }
 
 pub(super) struct Welcome {
-    focus: FocusHandle,
     left_out: HashSet<&'static str>,
     /// Whether plain `docker` should go to Firdock, if the user has said so.
     take_over: Option<bool>,
@@ -43,7 +42,7 @@ fn holds(items: &[ImportItem]) -> Option<String> {
 
 impl Root {
     pub(super) fn open_welcome(&mut self, cx: &mut Context<Self>) {
-        self.welcome = Some(Welcome { focus: cx.focus_handle(), left_out: HashSet::new(), take_over: None, outcomes: HashMap::new(), working: false, finished: false, found: None });
+        self.welcome = Some(Welcome { left_out: HashSet::new(), take_over: None, outcomes: HashMap::new(), working: false, finished: false, found: None });
         self.look_at_steps(&LOOKED_AT, cx);
         cx.spawn(async move |this, cx| {
             let found = cx
@@ -66,6 +65,13 @@ impl Root {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Escape: not while something is being done, which can't be stopped halfway.
+    pub(super) fn leave_welcome(&mut self, cx: &mut Context<Self>) {
+        if self.welcome.as_ref().is_some_and(|w| !w.working) {
+            self.close_welcome(cx);
+        }
     }
 
     fn close_welcome(&mut self, cx: &mut Context<Self>) {
@@ -193,8 +199,7 @@ impl Root {
 
     pub(super) fn render_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let w = self.welcome.as_ref()?;
-        let (working, finished, found, focus) = (w.working, w.finished, w.found.clone(), w.focus.clone());
-        keep_keyboard(&focus, window, cx);
+        let (working, finished, found) = (w.working, w.finished, w.found.clone());
         let failed = w.outcomes.values().any(|o| matches!(o, Outcome::Failed(_)));
         let (name, context) = (crate::channel::name(), crate::channel::context());
         let other = self.step("current").and_then(|s| s.other.clone());
@@ -258,7 +263,6 @@ impl Root {
         let room = window.viewport_size().height - px(190.);
         Some(
             overlay()
-                .track_focus(&focus)
                 .child(
                     modal_card(540.)
                         .child(div().text_size(px(17.)).text_color(text()).child(title))
@@ -279,10 +283,11 @@ impl Root {
                                     })))
                                 })
                                 .when(finished && failed, |d| d.child(button("w-again", "Try again", false).on_click(cx.listener(|t, _, _, cx| t.set_up(cx)))))
+                                // It has the keyboard, so Return goes on.
                                 .child(if finished || nothing_left {
-                                    button("w-done", "Done", true).on_click(cx.listener(|t, _, _, cx| t.close_welcome(cx)))
+                                    button("w-done", "Done", true).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| t.close_welcome(cx)))
                                 } else {
-                                    button("w-go", if working { "Setting up…" } else { "Set up" }, true).when(working, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                    button("w-go", if working { "Setting up…" } else { "Set up" }, true).track_focus(&self.dialog_focus).when(working, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
                                         if !working {
                                             t.set_up(cx);
                                         }
@@ -290,13 +295,6 @@ impl Root {
                                 }),
                         ),
                 )
-                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
-                    "escape" if !working => t.close_welcome(cx),
-                    "enter" if working || !focus.is_focused(window) => {}
-                    "enter" if !finished && !nothing_left => t.set_up(cx),
-                    "enter" => t.close_welcome(cx),
-                    _ => {}
-                }))
                 .into_any_element(),
         )
     }

@@ -84,7 +84,7 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_import(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_import(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let i = self.import.as_ref()?;
         let total: u64 = i.items.iter().filter(|x| i.checked.contains(&x.name)).map(|x| x.size).sum();
         let fits = total + IMPORT_MARGIN <= i.free;
@@ -133,7 +133,7 @@ impl Root {
                 .child(div().text_xs().text_color(muted()).child("Your source engine isn't being changed."))
                 .into_any_element()
         } else if i.loading {
-            div().flex().flex_1().items_center().justify_center().text_xs().text_color(faint()).child("Reading what's there…").into_any_element()
+            div().flex().flex_1().items_center().justify_center().text_xs().text_color(muted()).child("Reading what's there…").into_any_element()
         } else if i.items.is_empty() {
             empty_state("box", "Nothing to import", "This engine has no containers, volumes or images.").into_any_element()
         } else {
@@ -150,6 +150,11 @@ impl Root {
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("imp-{kind}-{}", item.name)))
+                            .focusable()
+                            .tab_stop(true)
+                            .border_1()
+                            .border_color(white(0.))
+                            .focus_visible(ring)
                             .flex()
                             .flex_none()
                             .items_center()
@@ -158,9 +163,9 @@ impl Root {
                             .px_2()
                             .rounded_md()
                             .hover(|s| s.bg(white(0.04)))
-                            .child(div().flex().flex_none().items_center().justify_center().size(px(14.)).rounded_sm().border_1().border_color(if on { accent() } else { white(0.2).into() }).when(on, |d| d.bg(accent()).child(icon("check", 10.).text_color(rgb(0x16161a)))))
+                            .child(check_box(on))
                             .child(div().flex_1().min_w_0().truncate().text_sm().text_color(text()).child(item.name.clone()))
-                            .when(!item.detail.is_empty(), |d| d.child(div().flex_shrink().min_w_0().truncate().text_xs().text_color(faint()).child(item.detail.clone())))
+                            .when(!item.detail.is_empty(), |d| d.child(div().flex_shrink().min_w_0().truncate().text_xs().text_color(muted()).child(item.detail.clone())))
                             .when(item.size > 0, |d| d.child(div().flex_none().text_xs().text_color(muted()).child(data::fmt_bytes(item.size))))
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 if let Some(i) = t.import.as_mut() {
@@ -189,10 +194,11 @@ impl Root {
             overlay()
                 .child(
                     modal_card(600.)
-                        .h(px(520.))
+                        .h((window.viewport_size().height - px(40.)).min(px(520.)))
+                        .track_focus(&self.dialog_focus)
                         .child(div().flex().flex_none().items_center().justify_between().mb_3().child(div().text_color(text()).child("Import")).child(tabs))
                         .child(body)
-                        .children(error.map(|e| div().flex_none().mt_2().text_xs().text_color(red()).child(e)))
+                        .children(error.map(|e| div().flex_none().mt_2().text_xs().text_color(red()).child(explain(&e).short)))
                         .when(!fits && selected > 0 && !done, |d| d.child(div().flex_none().mt_2().text_xs().text_color(red()).child("That won't fit. Choose less, keeping 5 GB free.")))
                         .child(
                             div()
@@ -208,10 +214,17 @@ impl Root {
                                             .id("imp-start")
                                             .flex()
                                             .items_center()
-                                            .gap_1()
                                             .text_xs()
                                             .text_color(if start_new { text() } else { muted() })
-                                            .child(icon("check", 12.).text_color(if start_new { accent() } else { faint() }))
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .px_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(white(0.))
+                                            .focus_visible(ring)
+                                            .gap_2()
+                                            .child(check_box(start_new))
                                             .child("Start containers after")
                                             .on_click(cx.listener(|t, _, _, cx| {
                                                 if let Some(i) = t.import.as_mut() {

@@ -18,11 +18,12 @@ pub(super) enum Page {
     Updates,
     Reset,
 }
+
 const PAGES: [(Page, &str); 5] = [(Page::General, "General"), (Page::Resources, "Resources"), (Page::Docker, "Docker engine"), (Page::Updates, "Updates"), (Page::Reset, "Reset")];
 
 /// What the user is asked before it's done.
 #[derive(Clone, Copy, PartialEq)]
-enum Question {
+pub(super) enum Question {
     Restart,
     ApplyDocker,
     BuiltInDocker,
@@ -46,13 +47,13 @@ pub(super) struct State {
     looking: bool,
     /// The window is in front, so somebody may be looking.
     pub active: bool,
-    question: Option<Question>,
+    pub question: Option<Question>,
+    /// What's shown is known, or on its way.
+    pub looked: bool,
     /// What's going on that keeps everything else on the page waiting.
     working: Option<&'static str>,
     mistake: Option<Mistake>,
     applied: bool,
-    /// The keyboard while a question is asked.
-    focus: FocusHandle,
     word: Entity<TextInput>,
     editor: Entity<CodeField>,
 }
@@ -82,30 +83,42 @@ impl State {
             looking: false,
             active: true,
             question: None,
+            looked: false,
             working: None,
             mistake: None,
             applied: false,
-            focus: cx.focus_handle(),
             word,
             editor,
         }
     }
 }
 
+impl State {
+    /// The field that a question begins with.
+    pub(super) fn field(&self, cx: &App) -> Option<FocusHandle> {
+        (self.question == Some(Question::Reset)).then(|| self.word.read(cx).focus.clone())
+    }
+}
+
 impl Root {
-    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        self.section = Section::Settings;
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = SECTIONS.iter().position(|s| s.0 == Section::Settings);
+        self.go_to_section(at.unwrap_or(0), window, cx);
+    }
+
+    /// Finds out how everything is, in the background.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        self.setup.looked = true;
         self.look_at_steps(&STEPS, cx);
         self.load_config(cx);
         self.look_at_use(cx);
-        cx.notify();
     }
 
     /// Someone comes back from a terminal or from System Settings, where they may have changed something.
     pub(super) fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.setup.active = window.is_window_active();
         if self.setup.active && self.section == Section::Settings && self.setup.working.is_none() {
-            self.open_settings(cx);
+            self.look(cx);
         }
     }
 
@@ -218,13 +231,15 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let mut last = None;
             loop {
-                let now = cx.background_spawn(async move { data::overview().and_then(|o| data::cpu_time(o.vm_pid?)).map(|t| (std::time::Instant::now(), t)) }).await;
+                let vm = cx.background_spawn(async move { data::overview().and_then(|o| Some((data::cpu_time(o.vm_pid?)?, data::footprint(o.vm_pid?)?))) }).await;
+                let (now, memory) = (vm.map(|v| (std::time::Instant::now(), v.0)), vm.map(|v| v.1));
                 let used = last.zip(now).map(|((then, before), (at, after)): ((std::time::Instant, Duration), (std::time::Instant, Duration))| after.saturating_sub(before).as_secs_f32() / (at - then).as_secs_f32().max(0.1));
                 last = now;
                 let go_on = this.update(cx, |t, cx| {
-                    let shown = |c: Option<f32>| c.map(|c| (c * 10.).round() as i32);
-                    if shown(t.setup.cpu) != shown(used) {
-                        t.setup.cpu = used;
+                    // Only a change on screen is worth a redraw.
+                    let shown = |c: Option<f32>, m: Option<u64>| (c.map(|c| (c * 10.).round() as i32), m.map(data::fmt_bytes));
+                    if shown(t.setup.cpu, t.vm_memory) != shown(used, memory) {
+                        (t.setup.cpu, t.vm_memory) = (used, memory);
                         cx.notify();
                     }
                     t.setup.looking = t.setup.active && t.section == Section::Settings && t.setup.page == Page::Resources;
@@ -239,7 +254,10 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.setup.looked {
+            self.look(cx);
+        }
         let page = self.setup.page;
         let mut bar = top_bar().child(pane_title("Settings".into()));
         for (p, label) in PAGES {
@@ -283,7 +301,6 @@ impl Root {
                         .child(content),
                 ),
             )
-            .children(self.settings_question(window, cx))
             .into_any_element()
     }
 
@@ -344,7 +361,7 @@ impl Root {
         let Some(c) = self.setup.config.clone() else { return div().mt_4().text_xs().text_color(muted()).child("Looking…") };
         let on = self.engine == Engine::Running && !self.asleep;
         let gb = 1u64 << 30;
-        let memory = self.memory.filter(|_| on);
+        let memory = self.vm_memory.filter(|_| on);
         let cpu = self.setup.cpu.filter(|_| on);
         let used = |now: Option<String>| now.unwrap_or(if on { "Measuring…" } else { "Nothing is used while the VM is off." }.into());
         let limits = vec![
@@ -399,7 +416,7 @@ impl Root {
         let Some(s) = c.get(name) else { return div().into_any_element() };
         let moving = self.setup.moving.filter(|(n, _)| *n == name).map(|(_, v)| v);
         let value = moving.unwrap_or(s.value.as_u64().unwrap_or(s.least));
-        let range = Range { least: s.least, most: s.most, value, used: used.unwrap_or(0.) };
+        let range = Reach { least: s.least, most: s.most, value, used: used.unwrap_or(0.) };
         let root = cx.entity().downgrade();
         let control = slider(name, range, moving.is_some(), move |v, last, _, cx| {
             let _ = root.update(cx, |t, cx| {
@@ -569,7 +586,7 @@ impl Root {
 
     /// "9 containers, 6 images and 1 machine".
     fn contents(&self) -> Option<String> {
-        let count = |n: usize, one: &str| (n > 0).then(|| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") });
+        let count = |n: usize, one: &str| (n > 0).then(|| plural(n, one));
         let all: Vec<String> = [count(self.containers.len(), "container"), count(self.images.len(), "image"), count(self.volumes.len(), "volume"), count(self.machines.len(), "machine")].into_iter().flatten().collect();
         let (last, rest) = all.split_last()?;
         Some(if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) })
@@ -642,7 +659,7 @@ impl Root {
         .detach();
     }
 
-    fn settings_question(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn settings_question(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let q = self.setup.question?;
         let name = crate::channel::name();
         let n = self.containers.iter().filter(|c| c.running()).count();
@@ -665,21 +682,22 @@ impl Root {
         };
         let typed = self.setup.word.read(cx).value.trim().eq_ignore_ascii_case(RESET_WORD);
         let ready = q != Question::Reset || typed;
-        let (word, focus) = (self.setup.word.clone(), self.setup.focus.clone());
-        let writing = word.read(cx).focus.clone();
-        if q == Question::Reset && !focus.contains_focused(window, cx) {
-            window.focus(&writing);
-        }
-        keep_keyboard(&focus, window, cx);
+        let word = self.setup.word.clone();
         Some(
             overlay()
-                .track_focus(&focus)
                 .child(
                     modal_card(420.)
                         .child(div().text_color(text()).child(title))
                         .child(div().mt_1().text_sm().text_color(muted()).child(body))
                         .when(q == Question::Reset, |d| {
-                            d.child(div().mt_4().mb_1().text_xs().text_color(muted()).child(format!("Type {RESET_WORD} to go on:"))).child(field(&word, None, window, cx))
+                            // Return in the field goes on once the word is right.
+                            let field = div().child(field(&word, None, window, cx)).on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
+                                if ready && e.keystroke.key == "enter" {
+                                    cx.stop_propagation();
+                                    t.do_it(q, cx);
+                                }
+                            }));
+                            d.child(div().mt_4().mb_1().text_xs().text_color(muted()).child(format!("Type {RESET_WORD} to go on:"))).child(field)
                         })
                         .child(
                             div()
@@ -691,21 +709,13 @@ impl Root {
                                     t.setup.question = None;
                                     cx.notify();
                                 })))
-                                .child(button("q-go", label, true).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                .child(button("q-go", label, true).track_focus(&self.dialog_focus).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
                                     if ready {
                                         t.do_it(q, cx);
                                     }
                                 }))),
                         ),
                 )
-                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
-                    "escape" => {
-                        t.setup.question = None;
-                        cx.notify();
-                    }
-                    "enter" if ready && (focus.is_focused(window) || writing.is_focused(window)) => t.do_it(q, cx),
-                    _ => {}
-                }))
                 .into_any_element(),
         )
     }

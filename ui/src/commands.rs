@@ -1,37 +1,127 @@
-//! What the app does from the keyboard and the Mac's menu bar.
+//! What the app does from the keyboard and the Mac's menu bar, in one list. The window handles most of these
+//! in `ui/keyboard.rs`. A menu item whose command nothing handles right now is grey.
 use gpui::*;
 
-actions!(firdock, [Quit, CloseWindow, OpenSettings, Undo, Redo, Cut, Copy, Paste, SelectAll]);
+actions!(
+    firdock,
+    [
+        About, CheckForUpdates, OpenSettings, HideApp, HideOthers, ShowAll, Quit, OpenWindow, CloseWindow, Minimize, Zoom, FullScreen, NewMachine, ImportWork, Undo, Redo, Cut, Copy, Paste, SelectAll, Find,
+        Palette, Refresh, NextTab, PreviousTab, ToggleWrap, ToggleTimes, PreviousError, NextError, StartStop, Restart, OpenInBrowser, OpenShell, Delete
+    ]
+);
+
+/// Shows the section at this place in the sidebar.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = firdock, no_json)]
+pub struct ShowSection(pub usize);
+
+fn bindings(cx: &App) -> Vec<KeyBinding> {
+    // On a French keyboard the digits need Shift. macOS moves shortcuts to the key itself, and so does this.
+    let mapper = cx.keyboard_mapper().clone();
+    let key = |keys: &str, action: Box<dyn Action>| KeyBinding::load(keys, action, None, true, None, mapper.as_ref()).expect("a shortcut that can't be read");
+    let mut all = vec![
+        key("cmd-,", OpenSettings.boxed_clone()),
+        key("cmd-h", HideApp.boxed_clone()),
+        key("alt-cmd-h", HideOthers.boxed_clone()),
+        key("cmd-q", Quit.boxed_clone()),
+        key("cmd-0", OpenWindow.boxed_clone()),
+        key("cmd-w", CloseWindow.boxed_clone()),
+        key("cmd-m", Minimize.boxed_clone()),
+        key("ctrl-cmd-f", FullScreen.boxed_clone()),
+        key("cmd-z", Undo.boxed_clone()),
+        key("shift-cmd-z", Redo.boxed_clone()),
+        key("cmd-x", Cut.boxed_clone()),
+        key("cmd-c", Copy.boxed_clone()),
+        key("cmd-v", Paste.boxed_clone()),
+        key("cmd-a", SelectAll.boxed_clone()),
+        key("cmd-f", Find.boxed_clone()),
+        key("cmd-k", Palette.boxed_clone()),
+        key("cmd-r", Refresh.boxed_clone()),
+        key("ctrl-tab", NextTab.boxed_clone()),
+        key("ctrl-shift-tab", PreviousTab.boxed_clone()),
+        key("alt-cmd-up", PreviousError.boxed_clone()),
+        key("alt-cmd-down", NextError.boxed_clone()),
+        key("cmd-.", StartStop.boxed_clone()),
+        key("shift-cmd-r", Restart.boxed_clone()),
+        key("cmd-o", OpenInBrowser.boxed_clone()),
+        key("cmd-t", OpenShell.boxed_clone()),
+        key("cmd-backspace", Delete.boxed_clone()),
+    ];
+    all.extend((0..9).map(|i| key(&format!("cmd-{}", i + 1), ShowSection(i).boxed_clone())));
+    all
+}
 
 pub fn install(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-z", Undo, None),
-        KeyBinding::new("shift-cmd-z", Redo, None),
-        KeyBinding::new("cmd-x", Cut, None),
-        KeyBinding::new("cmd-c", Copy, None),
-        KeyBinding::new("cmd-v", Paste, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
-    ]);
+    cx.bind_keys(bindings(cx));
+    cx.on_keyboard_layout_change(|cx| {
+        cx.clear_key_bindings();
+        cx.bind_keys(bindings(cx));
+        cx.set_menus(menus());
+    })
+    .detach();
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenSettings, cx| crate::open_settings(cx));
-    cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(w) = cx.active_window() {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &About, _| crate::mac::about());
+    cx.on_action(|_: &OpenWindow, cx| crate::open_window(cx));
+    in_window(cx, |_: &CloseWindow, window| window.remove_window());
+    in_window(cx, |_: &Minimize, window| window.minimize_window());
+    in_window(cx, |_: &Zoom, window| window.zoom_window());
+    in_window(cx, |_: &FullScreen, window| window.toggle_fullscreen());
+    cx.set_menus(menus());
+}
+
+fn in_window<A: Action>(cx: &mut App, f: impl Fn(&A, &mut Window) + 'static) {
+    cx.on_action(move |a: &A, cx| {
+        if let Some(w) = cx.active_window().or(cx.windows().first().copied()) {
+            let _ = w.update(cx, |_, window, _| f(a, window));
         }
     });
-    cx.set_menus(menus());
 }
 
 fn menus() -> Vec<Menu> {
     let app = crate::channel::name();
+    let menu = |name: &str, items| Menu { name: name.to_string().into(), items };
+    let mut view: Vec<MenuItem> = crate::ui::section_names().into_iter().enumerate().map(|(i, name)| MenuItem::action(name, ShowSection(i))).collect();
+    view.extend([
+        MenuItem::separator(),
+        MenuItem::action("Search Everything…", Palette),
+        MenuItem::separator(),
+        MenuItem::action("Next Tab", NextTab),
+        MenuItem::action("Previous Tab", PreviousTab),
+        MenuItem::separator(),
+        MenuItem::action("Wrap Long Lines", ToggleWrap),
+        MenuItem::action("Show Times", ToggleTimes),
+        MenuItem::action("Previous Error", PreviousError),
+        MenuItem::action("Next Error", NextError),
+        MenuItem::separator(),
+        MenuItem::action("Refresh", Refresh),
+        MenuItem::action("Enter Full Screen", FullScreen),
+    ]);
     vec![
-        Menu { name: app.into(), items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {app}"), Quit)] },
-        Menu {
-            name: "Edit".into(),
-            items: vec![
+        menu(
+            app,
+            vec![
+                MenuItem::action(format!("About {app}"), About),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action(format!("Hide {app}"), HideApp),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
+                MenuItem::separator(),
+                MenuItem::action(format!("Quit {app}"), Quit),
+            ],
+        ),
+        menu("File", vec![MenuItem::action("New Machine…", NewMachine), MenuItem::action("Import…", ImportWork), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow)]),
+        menu(
+            "Edit",
+            vec![
                 MenuItem::os_action("Undo", Undo, OsAction::Undo),
                 MenuItem::os_action("Redo", Redo, OsAction::Redo),
                 MenuItem::separator(),
@@ -39,8 +129,25 @@ fn menus() -> Vec<Menu> {
                 MenuItem::os_action("Copy", Copy, OsAction::Copy),
                 MenuItem::os_action("Paste", Paste, OsAction::Paste),
                 MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Filter", Find),
             ],
-        },
+        ),
+        menu("View", view),
+        menu(
+            "Actions",
+            vec![
+                MenuItem::action("Start or Stop", StartStop),
+                MenuItem::action("Restart", Restart),
+                MenuItem::separator(),
+                MenuItem::action("Open in Browser", OpenInBrowser),
+                MenuItem::action("Open Terminal", OpenShell),
+                MenuItem::separator(),
+                MenuItem::action("Delete…", Delete),
+            ],
+        ),
+        // macOS adds what every Window menu has.
+        menu("Window", vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom), MenuItem::separator(), MenuItem::action(app, OpenWindow)]),
     ]
 }
 
@@ -52,6 +159,7 @@ pub fn keys(k: &Keystroke) -> String {
         "backspace" => "⌫".to_string(),
         "enter" => "↩".to_string(),
         "escape" => "esc".to_string(),
+        "tab" => "⇥".to_string(),
         "up" => "↑".to_string(),
         "down" => "↓".to_string(),
         "left" => "←".to_string(),
@@ -64,4 +172,37 @@ pub fn keys(k: &Keystroke) -> String {
 /// The shortcut of an action, if it has one.
 pub fn keys_for(action: &dyn Action, window: &Window) -> Option<String> {
     Some(keys(window.bindings_for_action(action).first()?.keystrokes().first()?.inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
+    #[::core::prelude::v1::test]
+    fn every_shortcut_is_in_the_menu_bar() {
+        let app = TestAppContext::single();
+        app.update(|cx| {
+            let mut listed: Vec<Box<dyn Action>> = Vec::new();
+            for m in menus() {
+                assert!(!m.items.is_empty() && !m.name.is_empty());
+                listed.extend(m.items.into_iter().filter_map(|i| if let MenuItem::Action { action, .. } = i { Some(action) } else { None }));
+            }
+            let mut keys_used = Vec::new();
+            for b in bindings(cx) {
+                let keys = keys(b.keystrokes()[0].inner());
+                assert!(!keys_used.contains(&keys), "{keys} means two things");
+                keys_used.push(keys.clone());
+                // Sections past the last one have a key but no menu item.
+                let spare = b.action().as_any().downcast_ref::<ShowSection>().is_some_and(|s| s.0 >= crate::ui::section_names().len());
+                assert!(spare || listed.iter().any(|a| a.partial_eq(b.action())), "{keys} isn't in a menu");
+            }
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn shortcuts_are_written_like_the_mac_does() {
+        let k = |s: &str| keys(&Keystroke::parse(s).unwrap());
+        assert_eq!([k("shift-cmd-z"), k("cmd-backspace"), k("ctrl-alt-cmd-up"), k("cmd-1")], ["⇧⌘Z", "⌘⌫", "⌃⌥⌘↑", "⌘1"]);
+    }
 }

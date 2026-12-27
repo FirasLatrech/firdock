@@ -263,14 +263,14 @@ f restart >/dev/null; eq "and is there after it" "2" "$(docker info --format '{{
 new_mac; f status | awk '{print $2; exit}' > "$M/address"
 s domains https >/dev/null; eq "both on" "true true" "$(s --status --json domains https | jq -r .on | xargs)"
 docker run -d --name web nginx:alpine >/dev/null 2>&1
-page() { curl -s -m 5 --cacert "$1" --resolve "web.firdock.local:443:$(cat "$M/address")" https://web.firdock.local/ 2>&1 | grep -c 'Welcome to nginx'; }
+page() { curl -s -m 5 --cacert "$1" --resolve "web.firdock.local:443:$(cat "$M/address")" https://web.firdock.local/ 2>&1 | grep -q 'Welcome to nginx' && echo 1; }
 for _ in $(seq 40); do [ "$(page "$M"/keychain/*)" = 1 ] && break; sleep 0.25; done
 eq "what the Mac trusts is what a browser gets" "1" "$(page "$M"/keychain/*)"
 
 echo "== reset"
 has "not by accident" "Say so with: --yes" "$(f reset)"
 has "nor by a slip of the finger" "nothing was deleted" "$(talk no reset)"
-has "it says what would go" "3 containers, 2 images" "$(talk no reset)"
+has "it says what would go" "for good: 3 containers and 2 images." "$(talk no reset)"
 SPARE="$(ls -i "$FIRDOCK_HOME/data.img" | awk '{print $1}')"
 has "it empties Firdock" "is empty." "$(f reset --yes)"
 eq "nothing is left" "" "$(docker ps -aq)$(docker images -q)$(docker volume ls -q)"

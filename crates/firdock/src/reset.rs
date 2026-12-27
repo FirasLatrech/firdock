@@ -48,8 +48,8 @@ pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
         if !std::io::stdin().is_terminal() {
             return Err("this deletes everything in Firdock. Say so with: --yes".into());
         }
-        let what = Some(contents(p)).filter(|c| !c.is_empty()).map_or("everything in it".into(), |c| c + " and everything else in it");
-        print!("This deletes {what} from {} for good. Your Mac's own files stay.\nType \"{WORD}\" to go on: ", channel::name());
+        let what = Some(contents(p)).filter(|c| !c.is_empty()).map(|c| format!(": {c}")).unwrap_or_default();
+        print!("This deletes everything in {} for good{what}. Your Mac's own files stay.\nType \"{WORD}\" to go on: ", channel::name());
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;

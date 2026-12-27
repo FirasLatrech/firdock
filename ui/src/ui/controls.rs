@@ -60,14 +60,6 @@ pub(super) fn switch(id: impl Into<SharedString>, on: bool, busy: bool) -> State
         .child(div().size(px(KNOB)).rounded_full().bg(if on { on_accent() } else { rgb(0xc4c4cc) }))
 }
 
-/// Gives a dialog the keyboard as long as it's open. Return and Escape are for it while `focus` itself has the
-/// keyboard, and for whatever Tab has reached in it otherwise.
-pub(super) fn keep_keyboard(focus: &FocusHandle, window: &mut Window, cx: &App) {
-    if !focus.contains_focused(window, cx) {
-        window.focus(focus);
-    }
-}
-
 /// Something is being done. It turns, unless macOS has been asked for less motion.
 pub(super) fn spinner(size: f32) -> AnyElement {
     let still = icon("loading", size).text_color(accent());
@@ -104,14 +96,14 @@ pub(super) fn meter(part: f32) -> Div {
 
 /// What a slider is about: the least and the most it allows, where it stands, and how much is used now.
 #[derive(Clone, Copy)]
-pub(super) struct Range {
+pub(super) struct Reach {
     pub least: u64,
     pub most: u64,
     pub value: u64,
     pub used: f32,
 }
 
-impl Range {
+impl Reach {
     fn part(&self, v: f32) -> f32 {
         let (least, most) = (self.least as f32, self.most.max(self.least + 1) as f32);
         ((v - least) / (most - least)).clamp(0., 1.)
@@ -129,7 +121,7 @@ impl Range {
 
 /// A slider with what's used now under the limit it sets. `change` hears of each new value, and whether it's the
 /// last one for now.
-pub(super) fn slider(id: &'static str, range: Range, dragging: bool, change: impl Fn(u64, bool, &mut Window, &mut App) + Clone + 'static) -> Stateful<Div> {
+pub(super) fn slider(id: &'static str, range: Reach, dragging: bool, change: impl Fn(u64, bool, &mut Window, &mut App) + Clone + 'static) -> Stateful<Div> {
     const KNOB: f32 = 14.;
     let place = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let (seen, here) = (place.clone(), place.clone());
@@ -209,12 +201,12 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn a_slider_reaches_both_ends() {
-        let r = Range { least: 1, most: 16, value: 8, used: 0. };
+        let r = Reach { least: 1, most: 16, value: 8, used: 0. };
         assert_eq!((r.at(0.), r.at(1.), r.at(2.), r.at(0.5)), (1, 16, 16, 9));
         assert_eq!((r.step(1), r.step(-1), r.step(i64::MAX / 2), r.step(i64::MIN / 2)), (9, 7, 16, 1));
         assert_eq!((r.part(1.), r.part(16.), r.part(0.)), (0., 1., 0.));
         // A Mac where there's nothing to choose.
-        let one = Range { least: 1, most: 1, value: 1, used: 0. };
+        let one = Reach { least: 1, most: 1, value: 1, used: 0. };
         assert_eq!((one.at(0.7), one.part(1.)), (1, 0.));
     }
 }
