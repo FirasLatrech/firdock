@@ -20,7 +20,11 @@ pub fn explain(raw: &str) -> Said {
     let raw = raw.trim();
     let low = raw.to_lowercase();
     let has = |s: &str| low.contains(s);
-    let short = if has("port is already allocated") || has("address already in use") || has("ports are not available") {
+    let short = if has(" is already in use on this mac, by ") {
+        let port = between(raw, "port ", " ").unwrap_or_default();
+        let who = between(raw, "on this Mac, by ", ", so the container").unwrap_or("another program");
+        format!("Port {port} is already in use, by {who}. End that program, or publish another port.")
+    } else if has("port is already allocated") || has("address already in use") || has("ports are not available") {
         let port = between(raw, "0.0.0.0:", " ").or(between(raw, "127.0.0.1:", " ")).or(between(raw, "[::]:", " ")).map(|p| p.trim_end_matches(|c: char| !c.is_ascii_digit()));
         match port.filter(|p| !p.is_empty()) {
             Some(p) => format!("Port {p} is already in use. Stop what's using it, or publish another port."),
@@ -101,6 +105,7 @@ mod tests {
         for (raw, want) in [
             ("driver failed programming external connectivity on endpoint web (ab12): Bind for 0.0.0.0:8080 failed: port is already allocated", "Port 8080 is already in use"),
             ("conflict: unable to delete e7642ac3e515 (cannot be forced) - image is being used by running container f983ccbc5ce6", "A container still uses this image"),
+            ("port 8080 is already in use on this Mac, by python3 (process 812), so the container can't have it (bind: address already in use). End that program", "Port 8080 is already in use, by python3 (process 812). End"),
             ("remove shop_db-data: volume is in use - [0123]", "A container still uses this volume"),
             ("invalid pool request: Pool overlaps with other one on this address space", "Another network already uses these addresses"),
             ("all predefined address pools have been fully subnetted", "Docker has no free subnet left"),

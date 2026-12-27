@@ -255,7 +255,7 @@ impl Root {
         if sections.is_empty() {
             return body.child(no_matches()).into_any_element();
         }
-        body = body.children(usage);
+        body = body.child(div().mt_2().children(usage));
         let narrow = self.page_width < 420.;
         for (n, s) in sections.iter().enumerate() {
             let hidden = s.rows.iter().any(|r| r.kind == Kind::Secret);

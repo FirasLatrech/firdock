@@ -1,5 +1,5 @@
 """The checks of e2e-ui.sh, which starts the app and makes the containers these look at."""
-import json, os, re, subprocess, sys, time
+import json, os, re, socket, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ui
 
@@ -221,21 +221,27 @@ def first_time():
 
     print("== dialogs, menus and the palette")
     do("key cmd-backspace")
-    check("deleting asks, and names what would go", until(lambda: seen("Delete the volume e2e-ui-vol?")))
+    check("what's in use can't be deleted, and it says why", until(lambda: seen("e2e-ui-vol is used by e2e-ui-web. Delete that container first.")))
+    open_container("e2e-ui-one")
+    do("key cmd-backspace")
+    check("deleting asks, and names what would go", until(lambda: seen("Delete e2e-ui-one?")))
     for _ in range(5):
         do("key tab")
     do("key escape")
-    check("Escape says no", until(lambda: not seen("Delete the volume")) and "e2e-ui-vol" in docker("volume", "ls"))
-    do("key cmd-backspace", "key enter")
-    check("an error is short, and says what to do", until(lambda: seen("A container still uses this volume. Delete that container first.")))
-    do("click Details")
-    check("and has the details", until(lambda: seen("volume is in use")))
-    do("key escape")
-    open_container("e2e-ui-one")
+    check("Escape says no", until(lambda: not seen("Delete e2e-ui-one?")) and "e2e-ui-one" in docker("ps", "-a", "--format", "{{.Names}}"))
+    # A program on this Mac has the port of a container that's to start.
+    with socket.create_server(("127.0.0.1", 0)) as mine:
+        port = mine.getsockname()[1]
+        docker("create", "--name", "e2e-ui-taken", "-p", f"{port}:80", "nginx:alpine")
+        open_container("e2e-ui-taken")
+        do("key cmd-.")
+        check("an error is short, and says what to do", until(lambda: seen(f"Port {port}")), [t for t in texts() if str(port) in t])
+        do("click Details")
+        check("and has the details", until(lambda: seen("address already in use")))
     do("key escape", "key escape")
     open_container("e2e-ui-broken")
     do("key cmd-backspace")
-    until(lambda: seen("Delete the container e2e-ui-broken?"))
+    until(lambda: seen("Delete e2e-ui-broken?"))
     do("key enter")
     check("Return says yes", until(lambda: "e2e-ui-broken" not in docker("ps", "-a", "--format", "{{.Names}}")))
     do("key cmd-k", "type stop e2e-ui-live")
@@ -243,14 +249,14 @@ def first_time():
     do("key enter")
     check("and does it", until(lambda: "Exited" in docker("ps", "-a", "--filter", "name=e2e-ui-live", "--format", "{{.Status}}"), 20))
     do("key cmd-k", "type e2e-ui-vol", "key enter")
-    check("it opens things in other sections", until(lambda: seen("Volumes", True) and seen("numbers.txt") or seen("deep", True)))
+    check("it opens things in other sections", until(lambda: seen("used by e2e-ui-web") and (seen("In use", True) or seen("deep", True))))
     open_container("e2e-ui-web")
     do(f"right {middle('e2e-ui-web', 1)}")
-    check("a right click has a menu", until(lambda: seen("Copy ID", True) and seen("Delete…", True)))
-    do("click Copy name")
+    check("a right click has a menu", until(lambda: seen("Copy its ID", True) and seen("Delete…", True)))
+    do("click Copy its name")
     check("that works", until(lambda: copied() == "e2e-ui-web"), copied())
     do("key cmd-o")
-    check("a shortcut opens the browser", until(lambda: "https://e2e-ui-web.firdock.local" in app.do("opened")))
+    check("a shortcut opens the browser", until(lambda: "http://localhost:" in app.do("opened")))
 
     print("== the window")
     for w, h in [(760, 460), (1080, 680), (1600, 1000)]:
@@ -274,7 +280,7 @@ def first_time():
 
 def second_time():
     print("== the next time")
-    check("what was open is open again", until(lambda: seen("e2e-ui-web", True) and seen("Address", True), 15))
+    check("what was open is open again", until(lambda: seen("e2e-ui-web", True) and seen("Addresses", True), 15))
     title = [t for t in app.texts() if t[0] == "e2e-ui-web" and t[2] < 40]
     check("and the list is as wide as it was made", title and title[0][1] < 480, title)
     app.do("key cmd-w")
