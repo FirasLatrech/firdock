@@ -47,6 +47,11 @@ impl Mac {
         PathBuf::from(format!("{}{path}", self.root))
     }
 
+    /// A path as people write it, with ~ for their home.
+    pub fn short(&self, path: &Path) -> String {
+        path.strip_prefix(&self.home).map_or(path.display().to_string(), |rest| format!("~/{}", rest.display()))
+    }
+
     pub fn is_real(&self) -> bool {
         self.root.is_empty()
     }
@@ -70,7 +75,6 @@ impl Mac {
     /// Runs a script as the administrator. In a terminal the password is asked for there. Otherwise macOS shows
     /// its own dialog, with `why` in it.
     pub fn as_admin(&self, script: &str, why: &str) -> Result<(), String> {
-        const CANCELLED: &str = "Nothing was changed, because the password dialog was cancelled.";
         if self.terminal {
             let sudo = self.at("/usr/bin/sudo");
             self.within(&sudo)?;
@@ -79,8 +83,12 @@ impl Mac {
         }
         let text = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
         let ask = format!("do shell script {} with prompt {} with administrator privileges", text(script), text(why));
-        // -128 is AppleScript's number for "User canceled", which is worded in the Mac's language.
-        self.run(&self.at("/usr/bin/osascript"), &["-e", &ask]).map(|_| ()).map_err(|e| if e.contains("(-128)") { CANCELLED.into() } else { e })
+        // AppleScript words its errors in the Mac's language, but the numbers are the same everywhere.
+        self.run(&self.at("/usr/bin/osascript"), &["-e", &ask]).map(|_| ()).map_err(|e| match e {
+            e if e.contains("(-128)") => "Nothing was changed, because the password dialog was cancelled.".into(),
+            e if e.contains("(-1713)") => "Nothing was changed, because nobody can answer a dialog here. Do it in a terminal, where it asks for the password itself.".into(),
+            e => e,
+        })
     }
 
     /// Replaces what's in a file in one step: through a link if it is one, and with the mode it had.

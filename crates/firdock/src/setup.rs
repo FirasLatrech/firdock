@@ -260,15 +260,15 @@ impl Setup<'_> {
         let which = match &docker {
             None => String::new(),
             Some(f) if f.starts_with(self.bin()) => " docker is the one that came with Firdock.".into(),
-            Some(f) => format!(" docker is the one in {}.", f.parent().unwrap_or(f).display()),
+            Some(f) => format!(" docker is the one in {}.", self.mac.short(f.parent().unwrap_or(f))),
         };
         let says = match found {
             _ if on => format!("New terminal windows know {command}.{which}"),
-            Some(f) => format!("In terminal windows {command} is another one, {}.{which}", f.display()),
+            Some(f) => format!("In terminal windows {command} is another one, {}.{which}", self.mac.short(&f)),
             None => format!("Terminal windows don't know {command}.{which}"),
         };
         let line = profile::place(&self.mac, "").ok().filter(|(f, _)| !on && std::fs::read_to_string(f).is_ok_and(|t| profile::has_line(&t)));
-        let lost = line.map(|(f, _)| format!("The line for it is in {}, but something that your shell reads later sets the PATH anew. Move the line to the end of that.", f.display()));
+        let lost = line.map(|(f, _)| format!("The line for it is in {}, but something that your shell reads later sets the PATH anew. Move the line to the end of that.", self.mac.short(&f)));
         State::new(on, says).but(lost.or_else(|| self.missing(on, docker.is_some(), path)))
     }
 
@@ -282,14 +282,14 @@ impl Setup<'_> {
         let docker = Docker::new(&self.mac);
         if let Some(helper) = docker.config().ok()?["credsStore"].as_str().map(|s| format!("docker-credential-{s}")) {
             if client::which(&helper, path).is_none() {
-                return Some(format!("docker can't sign in or pull, because {helper} is gone. Take the line with credsStore out of {}.", docker.config_file().display()));
+                return Some(format!("docker can't sign in or pull, because {helper} is gone. Take the line with credsStore out of {}.", self.mac.short(&docker.config_file())));
             }
         }
         client::PLUGINS.iter().find_map(|p| {
             let word = p.replace('-', " ");
             let spare = client::installed_plugin(&self.mac, p).or_else(|| client::own(&self.exe, p));
             match client::plugin(&self.mac, &docker, p) {
-                Err(dead) => Some(format!("{word} doesn't work, because {} leads to an app that's gone. Delete that link, then turn this off and on again.", dead.display())),
+                Err(dead) => Some(format!("{word} doesn't work, because {} leads to an app that's gone. Delete that link, then turn this off and on again.", self.mac.short(&dead))),
                 Ok(None) if spare.is_some() => on.then(|| format!("{word} is installed where docker doesn't look for it. Turn this off and on again to link it.")),
                 Ok(None) if found => Some(format!("{word} isn't installed. Get it with: brew install {p}")),
                 Ok(_) => None,
@@ -498,7 +498,7 @@ fn questions(s: &mut Setup) -> Result<(), String> {
             say_problem(&state);
             continue;
         }
-        let bin = format!("adds a line to {}", profile::place(&s.mac, "x").map_or("your shell's startup file".into(), |p| p.0.display().to_string()));
+        let bin = format!("adds a line to {}", profile::place(&s.mac, "x").map_or("your shell's startup file".into(), |p| s.mac.short(&p.0)));
         let (question, default) = match step {
             Step::Context => (format!("Add one for {name}? The current one stays as it is."), true),
             Step::Current => (format!("Let plain docker go to {name}?"), state.other.is_none()),

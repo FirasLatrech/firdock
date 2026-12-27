@@ -411,6 +411,8 @@ impl Root {
             });
         });
         let mut lines = vec![Line::Says(says)];
+        // The VM only takes what it needs, but a program gone wild needs everything.
+        lines.extend((name == "memory_gib" && value * 4 > s.most * 3).then(|| Line::Problem("That leaves little for macOS itself.".into())));
         lines.extend(s.source.as_ref().filter(|f| f.starts_with("FIRDOCK_")).map(|f| Line::Problem(format!("The variable {f} is set, and wins over this."))));
         setting_row(title, lines, div().flex().items_center().gap_3().child(control).child(div().w(px(56.)).text_sm().text_color(text()).child(word(value)))).into_any_element()
     }
