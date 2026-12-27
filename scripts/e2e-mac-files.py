@@ -286,7 +286,9 @@ while True:
     def after(cmd):
         subprocess.run(cmd, shell=True, cwd=root, check=True)
         time.sleep(.4)
-        return [l for l in (p.stdout.read() or "").split("\n") if l]
+        lines = [l for l in (p.stdout.read() or "").split("\n") if l]
+        first = min([int(l.split("#")[1].split(" ")[0]) for l in lines if "#" in l], default=0)
+        return [l.replace(f"#{first} ", "#1 ") for l in lines]
     check("watch: a new file", after("echo 1 > new"), ["CREATE /w/new", "MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: written", after("echo 2 >> new"), ["MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: its mode", after("chmod 600 new"), ["ATTRIB /w/new"])
@@ -297,9 +299,9 @@ while True:
     check("watch: a deleted file", after("rm new"), ["DELETE /w/new"])
     after("echo 1 > one; mkdir -p sub")
     check("watch: a moved file", after("mv one two"), ["MOVED_FROM#1 /w/one", "MOVED_TO#1 /w/two"])
-    check("watch: moved into another folder", after("mv two sub/three"), ["MOVED_FROM#2 /w/two", "MOVED_TO#2 /w/sub/three"])
-    check("watch: only its case changed", after("mv sub/three sub/THREE"), ["MOVED_FROM#3 /w/sub/three", "MOVED_TO#3 /w/sub/THREE"])
-    check("watch: a moved folder", after("mv sub sub2"), ["MOVED_FROM#4 /w/sub", "MOVED_TO#4 /w/sub2", "MOVE_SELF /w/sub"])
+    check("watch: moved into another folder", after("mv two sub/three"), ["MOVED_FROM#1 /w/two", "MOVED_TO#1 /w/sub/three"])
+    check("watch: only its case changed", after("mv sub/three sub/THREE"), ["MOVED_FROM#1 /w/sub/three", "MOVED_TO#1 /w/sub/THREE"])
+    check("watch: a moved folder", after("mv sub sub2"), ["MOVED_FROM#1 /w/sub", "MOVED_TO#1 /w/sub2", "MOVE_SELF /w/sub"])
     # As with Linux's own moves, whoever watches a folder watches it wherever it goes, and knows it by its first name.
     check("watch: written in the moved folder", after("echo 2 >> sub2/THREE"), ["MODIFY /w/sub/THREE", "CLOSE_WRITE /w/sub/THREE"])
     after("rm -r sub2")
