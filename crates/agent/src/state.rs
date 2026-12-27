@@ -103,10 +103,24 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
+/// The containers that run, as far as Docker has said.
+pub fn running() -> Vec<String> {
+    DOCKER.lock().unwrap().containers.keys().cloned().collect()
+}
+
+/// Whether a container's first process is still there.
+pub fn is_alive(id: &str) -> bool {
+    first_process(id).is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+}
+
+fn first_process(id: &str) -> Option<String> {
+    std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok().map(|pid| pid.trim().to_string())
+}
+
 // The Mac folders a container sees, as the kernel mounted them. What Docker was asked to mount doesn't tell:
 // a volume can lead to a Mac folder too, and mounting `/` brings all of them along.
 fn mac_folders(id: &str) -> BTreeSet<String> {
-    let mounts = std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok().and_then(|pid| std::fs::read_to_string(format!("/proc/{}/mountinfo", pid.trim())).ok());
+    let mounts = first_process(id).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok());
     // It may see any of them. If it has just stopped, the next event says so.
     mounts.map_or(BTreeSet::from(["/".to_string()]), |m| shared_folders(&m))
 }
@@ -167,7 +181,7 @@ async fn apply(c: &Change) -> bool {
 }
 
 async fn subscribe() -> Option<BufReader<UnixStream>> {
-    let mut s = crate::connect_docker().await?;
+    let mut s = crate::connect_docker(crate::down::Client::new(false)).await.ok()?;
     s.write_all(format!("GET /events?filters={} HTTP/1.0\r\nHost: docker\r\n\r\n", query(EVENTS)).as_bytes()).await.ok()?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
@@ -243,6 +257,7 @@ fn snapshot() -> String {
     let mac: BTreeSet<&str> = d.mac.values().flatten().map(String::as_str).chain(machines::any_running().then_some("/")).collect();
     json!({
         "docker": docker_wanted(),
+        "down": crate::down::why(),
         "containers": containers,
         "mac": mac,
         "changes": d.changes,

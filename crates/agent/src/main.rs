@@ -1,11 +1,14 @@
 // Guest agent: PID 1 of the VM. Supervises dockerd and serves the host over vsock.
 mod api;
 mod door;
+mod down;
 mod edge;
 mod files;
 mod late;
 mod machines;
 mod ports;
+mod recover;
+mod space;
 mod state;
 #[path = "../../../common/dns.rs"]
 mod dns;
@@ -19,7 +22,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{watch, Semaphore};
@@ -48,6 +51,7 @@ const MEM_LOW_KIB: u64 = 256 * 1024;
 const MEM_EMERGENCY_KIB: u64 = 64 * 1024;
 // Compressed swap gets this much real memory before the VM grows instead.
 const ZRAM_GROW_BYTES: u64 = 256 * 1024 * 1024;
+const LONG_SLEEP: f64 = 300.0;
 const MAX_DNS_IN_FLIGHT: usize = 256;
 // Docker's own socket. Containers that use Docker mount the other one, which is served here.
 pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
@@ -58,6 +62,8 @@ const DNS_ADDR: &str = "198.19.249.1:53";
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);
 static CONTAINERD_PID: AtomicI32 = AtomicI32::new(0);
+/// Since dockerd was started last, it has answered.
+static DOCKER_READY: AtomicBool = AtomicBool::new(false);
 static DOCKER_WANTED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 
 // Docker is the VM's biggest memory user, so it waits until someone actually uses it. Containers
@@ -87,22 +93,48 @@ pub async fn docker_started() {
     let _ = DOCKER_WANTED.subscribe().wait_for(|w| *w).await;
 }
 
-// Starts Docker if needed, and connects once its socket is up.
-async fn connect_docker() -> Option<UnixStream> {
+// dockerd takes connections before it knows whether it can start.
+async fn docker_is_ready() -> bool {
+    if DOCKER_READY.load(Ordering::SeqCst) {
+        return true;
+    }
+    let ping = async {
+        let mut s = UnixStream::connect(DOCKER_SOCK).await?;
+        s.write_all(b"GET /_ping HTTP/1.0\r\nHost: docker\r\n\r\n").await?;
+        s.read_u8().await
+    };
+    let ready = ping.await.is_ok();
+    if ready {
+        DOCKER_READY.store(true, Ordering::SeqCst);
+        down::works();
+    }
+    ready
+}
+
+// Starts Docker if needed, and connects once it's ready. Or says why it doesn't start.
+async fn connect_docker(client: down::Client) -> Result<UnixStream, String> {
     want_docker();
     for _ in 0..DOCKER_WAIT_TRIES {
-        if let Ok(d) = UnixStream::connect(DOCKER_SOCK).await {
-            return Some(d);
+        if docker_is_ready().await {
+            if let Ok(d) = UnixStream::connect(DOCKER_SOCK).await {
+                return Ok(d);
+            }
+        }
+        if let Some(why) = client.failed() {
+            return Err(why);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    None
+    Err("Docker didn't start within a minute. See `firdock logs`".into())
 }
 
-async fn serve_docker<S: AsyncRead + AsyncWrite>(client: S) {
-    if let Some(d) = connect_docker().await {
-        let door = door::Door::default();
-        let _ = relay::relay(d, client, |data| door.answered(data), |data| door.asked(data)).await;
+async fn serve_docker(client: UnixStream) {
+    match connect_docker(down::Client::new(true)).await {
+        Ok(d) => {
+            let door = door::Door::default();
+            let _ = relay::relay(d, client, |data| door.answered(data), |data| door.asked(data)).await;
+        }
+        Err(why) => down::answer(client, &why).await,
     }
 }
 
@@ -159,13 +191,14 @@ fn dockerd_args() -> Vec<String> {
 }
 
 // Keeps one of the engine's daemons running until the VM shuts down.
-async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) {
+async fn supervise(name: &'static str, args: impl Fn() -> Vec<String>, pid: &AtomicI32, was_ready: impl Fn() -> bool) {
     // They hold memory for every processor they may use. Four are plenty, and save about 17 MB of twelve.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(4)).to_string();
     let group = engine_group().inspect_err(|e| eprintln!("agent: {name} runs without a control group: {e}")).ok();
+    let mut wait = Duration::ZERO;
     loop {
         let mut daemon = Command::new(name);
-        daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null());
+        daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null()).stderr(Stdio::piped());
         // Builds don't look at Docker's default runtime.
         daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun");
         if let Some(group) = &group {
@@ -173,19 +206,35 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
             // "0" is whoever writes it.
             unsafe { daemon.pre_exec(move || if libc::write(fd, c"0".as_ptr().cast(), 1) == 1 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) };
         }
+        let mut words = String::new();
         match daemon.spawn() {
             Ok(mut c) => {
                 pid.store(c.id().unwrap_or(0) as i32, Ordering::SeqCst);
+                let out = c.stderr.take().map(|out| tokio::spawn(down::last_words(out)));
                 let _ = c.wait().await;
                 pid.store(0, Ordering::SeqCst);
+                // Not for long, because something it has started may still have that open.
+                if let Some(out) = out {
+                    words = tokio::time::timeout(Duration::from_millis(200), out).await.map_or(String::new(), Result::unwrap_or_default);
+                }
             }
-            Err(e) => eprintln!("agent: failed to start {name}: {e}"),
+            Err(e) => words = e.to_string(),
         }
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return;
         }
-        eprintln!("agent: {name} exited, restarting");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if was_ready() {
+            eprintln!("agent: {name} ended, starting it again");
+            wait = Duration::ZERO;
+            match name {
+                "dockerd" => drop(tokio::spawn(recover::after_dockerd(state::running()))),
+                _ => drop(tokio::spawn(recover::after_containerd())),
+            }
+        } else {
+            eprintln!("agent: {name} didn't start");
+            down::failed(name, &words);
+            wait = down::pause(wait).await;
+        }
     }
 }
 
@@ -201,8 +250,9 @@ async fn run_engine() {
     if let Err(e) = late::start(settings.as_ref().is_some_and(|s| s.only_door)) {
         eprintln!("agent: Docker waits for the disk at every step: {e}");
     }
+    let was_ready = || DOCKER_READY.swap(false, Ordering::SeqCst);
     if settings.is_some_and(|s| s.containerd) {
-        return supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
+        return supervise("dockerd", dockerd_args, &DOCKERD_PID, was_ready).await;
     }
     let dockerd = async {
         // If its first connection fails, dockerd waits a full second before trying again.
@@ -212,9 +262,9 @@ async fn run_engine() {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
+        supervise("dockerd", dockerd_args, &DOCKERD_PID, was_ready).await;
     };
-    tokio::join!(supervise("containerd", Vec::new, &CONTAINERD_PID), dockerd);
+    tokio::join!(supervise("containerd", Vec::new, &CONTAINERD_PID, || std::fs::remove_file(CONTAINERD_SOCK).is_ok()), dockerd);
 }
 
 async fn terminate(pid: &AtomicI32) {
@@ -280,8 +330,9 @@ pub async fn read_line<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
     }
 }
 
-// Slews small drift so the clock never runs backwards, and steps only after a real jump.
-fn set_time(secs: i64, nanos: i64) {
+// Slews small drift so the clock never runs backwards, and steps only after a real jump. Returns how many seconds
+// the Mac was ahead.
+fn set_time(secs: i64, nanos: i64) -> f64 {
     unsafe {
         let mut now: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
@@ -293,6 +344,7 @@ fn set_time(secs: i64, nanos: i64) {
             let tv = libc::timeval { tv_sec: 0, tv_usec: (diff * 1e6) as _ };
             libc::adjtime(&tv, std::ptr::null_mut());
         }
+        diff
     }
 }
 
@@ -432,13 +484,25 @@ async fn control(mut s: VsockStream) {
         let mut parts = line.split(' ');
         let reply = match parts.next().unwrap_or("") {
             "machines" => u8::from(machines::any_running()).to_string(),
-            "ip" => vm_ip().map(|i| i.to_string()).unwrap_or_default(),
+            "ip" => {
+                if let Some((_, folder)) = line.split_once(' ') {
+                    let _ = down::CONFIG.set(folder.into());
+                }
+                vm_ip().map(|i| i.to_string()).unwrap_or_default()
+            }
             "ca" => edge::ca_pem().replace('\n', "\\n"),
             "time" => {
                 if let (Some(secs), Some(nanos)) = (parts.next().and_then(|t| t.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
-                    set_time(secs, nanos);
+                    // The Mac has slept, and the VM's address may have run out meanwhile. This asks for it again.
+                    if set_time(secs, nanos) > LONG_SLEEP {
+                        let _ = Command::new("pkill").args(["-USR1", "-x", "udhcpc"]).status().await;
+                    }
                 }
-                "ok".into()
+                if let (Some(room), Some(taken)) = (parts.next().and_then(|r| r.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
+                    space::keep(room, taken);
+                }
+                let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+                format!("ok {} {}", boot.trim(), space::state())
             }
             "shutdown" => {
                 let _ = s.write_all(b"ok\n").await;
@@ -676,6 +740,7 @@ async fn agent() {
         }
     });
     std::thread::spawn(guard_memory);
+    std::thread::spawn(space::grow);
     tokio::spawn(machines::start_autostart());
     listen(PORT_CONTROL, control);
     listen(PORT_DIAL, dial);
@@ -685,9 +750,16 @@ async fn agent() {
         }
     });
     listen(PORT_DOCKER, |s| async move {
-        if let Some(d) = connect_docker().await {
-            let door = door::Door::default();
-            let _ = relay::tunnel(d, s, |data| door.answered(data), |data| door.asked(data)).await;
+        match connect_docker(down::Client::new(true)).await {
+            Ok(d) => {
+                let door = door::Door::default();
+                let _ = relay::tunnel(d, s, |data| door.answered(data), |data| door.asked(data)).await;
+            }
+            Err(why) => {
+                if let Ok((near, far)) = UnixStream::pair() {
+                    let _ = tokio::join!(down::answer(near, &why), relay::tunnel(far, s, relay::at_once, relay::as_is));
+                }
+            }
         }
     });
     tokio::spawn(dns_server());

@@ -1,0 +1,182 @@
+// How full Docker's disk may get, and how the Mac gets back what was deleted. The disk is a file on the Mac.
+//
+// That file may promise more than the Mac has left. Once a write fails that Linux has already accepted, Linux gives
+// up the whole disk until the next start, and every database on it breaks off. So the Mac says how much it can still
+// take, and ext4 holds back the rest: programs hear "no space left on device" in time, as on any full disk, and go on
+// as soon as there's space again.
+//
+// Deleted files are cut out of the file on the Mac. ext4 could do that itself (`discard`), but it also does it when
+// the deletion never got to the disk because a write failed: files that had just been replaced were full of zeros
+// after the next start. So this does it, a piece at a time, each after a commit that worked.
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+const DISK: &str = "/data";
+const SIZE: &str = "/sys/class/block/vdb/size";
+const RESERVED: &str = "/sys/fs/ext4/vdb/reserved_clusters";
+const DELAYED: &str = "/sys/fs/ext4/vdb/delayed_allocation_blocks";
+const COMMIT: &str = "/sys/fs/ext4/vdb/commit_late";
+const BLOCK: u64 = 4096;
+const FITRIM: u32 = 0xc018_5879;
+const RESIZE: u32 = 0x4008_6610;
+// So much has to be deleted before it's worth looking through the disk.
+const WORTH_IT: u64 = 256 << 20;
+const PIECE: u64 = 8 << 30;
+// Smaller holes would only leave the Mac's file in pieces.
+const SMALLEST: u64 = 64 << 10;
+
+/// What ext4 holds back for itself if nobody says anything.
+static USUAL: AtomicU64 = AtomicU64::new(0);
+
+/// How much more the file takes on the Mac than what's in it, when nothing was left to cut out.
+#[derive(Debug, PartialEq)]
+enum Extra {
+    Unknown,
+    /// It's being cut out, or has been since the Mac was last heard of.
+    Cutting,
+    Known(u64),
+}
+
+static EXTRA: Mutex<Extra> = Mutex::new(Extra::Unknown);
+
+fn number(file: &str) -> u64 {
+    fs::read_to_string(file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
+}
+
+fn look() -> Option<libc::statvfs> {
+    let path = std::ffi::CString::new(DISK).ok()?;
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut s) == 0).then_some(s)
+    }
+}
+
+/// Blocks to hold back when so many are free and the Mac has room for so many.
+fn hold_back(free: u64, room: u64, usual: u64) -> u64 {
+    free.saturating_sub(room).max(usual)
+}
+
+impl Extra {
+    /// Whether it's worth cutting out what was deleted. `own` is the most that ext4's tables and journal can take.
+    fn is_worth_it(&mut self, extra: u64, own: u64) -> bool {
+        let least = match *self {
+            Extra::Unknown => extra.min(own),
+            Extra::Cutting => extra,
+            Extra::Known(least) => least.min(extra),
+        };
+        *self = Extra::Known(least);
+        extra > least + WORTH_IT
+    }
+}
+
+/// `room` is how many bytes the Mac's disk can still take, `taken` how many this one takes there now.
+pub fn keep(room: u64, taken: u64) {
+    let Some(s) = look() else { return };
+    let (free, all) = (s.f_bfree as u64, s.f_blocks as u64);
+    let now = number(RESERVED);
+    let _ = USUAL.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    // What has been written but has no place yet counts as used here, and the Mac doesn't know about it.
+    let new = hold_back(free + number(DELAYED), room / BLOCK, USUAL.load(Ordering::Relaxed));
+    if new != now {
+        let _ = fs::write(RESERVED, new.to_string());
+    }
+    let own = (number(SIZE) * 512).saturating_sub(all * BLOCK);
+    let mut extra = EXTRA.lock().unwrap();
+    if *extra != Extra::Cutting && extra.is_worth_it(taken.saturating_sub((all - free) * BLOCK), own) {
+        *extra = Extra::Cutting;
+        drop(extra);
+        std::thread::spawn(cut_out);
+    }
+}
+
+/// Uses all of a disk that `FIRDOCK_DISK_GIB` has made larger since the last time.
+pub fn grow() {
+    let blocks = number(SIZE) * 512 / BLOCK;
+    let mut head = [0; 1024];
+    if File::open("/dev/vdb").and_then(|d| d.read_exact_at(&mut head, 1024)).is_err() || blocks <= size_in(&head) {
+        return;
+    }
+    let grown = File::open(DISK).map(|disk| unsafe { libc::ioctl(disk.as_raw_fd(), RESIZE as _, &blocks) });
+    if !matches!(grown, Ok(0)) {
+        eprintln!("agent: Docker's disk couldn't be made larger: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// Blocks of an ext4 file system, as its first block says.
+fn size_in(head: &[u8; 1024]) -> u64 {
+    let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as u64;
+    number(4) | number(0x150) << 32
+}
+
+// Returns early if the disk fails: then what's deleted here may still be there after the next start.
+fn cut_out() {
+    let Ok(disk) = File::open(DISK) else { return };
+    for start in (0..number(SIZE) * 512).step_by(PIECE as usize) {
+        let mut piece = [start, PIECE, SMALLEST];
+        if fs::write(COMMIT, "1").is_err() || unsafe { libc::ioctl(disk.as_raw_fd(), FITRIM as _, &mut piece) } != 0 {
+            return;
+        }
+    }
+}
+
+/// After an error Linux only reads from it, until the next start.
+fn is_given_up() -> bool {
+    given_up(&fs::read_to_string("/proc/self/mounts").unwrap_or_default())
+}
+
+fn given_up(mounts: &str) -> bool {
+    let options = mounts.lines().map(|l| l.split(' ').collect::<Vec<_>>()).find(|l| l.get(1) == Some(&DISK)).and_then(|l| l.get(3).copied());
+    options.is_some_and(|o| o.split(',').any(|o| o == "ro" || o == "emergency_ro"))
+}
+
+/// Bytes that can still be saved, the size of the disk, and whether it can be written: "123 456 rw".
+pub fn state() -> String {
+    let (free, all) = look().map_or((0, 0), |s| (s.f_bavail as u64 * BLOCK, s.f_blocks as u64 * BLOCK));
+    format!("{free} {all} {}", if is_given_up() { "ro" } else { "rw" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_the_mac_cannot_take_is_held_back() {
+        assert_eq!(hold_back(1000, 5000, 16), 16);
+        assert_eq!(hold_back(1000, 300, 16), 700);
+        assert_eq!(hold_back(1000, 0, 16), 1000);
+        assert_eq!(hold_back(1000, u64::MAX, 16), 16);
+    }
+
+    #[test]
+    fn space_is_cut_out_when_enough_was_deleted() {
+        let mb = 1 << 20;
+        let mut e = Extra::Unknown;
+        // A journal that is written for the first time isn't something deleted.
+        assert!(!e.is_worth_it(100 * mb, 3000 * mb) && !e.is_worth_it(300 * mb, 3000 * mb));
+        assert!(e.is_worth_it(400 * mb, 3000 * mb));
+        e = Extra::Cutting;
+        assert!(!e.is_worth_it(350 * mb, 3000 * mb), "what couldn't be cut out stays");
+        assert!(!e.is_worth_it(200 * mb, 3000 * mb) && e.is_worth_it(500 * mb, 3000 * mb));
+        // More than ext4 could need: left over from another time.
+        assert!(Extra::Unknown.is_worth_it(4000 * mb, 3000 * mb));
+    }
+
+    #[test]
+    fn a_disk_says_how_large_it_is() {
+        let mut head = [0; 1024];
+        head[4..8].copy_from_slice(&33_554_432u32.to_le_bytes());
+        assert_eq!(size_in(&head) * BLOCK, 128 << 30);
+        head[0x150] = 1;
+        assert_eq!(size_in(&head), (1 << 32) + 33_554_432);
+    }
+
+    #[test]
+    fn a_disk_that_was_given_up_is_noticed() {
+        let mounts = |o: &str| format!("proc /proc proc rw 0 0\n/dev/vdb /data ext4 {o} 0 0\n/dev/vda / ext4 ro 0 0\n");
+        assert!(!given_up(&mounts("rw,noatime,errors=remount-ro")));
+        assert!(given_up(&mounts("rw,noatime,emergency_ro,errors=remount-ro")) && given_up(&mounts("ro,noatime")));
+    }
+}

@@ -12,7 +12,7 @@ rm -rf "${T:?}"; mkdir -p "$T/src" "$T/image" "$T/home"; chmod 700 "$T/home"
 cp -Rp crates common image scripts Cargo.toml Cargo.lock "$T/src/"; rm -rf "${T:?}/src/image/out"
 
 # The data disk goes through dm-log-writes, which keeps its log in memory.
-sed -i '' 's#/sys/fs/ext4/vdb/#/sys/fs/ext4/dm-0/#' "$T/src/crates/agent/src/late.rs"
+sed -i '' 's#/sys/fs/ext4/vdb/#/sys/fs/ext4/dm-0/#' "$T/src/crates/agent/src/late.rs" "$T/src/crates/agent/src/space.rs"
 sed -i '' 's/apk add --no-cache docker-engine/apk add --no-cache device-mapper python3 docker-engine/' "$T/src/image/Dockerfile"
 python3 - "$T/src/image/firdock-init" <<'PY'
 import sys
