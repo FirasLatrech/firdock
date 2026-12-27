@@ -240,9 +240,9 @@ static RUNNING: AtomicI32 = AtomicI32::new(0);
 
 /// The disk can't be closed while someone writes to it.
 pub fn stop() {
-    match RUNNING.swap(-1, Ordering::SeqCst) {
-        pid if pid > 0 => unsafe { drop(libc::kill(pid, libc::SIGKILL)) },
-        _ => {}
+    let pid = RUNNING.swap(-1, Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 }
 
@@ -272,12 +272,13 @@ async fn run_translator(f: &File, need: u64, to: &Path) -> Result<()> {
         });
     }
     let mut child = c.spawn()?;
-    if RUNNING.compare_exchange(0, child.id().unwrap_or(0) as i32, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    let pid = child.id().unwrap_or(0) as i32;
+    if RUNNING.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         // The VM shuts down, and dropping the child ends it.
         return Err(ErrorKind::Interrupted.into());
     }
     let status = child.wait().await?;
-    let _ = RUNNING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pid| (pid > 0).then_some(0));
+    let _ = RUNNING.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     if status.success() { Ok(()) } else { Err(Error::other(status.to_string())) }
 }
 
