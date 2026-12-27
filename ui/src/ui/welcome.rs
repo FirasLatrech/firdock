@@ -170,7 +170,7 @@ impl Root {
         let Some(w) = self.welcome.as_ref() else { return div().into_any_element() };
         let (outcome, working) = (w.outcomes.get(row).cloned(), w.working);
         let wanted = !w.left_out.contains(row);
-        let step = match row { "docker" => "current", "domains" => "https", r => r };
+        let step = match row { "docker" if self.takes_over() => "current", "docker" => "context", "domains" => "https", r => r };
         let now = self.step(step).filter(|_| set_up).map(|s| s.says.clone());
         let (text, control) = match &outcome {
             Some(Outcome::Working) => (Line::Says(says), spinner(16.).into_any_element()),

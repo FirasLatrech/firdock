@@ -440,9 +440,8 @@ impl Root {
         if waiting.is_empty() && self.setup.working != Some("restart") {
             return None;
         }
-        let what: Vec<&str> = waiting.iter().map(|w| match *w { "memory_gib" => "memory", "cpus" => "CPU", _ => "disk" }).collect();
         let working = self.setup.working == Some("restart");
-        let says = if working { "Restarting…".to_string() } else { format!("New limits for {} count from the next restart.", what.join(" and ")).replace("New limits for disk count", "The new way of writing counts") };
+        let says = if working { "Restarting…".to_string() } else { waits(&waiting) };
         Some(
             div()
                 .mt_4()
@@ -719,6 +718,17 @@ impl Root {
                 .into_any_element(),
         )
     }
+}
+
+/// "The new memory limit counts from the next restart."
+fn waits(what: &[&str]) -> String {
+    match what {
+        ["memory_gib"] => "The new memory limit counts from the next restart.",
+        ["cpus"] => "The new CPU limit counts from the next restart.",
+        ["disk_sync"] => "The new way of writing to the disk counts from the next restart.",
+        _ => "What you changed counts from the next restart.",
+    }
+    .into()
 }
 
 /// "90 s", "5 min", "1 hour", "Never".

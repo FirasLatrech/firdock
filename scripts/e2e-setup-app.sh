@@ -19,7 +19,7 @@ do_() { python3 scripts/ui.py "$T/ui" "$@" || { fail=$((fail+1)); echo "FAIL $*"
 shot() { [ -z "$SHOTS" ] || do_ 'move 5 5' 'sleep 0.3' "shot $SHOTS/$1.png"; }
 state() { "$D" setup --status --json "$@" </dev/null | jq -r .on | xargs; }
 c() { "$D" config "$@" </dev/null 2>&1; }
-cleanup() { kill "$PID" 2>/dev/null; "$D" stop </dev/null >/dev/null 2>&1; rm -rf "$T"; }
+cleanup() { kill "$PID" 2>/dev/null; "$D" stop </dev/null >/dev/null 2>&1; [ "$fail" = 0 ] || { echo "what the app said:"; tail -40 "$T/log"; }; rm -rf "$T"; }
 trap cleanup EXIT
 place() { do_ text | awk -v t="$1" '{ x=$1; y=$2; w=$3; h=$4; $1=$2=$3=$4=""; sub(/^ +/, ""); if ($0 == t) { print x, y, w, h; exit } }'; }
 [ -z "$SHOTS" ] || mkdir -p "$SHOTS"
@@ -52,10 +52,10 @@ touch "$M/cancel"; do_ "click $(switch_of 'Domains for containers')" 'wait "was 
 eq "and stays on when the Mac says no" "true" "$(state domains)"
 rm "$M/cancel"; DOCKER_CONFIG="$H/.docker" docker context use orbstack >/dev/null 2>&1
 
-DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker run -d --name web nginx:alpine >/dev/null 2>&1
+DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker run -d --name web nginx:alpine >/dev/null 2>"$T/run" || cat "$T/run"
 do_ 'click Resources' 'wait "used now" 20' 'sleep 4'; shot 08-resources
 set -- $(place "8 GB"); x=$((${1%.*} - 12)) y=$((${2%.*} + 11))
-do_ "drag $((x - 95)) $y $((x - 130)) $y" 'wait "count from the next restart" 20'; shot 09-resources-restart
+do_ "drag $((x - 95)) $y $((x - 130)) $y" 'wait "from the next restart" 20'; shot 09-resources-restart
 NEW="$(c get memory_gib)"; eq "the slider sets the limit" "yes" "$([ "$NEW" -lt 8 ] && echo yes)"
 do_ 'click "15 min"' 'sleep 1'; eq "one click sets when it sleeps" "900" "$(c get idle_secs)"
 do_ 'click Restart now' 'wait "Restart Firdock Dev?"'; shot 10-restart-question
