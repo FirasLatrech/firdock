@@ -23,6 +23,8 @@ pub struct Port {
     pub proto: String,
     pub bind: IpAddr,
     pub port: u16,
+    /// The container's own.
+    pub inside: u16,
 }
 
 // macOS lets non-root bind ports below 1024 only on the wildcard address. For a loopback
@@ -95,8 +97,9 @@ fn published(container: &Value) -> Vec<Port> {
     all.filter_map(|(to, f)| {
         let port = f["HostPort"].as_str()?.parse().ok().filter(|p| *p != 0)?;
         let ip = f["HostIp"].as_str().filter(|ip| !ip.is_empty()).map_or(Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)), str::parse).ok()?;
-        let proto = to.split_once('/').map_or("tcp", |(_, p)| p).to_string();
-        Some(binds(ip).into_iter().map(move |bind| Port { proto: proto.clone(), bind, port }))
+        let (inside, proto) = to.split_once('/')?;
+        let (inside, proto) = (inside.parse().ok()?, proto.to_string());
+        Some(binds(ip).into_iter().map(move |bind| Port { proto: proto.clone(), bind, port, inside }))
     })
     .flatten()
     .filter(|p| p.proto == "tcp" || p.proto == "udp")
@@ -124,10 +127,11 @@ impl Ports {
             ports.into_iter().find(|p| !ours.contains(&(p.proto.clone(), p.port)) && p.is_taken())?
         };
         Some(format!(
-            "port {0} is already in use on this Mac, by {1}, so the container can't have it (bind: address already in use). End that program, or publish the container on another port, like -p {2}:{0}",
+            "port {0} is already in use on this Mac, by {1}, so the container can't have it (bind: address already in use). End that program, or publish the container on another port, like -p {2}:{3}",
             taken.port,
             who_has(&taken.proto, taken.port).await,
-            taken.port.checked_add(1).unwrap_or(8080)
+            taken.port.checked_add(1).unwrap_or(8080),
+            taken.inside
         ))
     }
 }
@@ -212,8 +216,8 @@ mod tests {
 
     const ID: &str = "ac6776c67a799763963e1024d05857ee31a940e116983d6d3837464e08dff91a";
 
-    fn port(proto: &str, bind: &str, port: u16) -> Port {
-        Port { proto: proto.into(), bind: bind.parse().unwrap(), port }
+    fn port(proto: &str, bind: &str, port: u16, inside: u16) -> Port {
+        Port { proto: proto.into(), bind: bind.parse().unwrap(), port, inside }
     }
 
     #[test]
@@ -225,14 +229,14 @@ mod tests {
         }}});
         let mut p = published(&v);
         p.sort_by_key(|p| (p.port, p.bind));
-        assert_eq!(p, [port("tcp", "0.0.0.0", 80), port("udp", "::", 5353), port("tcp", "127.0.0.1", 8080), port("tcp", "::1", 8080)]);
+        assert_eq!(p, [port("tcp", "0.0.0.0", 80, 80), port("udp", "::", 5353, 53), port("tcp", "127.0.0.1", 8080, 80), port("tcp", "::1", 8080, 80)]);
         assert!(published(&json!({"HostConfig": {}})).is_empty());
     }
 
     #[test]
     fn a_taken_port_is_noticed() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let p = port("tcp", "127.0.0.1", l.local_addr().unwrap().port());
+        let p = port("tcp", "127.0.0.1", l.local_addr().unwrap().port(), 80);
         assert!(p.is_taken() && !Port { proto: "udp".into(), ..p.clone() }.is_taken());
         drop(l);
         assert!(!p.is_taken());
@@ -255,7 +259,7 @@ mod tests {
             }
             t.answered(&answer.as_bytes()[..60], &all);
             t.answered(&answer.as_bytes()[60..], &all);
-            assert_eq!(all.created.lock().unwrap()[ID], [port("tcp", "127.0.0.1", 8080), port("tcp", "::1", 8080)]);
+            assert_eq!(all.created.lock().unwrap()[ID], [port("tcp", "127.0.0.1", 8080, 80), port("tcp", "::1", 8080, 80)]);
             // The same connection goes on.
             assert_eq!(t.asked(format!("POST /v1.47/containers/{ID}/start HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).as_deref(), Some(ID));
         }

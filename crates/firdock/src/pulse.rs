@@ -138,7 +138,8 @@ fn about_disks(problems: &Problems, g: &Guest, room: &Room) {
     // Only if it's the disk's own size that is used up.
     let own = (mac.is_none() && !g.read_only && g.free < (g.all / 50).min(LITTLE)).then(|| {
         let gib = (g.all >> 30) + 1;
-        format!("Docker's disk is almost full: {} of {} left. Remove what you don't need ({PRUNE}), or make it larger: firdock stop; FIRDOCK_DISK_GIB={} firdock start", size(g.free), size(g.all), gib * 2)
+        let how = if g.free < g.all / 1000 { "full".into() } else { format!("almost full, with {} left", size(g.free)) };
+        format!("Docker's disk of {} is {how}. Remove what you don't need ({PRUNE}), or make it larger: firdock stop; FIRDOCK_DISK_GIB={} firdock start", size(g.all), gib * 2)
     });
     let broken = g.read_only.then(|| format!("Docker's disk can't be written any more, because this Mac's disk {}. What was saved before is safe. As soon as there's room again, Docker starts again by itself", if room.grow > 0 { "had an error" } else { "is full" }));
     for (about, text, over) in [("mac disk", mac, "this Mac's disk has room again"), ("disk", own, "Docker's disk has room again"), ("read-only", broken, "Docker's disk can be written again")] {
@@ -172,7 +173,8 @@ mod tests {
         assert!(say(100 * gb, false, 200 * gb).is_empty());
         assert!(say(0, false, 0)[0].starts_with("This Mac's disk is full: 2.0 GB left"));
         assert!(say(gb, false, gb)[0].starts_with("This Mac's disk is almost full: containers can save 1.0 GB more"));
-        assert!(say(gb, false, 200 * gb)[0].contains("FIRDOCK_DISK_GIB=256 "));
+        assert!(say(gb, false, 200 * gb)[0].starts_with("Docker's disk of 137 GB is almost full, with 1.0 GB left"));
+        assert!(say(0, false, 200 * gb)[0].starts_with("Docker's disk of 137 GB is full. ") && say(0, false, 200 * gb)[0].contains("FIRDOCK_DISK_GIB=256 "));
         assert_eq!(say(0, true, 0).len(), 1);
     }
 

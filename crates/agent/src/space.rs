@@ -35,12 +35,15 @@ static USUAL: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, PartialEq)]
 enum Extra {
     Unknown,
-    /// It's being cut out, or has been since the Mac was last heard of.
     Cutting,
+    /// All that could be is cut out. What the file takes then is the least it can.
+    Cut,
     Known(u64),
 }
 
 static EXTRA: Mutex<Extra> = Mutex::new(Extra::Unknown);
+/// How often that was done. The Mac tells the file's size again when this changes.
+pub static CUTS: AtomicU64 = AtomicU64::new(0);
 
 fn number(file: &str) -> u64 {
     fs::read_to_string(file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
@@ -64,7 +67,8 @@ impl Extra {
     fn is_worth_it(&mut self, extra: u64, own: u64) -> bool {
         let least = match *self {
             Extra::Unknown => extra.min(own),
-            Extra::Cutting => extra,
+            Extra::Cutting => return false,
+            Extra::Cut => extra,
             Extra::Known(least) => least.min(extra),
         };
         *self = Extra::Known(least);
@@ -85,10 +89,14 @@ pub fn keep(room: u64, taken: u64) {
     }
     let own = (number(SIZE) * 512).saturating_sub(all * BLOCK);
     let mut extra = EXTRA.lock().unwrap();
-    if *extra != Extra::Cutting && extra.is_worth_it(taken.saturating_sub((all - free) * BLOCK), own) {
+    if extra.is_worth_it(taken.saturating_sub((all - free) * BLOCK), own) {
         *extra = Extra::Cutting;
-        drop(extra);
-        std::thread::spawn(cut_out);
+        std::thread::spawn(|| {
+            cut_out();
+            *EXTRA.lock().unwrap() = Extra::Cut;
+            CUTS.fetch_add(1, Ordering::Relaxed);
+            crate::state::changed();
+        });
     }
 }
 
@@ -158,6 +166,8 @@ mod tests {
         assert!(!e.is_worth_it(100 * mb, 3000 * mb) && !e.is_worth_it(300 * mb, 3000 * mb));
         assert!(e.is_worth_it(400 * mb, 3000 * mb));
         e = Extra::Cutting;
+        assert!(!e.is_worth_it(900 * mb, 3000 * mb) && e == Extra::Cutting);
+        e = Extra::Cut;
         assert!(!e.is_worth_it(350 * mb, 3000 * mb), "what couldn't be cut out stays");
         assert!(!e.is_worth_it(200 * mb, 3000 * mb) && e.is_worth_it(500 * mb, 3000 * mb));
         // More than ext4 could need: left over from another time.

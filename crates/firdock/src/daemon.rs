@@ -83,8 +83,8 @@ async fn follow_guest(vm: Arc<Vm>, engine: Arc<Engine>, state: watch::Sender<Arc
                         Ok(mut v) if v.is_object() => {
                             v["boot"] = boot.into();
                             let old = state.send_replace(Arc::new(v));
-                            // Something big may have been deleted, and the Mac should get the space back.
-                            if ["images", "volumes"].iter().any(|k| old[*k] != state.borrow()[*k]) {
+                            // Something big may have been deleted, and the Mac should get the space back. Or it just did.
+                            if ["images", "volumes", "cuts"].iter().any(|k| old[*k] != state.borrow()[*k]) {
                                 engine.pulse.check();
                             }
                         }

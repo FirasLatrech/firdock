@@ -263,6 +263,7 @@ fn snapshot() -> String {
         "changes": d.changes,
         "images": d.images,
         "volumes": d.volumes,
+        "cuts": crate::space::CUTS.load(std::sync::atomic::Ordering::Relaxed),
         "direct": d.direct,
         "machines": machines::list(),
         "ports": machines::ports(),
