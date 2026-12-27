@@ -188,9 +188,8 @@ fn engine_group() -> std::io::Result<std::fs::File> {
 fn dockerd_args() -> Vec<String> {
     settings::starting();
     let s = settings::current();
-    if !s.only_door {
-        late::stop();
-    }
+    late::follow(s.only_door);
+    proxy::settings_may_have_changed();
     let config = format!("{RUN_DIR}/daemon.json");
     if let Err(e) = std::fs::write(&config, &s.text).and_then(|_| late::like_dockers(PUBLIC_SOCK, s.group.as_deref())) {
         eprintln!("agent: Docker's settings: {e}");

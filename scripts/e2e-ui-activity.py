@@ -218,7 +218,7 @@ def networks(a):
     a.press(BAR_LIST, 22)
     a.wait("New network")
     a.do("key escape")
-    check("Escape closes the sheet", a.gone("find each other by name", 3))
+    check("Escape closes the sheet", a.gone("No way to the internet or the Mac", 3))
     a.press(BAR_LIST, 22)
     a.wait("New network")
     a.do(f"type {net}")

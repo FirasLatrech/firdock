@@ -46,7 +46,9 @@ pub fn apply(p: &Paths, text: Option<&str>) -> Result<String, Refusal> {
         json_text::object(t).map_err(|m| Refusal { says: m.says, place: Some((m.line, m.column)) })?;
     }
     let old = std::fs::read_to_string(file(p)).ok();
-    if old.as_deref() == text {
+    let state: Value = ask(p, "state").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // Someone may have corrected the file by hand, and Docker still runs without it.
+    if old.as_deref() == text && state["refused"] != true {
         return Ok("Nothing has changed.".into());
     }
     if !ask(p, "status").is_some_and(|s| s.starts_with("running")) {
@@ -56,7 +58,6 @@ pub fn apply(p: &Paths, text: Option<&str>) -> Result<String, Refusal> {
     if let Some(t) = text {
         approve(p, t)?;
     }
-    let state: Value = ask(p, "state").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     // Listing them would start Docker.
     let running = if state["docker"] == true { running(p) } else { Vec::new() };
     put(p, text)?;

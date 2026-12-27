@@ -66,6 +66,8 @@ pub fn starting() {
 /// Docker has answered.
 pub fn serving() {
     FAILED.store(0, Ordering::SeqCst);
+    // If it was off when it was asked to start again, nothing has used this up.
+    RESTARTING.store(false, Ordering::SeqCst);
     news();
 }
 
