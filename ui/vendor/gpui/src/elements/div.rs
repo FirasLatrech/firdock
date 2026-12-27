@@ -1034,6 +1034,15 @@ pub trait InteractiveElement: Sized {
         self.interactivity().in_focus_style = Some(Box::new(f(StyleRefinement::default())));
         self
     }
+
+    /// Firdock patch: styles for when this element got the focus with Tab, to show where it is.
+    fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().focus_visible_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
 }
 
 /// A trait for elements that want to use the standard GPUI interactivity features
@@ -1497,6 +1506,7 @@ pub struct Interactivity {
     pub base_style: Box<StyleRefinement>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
+    pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
@@ -2178,11 +2188,13 @@ impl Interactivity {
 
                 if is_focused {
                     // Press enter, space to trigger click, when the element is focused.
+                    // Firdock patch: when the key goes down, and once however long it's held. As it comes up,
+                    // the key that opened a dialog would also press the dialog's button.
                     window.on_key_event({
                         let click_listeners = click_listeners.clone();
                         let hitbox = hitbox.clone();
-                        move |event: &KeyUpEvent, phase, window, cx| {
-                            if phase.bubble() && !window.default_prevented() {
+                        move |event: &KeyDownEvent, phase, window, cx| {
+                            if phase.bubble() && !event.is_held && !window.default_prevented() {
                                 let stroke = &event.keystroke;
                                 let keyboard_button = if stroke.key.eq("enter") {
                                     Some(KeyboardButton::Enter)
@@ -2200,6 +2212,7 @@ impl Interactivity {
                                         bounds: hitbox.bounds,
                                     });
 
+                                    cx.stop_propagation();
                                     for listener in &click_listeners {
                                         listener(&click_event, window, cx);
                                     }
@@ -2491,6 +2504,13 @@ impl Interactivity {
                 && focus_handle.is_focused(window)
             {
                 style.refine(focus_style);
+            }
+
+            if let Some(focus_visible_style) = self.focus_visible_style.as_ref()
+                && window.is_focus_visible()
+                && focus_handle.is_focused(window)
+            {
+                style.refine(focus_visible_style);
             }
         }
 

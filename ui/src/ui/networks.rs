@@ -394,7 +394,7 @@ impl Root {
         for field in [&name, &subnet] {
             cx.observe(field, |_, _, cx| cx.notify()).detach();
         }
-        window.focus(&name.read(cx).focus);
+        name.update(cx, |i, cx| i.enter(window, cx));
         self.networks.sheet = Some(NewNetwork { name, subnet, internal: false, working: false, error: None });
         cx.notify();
     }
@@ -426,7 +426,7 @@ impl Root {
     }
 
     /// The sheet for a new network, or the list of containers that can join one.
-    pub(super) fn render_network_sheet(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_network_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(network) = self.networks.joining.clone() {
             return self.render_join(network, cx);
         }
@@ -436,25 +436,8 @@ impl Root {
         let bad_name = networks::check_name(&name, known).filter(|_| !name.is_empty());
         let bad_subnet = networks::check_subnet(&subnet);
         let ready = !name.is_empty() && bad_name.is_none() && bad_subnet.is_none() && !s.working;
-        let field = |id: &'static str, input: &Entity<TextInput>, cx: &mut Context<Self>| {
-            let focus = input.read(cx).focus.clone();
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .h(px(30.))
-                .px_2()
-                .rounded_md()
-                .bg(white(0.04))
-                .border_1()
-                .border_color(white(0.08))
-                .text_sm()
-                .child(input.clone())
-                .on_click(cx.listener(move |_, _, window, _| window.focus(&focus)))
-        };
-        let complaint = |c: Option<&str>| c.map(|c| div().mt_1().text_xs().text_color(red()).child(c.to_string()));
         let (internal, working, error) = (s.internal, s.working, s.error.clone());
-        let (name_field, subnet_field) = (field("n-name", &s.name, cx), field("n-subnet", &s.subnet, cx));
+        let (name_field, subnet_field) = (field(&s.name, bad_name, window, cx), field(&s.subnet, bad_subnet, window, cx));
         Some(
             overlay()
                 .on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
@@ -471,10 +454,8 @@ impl Root {
                         .child(div().mt_1().text_sm().text_color(muted()).child("Containers on it find each other by name."))
                         .child(section_label("Name"))
                         .child(name_field)
-                        .children(complaint(bad_name))
                         .child(section_label("Subnet"))
                         .child(subnet_field)
-                        .children(complaint(bad_subnet))
                         .child(
                             div()
                                 .id("n-internal")
@@ -494,7 +475,7 @@ impl Root {
                                     cx.notify();
                                 })),
                         )
-                        .children(complaint(error.as_deref()).map(|c| c.mt_3()))
+                        .children(error.map(|e| div().mt_3().text_sm().text_color(red()).child(e)))
                         .child(
                             div()
                                 .flex()

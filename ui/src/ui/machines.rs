@@ -57,9 +57,11 @@ impl Root {
     }
 
     pub(super) fn open_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.name_input.update(cx, |i, cx| i.clear(cx));
+        self.name_input.update(cx, |i, cx| {
+            i.clear(cx);
+            i.enter(window, cx);
+        });
         self.sheet = Some(Sheet::default());
-        window.focus(&self.name_input.read(cx).focus);
         cx.notify();
     }
 
@@ -190,7 +192,7 @@ impl Root {
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(content).into_any_element()
     }
 
-    pub(super) fn render_sheet(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.sheet.as_ref()?;
         let name = s.name.clone();
         let default = DISTROS[s.distro];
@@ -224,9 +226,15 @@ impl Root {
                     })),
             );
         }
-        let focus = self.name_input.read(cx).focus.clone();
         let x86 = s.x86;
         let can_create = valid && !taken;
+        let wrong = if !valid {
+            Some("Use lowercase letters, digits, dashes and dots.")
+        } else if taken {
+            Some("A machine with this name already exists.")
+        } else {
+            None
+        };
         Some(
             overlay()
                 .child(
@@ -235,31 +243,14 @@ impl Root {
                         .child(section_label("Distribution"))
                         .child(chips)
                         .child(section_label("Name"))
-                        .child(
-                            div()
-                                .id("m-name")
-                                .flex()
-                                .items_center()
-                                .h(px(30.))
-                                .px_2()
-                                .rounded_md()
-                                .bg(white(0.04))
-                                .border_1()
-                                .border_color(white(0.08))
-                                .text_sm()
-                                .child(self.name_input.clone())
-                                .on_click(cx.listener(move |_, _, window, _| window.focus(&focus)))
-                                .on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
-                                    if e.keystroke.key == "escape" {
-                                        t.sheet = None;
-                                    } else if e.keystroke.key == "enter" && can_create {
-                                        t.create_machine(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!valid, |d| d.child(div().mt_1().text_xs().text_color(red()).child("Use lowercase letters, digits, dashes and dots.")))
-                        .when(taken, |d| d.child(div().mt_1().text_xs().text_color(red()).child("A machine with this name already exists.")))
+                        .child(field(&self.name_input, wrong, window, cx).on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
+                            if e.keystroke.key == "escape" {
+                                t.sheet = None;
+                            } else if e.keystroke.key == "enter" && can_create {
+                                t.create_machine(cx);
+                            }
+                            cx.notify();
+                        })))
                         .child(
                             div()
                                 .id("x86")
