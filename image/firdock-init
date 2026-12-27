@@ -102,9 +102,14 @@ else
     [ $? -lt 4 ] || halt_boot "the data disk has errors that need manual repair"
 fi
 mount -o noatime,discard,errors=remount-ro /dev/vdb /data || halt_boot "the data disk could not be mounted"
-mkdir -p /data/docker /data/containerd /data/firdock /data/machines/.dhcp
+mkdir -p /data/docker /data/containerd /data/firdock/tmp /data/machines/.dhcp
 mount --bind /data/docker /var/lib/docker
 mount --bind /data/containerd /var/lib/containerd
+# Docker's builder tries all emulators before a build, by running a little program with each in Docker's folder
+# for temporary files. That takes time and the emulators' memory, and it knows them already (containerd.toml).
+# So nothing can be run there.
+mount -o bind,noexec /data/firdock/tmp /data/firdock/tmp
+for f in /data/firdock/tmp/*; do [ -e "$f" ] && rm -rf "$f"; done
 
 # macOS paths appear at the same locations, so bind mounts just work.
 mount -t virtiofs mac /mnt/mac
@@ -119,11 +124,7 @@ dnsmasq --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
     --dhcp-range=198.19.250.0,static,255.255.255.0,1h --dhcp-hostsdir=/data/machines/.dhcp \
     --dhcp-option=3,198.19.250.1 --dhcp-option=6,198.19.249.1 --dhcp-leasefile=/run/dnsmasq.leases &
 
-# x86 binaries run through Rosetta when macOS offers it.
-if mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null; then
-    mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-    printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF' \
-        > /proc/sys/fs/binfmt_misc/register
-fi
+# Apple's translator for x86 programs, if the Mac has it. The agent tells the kernel (crates/agent/src/emulators.rs).
+mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null
 
 exec /sbin/firdock-agent

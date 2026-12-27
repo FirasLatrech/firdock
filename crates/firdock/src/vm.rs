@@ -43,6 +43,10 @@ dhash_entries=131072 ihash_entries=65536 thash_entries=8192 rcupdate.rcu_expedit
 
 const SEND_BUFFER: libc::c_int = 256 * 1024;
 
+/// The socket where Rosetta asks for what it has translated before. The guest's agent answers there
+/// (crates/agent/src/rosetta.rs), and its kernel knows the name too.
+const ROSETTA_CACHE: &str = "firdock-rosetta";
+
 struct SendBox<T>(T);
 unsafe impl<T> Send for SendBox<T> {}
 impl<T> SendBox<T> {
@@ -126,6 +130,16 @@ fn share(tag: &str, share: &VZDirectoryShare) -> Retained<VZVirtioFileSystemDevi
     }
 }
 
+fn rosetta() -> Result<Retained<VZLinuxRosettaDirectoryShare>, Retained<NSError>> {
+    unsafe {
+        let r = VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc())?;
+        let name = NSString::from_str(ROSETTA_CACHE);
+        let cache = VZLinuxRosettaAbstractSocketCachingOptions::initWithName_error(VZLinuxRosettaAbstractSocketCachingOptions::alloc(), &name)?;
+        r.setOptions(Some(&cache));
+        Ok(r)
+    }
+}
+
 fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, String> {
     unsafe {
         let cfg = VZVirtualMachineConfiguration::new();
@@ -192,12 +206,12 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
             share("firdock", config_share.as_super()).into_super(),
         ];
         if VZLinuxRosettaDirectoryShare::availability() == VZLinuxRosettaAvailability::Installed {
-            match VZLinuxRosettaDirectoryShare::initWithError(VZLinuxRosettaDirectoryShare::alloc()) {
+            match rosetta() {
                 Ok(r) => shares.push(share("rosetta", r.as_super()).into_super()),
                 Err(e) => eprintln!("Rosetta unavailable: {}", err(&e)),
             }
         } else {
-            eprintln!("Rosetta is not installed, so x86 containers and machines won't run");
+            eprintln!("Rosetta is not installed, so x86 containers are slow and x86 machines won't run. Install it with: softwareupdate --install-rosetta");
         }
         cfg.setDirectorySharingDevices(&NSArray::from_retained_slice(&shares));
 
