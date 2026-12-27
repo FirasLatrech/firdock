@@ -137,7 +137,7 @@ pub fn read(one: Option<&str>) -> Result<Reading, Silence> {
     Ok(reading)
 }
 
-fn parse(v: &Value) -> Option<Reading> {
+pub fn parse(v: &Value) -> Option<Reading> {
     let pair = |v: &Value| Some((v[0].as_u64()?, v[1].as_u64()?));
     let totals = |v: &Value| {
         let (read, written) = pair(&v["disk"]).unwrap_or_default();

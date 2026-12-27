@@ -676,6 +676,11 @@ pub fn fmt_ago(secs: u64) -> String {
 
 /// What each running container uses, as `docker stats` counts it (cache excluded): (label, bytes).
 pub fn container_memory(ids: &[(String, String)]) -> Vec<(String, u64)> {
+    // One question for all of them. An engine from before an update doesn't know it, and asking Docker takes
+    // it some 20 ms of work for each container.
+    if let Some(all) = ask("usage") {
+        return ids.iter().filter_map(|(id, label)| Some((label.clone(), all["containers"][id]["memory"].as_u64()?))).collect();
+    }
     std::thread::scope(|scope| {
         let jobs: Vec<_> = ids
             .iter()

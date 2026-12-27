@@ -76,7 +76,7 @@ impl Root {
                     .child(self.nav_row(Section::Containers, "box", "Containers", running, cx))
                     .child(self.nav_row(Section::Images, "layers", "Images", self.images.len(), cx))
                     .child(self.nav_row(Section::Volumes, "drive", "Volumes", self.volumes.len(), cx))
-                    .child(self.nav_row(Section::Networks, "network", "Networks", 0, cx))
+                    .child(self.nav_row(Section::Networks, "network", "Networks", self.networks.own(), cx))
                     .child(self.nav_row(Section::Builds, "hammer", "Builds", 0, cx))
                     .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx))
                     .child(self.nav_row(Section::Activity, "activity", "Activity", 0, cx)),

@@ -698,3 +698,60 @@ impl Root {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
+    #[::core::prelude::v1::test]
+    fn rows_are_ranked_and_stay_put_under_the_pointer() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        let list = json!(["web", "db", "api", "job"].map(|n| json!({
+            "Id": n, "Names": [format!("/{n}")], "Image": "x", "State": "running", "Ports": [],
+            "Labels": if n == "web" || n == "job" { json!({}) } else { json!({"com.docker.compose.project": "shop", "com.docker.compose.service": n}) },
+        })));
+        let reading = |secs: u64, cpu: [u64; 4]| {
+            let used = |c: u64| json!({"cpu": c, "memory": 1, "disk": [0, 0], "net": [0, 0]});
+            let containers = json!({"web": used(cpu[0]), "db": used(cpu[1]), "api": used(cpu[2]), "job": used(cpu[3])});
+            usage::parse(&json!({"at": secs * 1_000_000, "cpus": 8, "memory": 1, "containers": containers, "machines": {}, "engine": used(0)})).unwrap()
+        };
+        root.update(cx, |t, _| {
+            t.containers = data::parse_containers(&list).unwrap().0;
+            let shop = |id: &str| (id == "db" || id == "api").then(|| "shop".to_string());
+            let names = |t: &mut Root| t.activity_rows().into_iter().map(|r| r.name).collect::<Vec<_>>();
+            t.activity.meter.add(reading(1, [0; 4]), shop);
+            t.activity.meter.add(reading(2, [500_000, 100_000, 700_000, 10_000]), shop);
+            // The project counts as the sum of its two.
+            assert_eq!(names(t), ["shop", "api", "db", "web", "job", "Docker engine", "Linux and shared files"]);
+            // The job wakes up, but nothing moves away under the pointer.
+            t.activity.pointed = true;
+            for i in 3..7 {
+                t.activity.meter.add(reading(i, [500_000, 100_000, 700_000, i * 5_000_000]), shop);
+            }
+            assert_eq!(names(t)[..5], ["shop", "api", "db", "web", "job"]);
+            t.activity.pointed = false;
+            assert_eq!(names(t)[0], "job");
+            // By name, what isn't a container comes last.
+            t.activity.sort = Column::Name;
+            assert_eq!(names(t), ["job", "shop", "api", "db", "web", "Docker engine", "Linux and shared files"]);
+            t.activity.folded.insert("shop".into());
+            assert_eq!(names(t)[..3], ["job", "shop", "web"]);
+            t.search = "db".into();
+            t.activity.folded.clear();
+            assert_eq!(names(t), ["shop", "db"]);
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn graphs_have_gaps_where_nothing_was_measured() {
+        let point = |s: u64, cpu: f32| (Duration::from_secs(s), Use { cpu, ..Default::default() });
+        let line = Line { points: [point(10, 9.), point(100, 50.), point(102, 100.), point(130, 25.)].into(), limit: None };
+        let runs = trace(Some(&line), Duration::from_secs(140), Column::Cpu, 100.);
+        let whole: Vec<Vec<(i32, i32)>> = runs.iter().map(|r| r.iter().map(|(x, y)| ((x * 120.).round() as i32, (y * 100.).round() as i32)).collect()).collect();
+        assert_eq!(whole, [vec![(80, 50), (82, 100)], vec![(110, 25)]], "what's older than two minutes is off the graph");
+        assert!(trace(None, Duration::ZERO, Column::Cpu, 1.).is_empty());
+    }
+}

@@ -278,11 +278,13 @@ def builds(a):
     a.clicked(f"{P}-missing")
     check("a missing file is explained", a.has("isn't in the folder that's built"), a.words())
     check("the cache has a size", a.has("Build cache "))
+    count = lambda: a.words().count(f"{P}-missing")
+    before = count()
     a.press(LAST, a.at(f"{P}-missing")[2] + 14)
     a.wait("Delete the build of")
     # The first one is for the build cache, behind the question.
     a.do('click "Delete" 2')
-    check("a build can leave the history", a.gone(f"{P}-missing", 6))
+    check("a build can leave the history", until(lambda: count() < before, 6), a.words())
 
 
 def menu(a):

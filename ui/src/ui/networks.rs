@@ -35,6 +35,13 @@ fn about(n: &Network) -> Option<&'static str> {
     }
 }
 
+impl Networks {
+    /// How many there are apart from Docker's own.
+    pub(super) fn own(&self) -> usize {
+        self.list.iter().flatten().filter(|n| !n.built_in()).count()
+    }
+}
+
 impl Root {
     /// Takes the list along with the others. An engine from before an update doesn't send it.
     pub(super) fn take_networks(&mut self, list: Option<Vec<Network>>) -> bool {
