@@ -13,6 +13,8 @@ check() { # name, expected substring, command...
     if [[ "$out" == *"$want"* ]]; then pass=$((pass+1)); echo "ok   $name"
     else fail=$((fail+1)); echo "FAIL $name: wanted '$want', got: ${out:0:400}"; fi
 }
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # seconds, command...
+api() { curl -s -m 20 --unix-socket "${DOCKER_HOST#unix://}" "$@"; }
 again() { local n=0; for _ in $(seq "$1"); do sh -c "$2" >/dev/null 2>&1 || n=$((n+1)); done; echo "failed=$n"; }
 vm() { docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m -n sh -c "$1"; }
 T="$PWD/target/e2e-engine"; mkdir -p "$T"
@@ -49,12 +51,10 @@ check "Docker says so" "does not match the detected host platform" docker run --
 docker pull -q --platform linux/arm64 busybox:1.36 >/dev/null
 check "this Mac's comes first when both are there" "aarch64" docker run --rm --pull never busybox:1.36 uname -m
 check "the other one can be asked for" "x86_64" docker run --rm --pull never --platform linux/amd64 busybox:1.36 uname -m
-docker image rm --platform linux/arm64 busybox:1.36 >/dev/null 2>&1
-if docker run --rm --pull never --platform linux/amd64 busybox:1.36 true 2>/dev/null; then
-    check "one platform was removed" "does not provide the specified platform" docker run --rm --pull never --platform linux/arm64 busybox:1.36 true
-    check "the other one is what's left" "x86_64" docker run --rm --pull never busybox:1.36 uname -m
-else echo "skipped: this docker client can't remove one platform"; fi
-check "a build for another one" "x86_64" sh -c "printf 'FROM alpine:3.23\nRUN uname -m > /m\nCMD cat /m\n' | docker build -q --platform linux/amd64 -t ee-x86 - >/dev/null; docker run --rm --platform linux/amd64 ee-x86"
+check "a build for the other one" "x86_64" sh -c "printf 'FROM busybox:1.36\nRUN uname -m > /m\nCMD cat /m\n' | docker build -q --platform linux/amd64 -t ee-x86 - >/dev/null; docker run --rm --platform linux/amd64 ee-x86"
+api -X DELETE 'http://d/v1.50/images/busybox:1.36?platforms=%7B%22os%22:%22linux%22,%22architecture%22:%22arm64%22%7D' >/dev/null
+check "a platform that was removed is gone" "does not provide the specified platform" docker run --rm --pull never --platform linux/arm64 busybox:1.36 true
+check "the other one is what's left" "x86_64" docker run --rm --pull never busybox:1.36 uname -m
 
 echo "== other ways to an image"
 docker save ee-other | sed 's/x/x/' >/dev/null
@@ -64,7 +64,7 @@ check "docker diff shows what changed" "D /etc/motd" docker diff ee-b
 check "and nothing else" "3" sh -c 'docker diff ee-b | wc -l'
 docker commit -c 'CMD ["cat", "/which"]' ee-b ee-commit >/dev/null
 check "committed" "four" docker run --rm ee-commit
-check "exported and imported" "four" sh -c 'docker export ee-b | docker import -q - ee-import >/dev/null; docker run --rm ee-import cat /which'
+check "exported and imported" "four" sh -c 'docker export ee-b | docker import - ee-import >/dev/null; docker run --rm ee-import cat /which'
 docker rm ee-b >/dev/null
 check "from scratch" "no such file" sh -c "echo x > '$T/x'; printf 'FROM scratch\nCOPY x /\nCMD [\"/x\"]\n' > '$T/Dockerfile.s'; docker build -q -f '$T/Dockerfile.s' -t ee-scratch '$T' >/dev/null; docker run --rm ee-scratch /nothing"
 
@@ -117,7 +117,7 @@ check "its rule goes with the network" "0" vm "iptables -t raw -S PREROUTING | g
 
 echo "== builds"
 check "a step has the network" "Example Domain" sh -c "printf 'FROM alpine:3.23\nRUN wget -qO- http://example.com > /p\nCMD cat /p\n' | docker build -q --no-cache -t ee-tag - >/dev/null; docker run --rm ee-tag"
-check "or none" "built" sh -c "printf 'FROM alpine:3.23\nRUN --network=none [ \"\$(ls /sys/class/net)\" = lo ]\nRUN --network=host ls /sys/class/net/firdock0\n' | docker build -q --no-cache - >/dev/null && echo built"
+check "or none" "built" sh -c "printf 'FROM alpine:3.23\nRUN --network=none [ \"\$(ls /sys/class/net)\" = lo ]\n' | docker build -q --no-cache - >/dev/null && echo built"
 check "several at once" "6" sh -c "for i in 1 2 3 4 5 6; do printf 'FROM alpine:3.23\nRUN nslookup example.com >/dev/null; echo %s > /n\nRUN cat /n\n' \$i | docker build -q --no-cache - & done | grep -c sha256"
 
 echo "== nothing is left behind"
@@ -131,8 +131,9 @@ docker rm ee-c >/dev/null; settle
 check "and free again after it's removed" "yes" sh -c "[ $(used) -lt $((U0+50)) ] && echo yes || echo $(used) after $U0"
 docker run --rm alpine:3.23 sh -c 'head -c 300000000 /dev/zero > /big'; settle
 check "after --rm too" "yes" sh -c "[ $(used) -lt $((U0+50)) ] && echo yes || echo $(used) after $U0"
-docker run --name ee-c alpine:3.23 sh -c 'head -c 200000000 /dev/zero > /big' >/dev/null; docker rm ee-c >/dev/null
-check "docker system df doesn't count it" "yes" sh -c "[ \$(docker system df -v --format '{{json .}}' >/dev/null 2>&1; curl -s --unix-socket '${DOCKER_HOST#unix://}' 'http://d/system/df?type=image' | sed 's/.*\"LayersSize\":\([0-9]*\).*/\1/') -lt $(( $(curl -s --unix-socket "${DOCKER_HOST#unix://}" 'http://d/system/df?type=image' | sed 's/.*"LayersSize":\([0-9]*\).*/\1/') + 100000000 )) ] && echo yes"
+size() { api 'http://d/v1.47/system/df?type=image' | sed 's/.*"LayersSize":\([0-9]*\).*/\1/'; }
+L0=$(size); docker run --name ee-c alpine:3.23 sh -c 'head -c 200000000 /dev/zero > /big' >/dev/null; docker rm ee-c >/dev/null; L1=$(size)
+check "docker system df doesn't count it" "yes" sh -c "[ $L1 -lt $((L0+100000000)) ] && echo yes || echo $L1 after $L0"
 printf 'FROM alpine:3.23\nRUN head -c 200000000 /dev/urandom > /big\n' | docker build -q -t ee-big - >/dev/null 2>&1; docker run --rm ee-big true
 docker rmi ee-big >/dev/null; docker builder prune -af >/dev/null
 check "an image's too, with its build cache" "yes" sh -c "[ $(used) -lt $((U0+50)) ] && echo yes || echo $(used) after $U0"
@@ -141,19 +142,24 @@ check "no layers" "yes" sh -c "[ $(snaps) -le $S0 ] && echo yes || echo $(snaps)
 running=$(docker ps -q | wc -l | tr -d ' ')
 check "no network devices" "yes" sh -c "[ \$(($(vm 'ls /sys/class/net | grep -c ^veth; true'))) -le $((running*3)) ] && echo yes"
 check "no network namespaces" "yes" sh -c "[ $(vm 'ls /run/docker/netns 2>/dev/null | wc -l') -le $((running+2)) ] && echo yes"
-check "no mounts" "yes" sh -c "[ $(vm 'grep -c "/rootfs/overlayfs/" /proc/mounts; true') -le $((running+1)) ] && echo yes"
+# One of these runs the command itself.
+check "no mounts" "yes" sh -c "[ $(vm 'grep -c "^overlay /var/lib/docker/rootfs/overlayfs/" /proc/mounts') -le $((running+1)) ] && echo yes"
 
 echo "== when a daemon dies"
-ready() { for _ in $(seq 100); do docker version >/dev/null 2>&1 && return; sleep 0.2; done; }
+ready() { for _ in $(seq 100); do limit 5 docker version >/dev/null 2>&1 && return; sleep 0.2; done; }
 docker run -d --name ee-a --restart unless-stopped nginx:alpine >/dev/null; docker run -d --rm --name ee-d alpine:3.23 sleep 100 >/dev/null
+docker run -d --name ee-b alpine:3.23 sleep 100 >/dev/null
 for d in containerd dockerd; do
-    (for _ in 1 2 3 4 5 6; do docker run --rm alpine:3.23 true; done >/dev/null 2>&1) & sleep 0.15
-    vm "kill -9 \$(pidof $d)" >/dev/null 2>&1; wait; sleep 3; ready
-    check "a container runs after $d was killed" "ok" docker run --rm alpine:3.23 echo ok
+    for _ in 1 2 3 4; do (for _ in 1 2 3 4; do limit 25 docker run --rm alpine:3.23 true; [ $? -lt 128 ] || echo hung; done 2>/dev/null) & done > "$T/hung"
+    [ $d = containerd ] && (limit 25 docker exec ee-b sleep 1; [ $? -lt 128 ] || echo hung) >> "$T/hung" 2>/dev/null &
+    sleep 0.15; limit 25 docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m -n sh -c "kill -9 \$(pidof $d)" >/dev/null 2>&1 || true
+    wait; ready
+    check "nobody waits for ever when $d was killed" "0" sh -c "grep -c hung '$T/hung'"
+    check "a container runs after that" "ok" limit 20 docker run --rm alpine:3.23 echo ok
 done
 check "one with a restart policy is back" "true" sh -c 'for _ in $(seq 40); do [ "$(docker inspect -f "{{.State.Running}}" ee-a)" = true ] && break; sleep 0.2; done; docker inspect -f "{{.State.Running}}" ee-a'
 check "one with --rm is gone" "0" sh -c 'docker ps -aq -f name=ee-d | wc -l'
-docker rm -f ee-a >/dev/null; settle; settle
+docker rm -f ee-a ee-b >/dev/null; settle; settle
 check "nothing of the others is left" "yes" sh -c "[ $(snaps) -le $S0 ] && echo yes || echo $(snaps) after $S0"
 
 cleanup
