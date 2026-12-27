@@ -187,6 +187,7 @@ impl Root {
             .flex_1()
             .overflow_y_scroll()
             .p_4()
+            .when(c.running(), |d| d.child(self.usage_card(crate::usage::Who::Container(c.id.clone()), cx)))
             .child(
                 info_card()
                     .child(info_row("Status", c.status.clone()))

@@ -1,16 +1,20 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
+mod builds;
 mod data;
 #[cfg(feature = "drive")]
 mod drive;
+mod grpc;
 mod input;
 mod keys;
 mod logos;
 mod logs;
 mod mac;
+mod networks;
 mod status;
 mod terminal;
 mod ui;
 mod update;
+mod usage;
 #[path = "../../common/channel.rs"]
 pub mod channel;
 
@@ -34,7 +38,7 @@ macro_rules! icons {
 
 icons!(
     "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "close", "copy", "delete", "drive", "filter", "folder",
-    "globe", "layers", "loading", "logo", "monitor", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
+    "globe", "hammer", "layers", "loading", "logo", "monitor", "network", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
 );
 
 impl AssetSource for Assets {
@@ -91,9 +95,7 @@ fn main() {
             }
         });
         cx.set_menus(vec![Menu { name: channel::name().into(), items: vec![MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {}", channel::name()), Quit)] }]);
-        if !cfg!(feature = "drive") {
-            status::install(cx);
-        }
+        status::install(cx);
         open_window(cx);
         #[cfg(feature = "drive")]
         drive::install(cx);

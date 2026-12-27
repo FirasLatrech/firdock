@@ -13,12 +13,15 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+mod activity;
+mod builds;
 mod containers;
 mod files;
 mod images;
 mod importing;
 mod log_view;
 mod machines;
+mod networks;
 mod parts;
 mod resources;
 mod sidebar;
@@ -44,7 +47,10 @@ enum Section {
     Containers,
     Images,
     Volumes,
+    Networks,
+    Builds,
     Machines,
+    Activity,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,6 +113,17 @@ enum Action {
     DeleteImage(String),
     DeleteVolume(String),
     DeleteMachine(String),
+    DeleteNetwork(String),
+    /// A network and the container that leaves it.
+    LeaveNetwork(String, String),
+    DeleteBuild(String),
+    ClearBuildCache,
+}
+
+impl Action {
+    fn verb(&self) -> &'static str {
+        if matches!(self, Action::LeaveNetwork(..)) { "Disconnect" } else { "Delete" }
+    }
 }
 
 struct Confirm {
@@ -187,6 +204,9 @@ pub struct Root {
     resources: bool,
     resources_gen: u64,
     container_mem: Vec<(String, u64)>,
+    activity: activity::Activity,
+    networks: networks::Networks,
+    builds: builds::Builds,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
 }
@@ -196,10 +216,20 @@ fn watch_events() -> UnboundedReceiver<()> {
     std::thread::spawn(move || {
         while !tx.is_closed() {
             data::watch(|| tx.unbounded_send(()).is_ok());
-            std::thread::sleep(Duration::from_secs(2));
+            data::wait_for_engine();
         }
     });
     rx
+}
+
+/// Shows what uses the CPU in the window, which is open already.
+pub fn show_activity(cx: &mut App) {
+    if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<Root>()) {
+        let _ = w.update(cx, |t, _, cx| {
+            t.section = Section::Activity;
+            cx.notify();
+        });
+    }
 }
 
 impl Root {
@@ -273,6 +303,9 @@ impl Root {
             resources: false,
             resources_gen: 0,
             container_mem: Vec::new(),
+            activity: Default::default(),
+            networks: Default::default(),
+            builds: Default::default(),
         };
         this.watch_status(cx);
         this.watch_updates(cx);
@@ -347,7 +380,11 @@ impl Root {
             let sizes = this.read_with(cx, |r, _| r.section == Section::Volumes && !r.asleep).unwrap_or(false);
             let fresh = cx.background_spawn(async move { data::lists(sizes) }).await;
             let alive = this.update(cx, |r, cx| {
-                if let Some(data::Lists { containers: c, images: i, volumes: mut v }) = fresh {
+                r.wake_builds(cx);
+                if let Some(data::Lists { containers: c, images: i, volumes: mut v, networks }) = fresh {
+                    if r.take_networks(networks) {
+                        cx.notify();
+                    }
                     // A size that was known is better than none.
                     for x in v.iter_mut().filter(|x| x.size.is_none()) {
                         x.size = r.volumes.iter().find(|o| o.name == x.name).and_then(|o| o.size);
@@ -480,6 +517,10 @@ impl Root {
                 }
                 self.machine_call("delete", name, cx);
             }
+            Action::DeleteNetwork(id) => self.delete_network(id, cx),
+            Action::LeaveNetwork(network, container) => self.leave_network(network, container, cx),
+            Action::DeleteBuild(id) => self.forget_build(id, cx),
+            Action::ClearBuildCache => self.clear_build_cache(cx),
         }
         cx.notify();
     }
@@ -529,7 +570,11 @@ impl Root {
             Section::Containers => self.render_containers(cx),
             Section::Images => self.render_images(cx),
             Section::Volumes => self.render_volumes(cx),
+            Section::Networks => self.render_networks(cx),
+            Section::Builds => self.render_builds(cx),
             Section::Machines => self.render_machines(cx),
+            // Takes the whole width.
+            Section::Activity => div().into_any_element(),
         }
     }
 
@@ -583,6 +628,9 @@ impl Root {
                 Some(v) => self.render_volume(v, cx),
                 None => empty_state("drive", "Nothing selected", "Select a volume to browse its files and see what uses it.").into_any_element(),
             },
+            Section::Networks => self.render_network(cx),
+            Section::Builds => self.render_build(window, cx),
+            Section::Activity => div().into_any_element(),
         }
     }
 
@@ -670,7 +718,7 @@ impl Root {
                                     t.confirm = None;
                                     cx.notify();
                                 })))
-                                .child(button("confirm", "Delete", true).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
+                                .child(button("confirm", c.action.verb(), true).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
                         ),
                 )
                 .into_any_element(),
@@ -684,14 +732,21 @@ impl Render for Root {
             Section::Containers => "Containers",
             Section::Images => "Images",
             Section::Volumes => "Volumes",
+            Section::Networks => "Networks",
+            Section::Builds => "Builds",
             Section::Machines => "Machines",
+            Section::Activity => "Activity",
         };
         let on = self.engine == Engine::Running;
+        if self.section != Section::Builds || !on {
+            self.leave_builds();
+        }
+        let wide = (on && self.section == Section::Activity).then(|| self.render_activity(window, cx));
         let sidebar = self.render_sidebar(cx);
         let list = self.render_list(cx);
         let detail = self.render_detail(window, cx);
         let confirm = self.render_confirm(cx);
-        let sheet = self.render_sheet(cx);
+        let sheet = self.render_sheet(cx).or_else(|| self.render_network_sheet(cx));
         let import = self.render_import(cx);
         let resources = self.render_resources(cx);
         let toast = self.toast.clone();
@@ -711,7 +766,7 @@ impl Render for Root {
                     .min_w_0()
                     .h_full()
                     .bg(bg())
-                    .child(
+                    .when(wide.is_none(), |d| d.child(
                         div()
                             .flex()
                             .flex_col()
@@ -729,12 +784,14 @@ impl Render for Root {
                                                 t.open_sheet(window, cx);
                                             }
                                         })))
-                                    }),
+                                    })
+                                    .when(self.section == Section::Networks && on, |d| d.child(icon_button("new-net", "plus", 14., "New network").on_click(cx.listener(|t, _, window, cx| t.open_new_network(window, cx))))),
                             )
                             .child(div().h(px(8.)).flex_none())
                             .child(list),
                     )
-                    .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(detail)),
+                    .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(detail)))
+                    .children(wide),
             )
             .children(confirm)
             .children(sheet)

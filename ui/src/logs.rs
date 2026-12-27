@@ -89,7 +89,7 @@ pub fn parse_rfc3339(s: &str) -> Option<i128> {
     Some(((days * 86400 + h * 3600 + mi * 60 + se) as i128) * 1_000_000_000 + nanos as i128)
 }
 
-fn local_time(nanos: i128) -> String {
+pub fn local_time(nanos: i128) -> String {
     let secs = (nanos / 1_000_000_000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {

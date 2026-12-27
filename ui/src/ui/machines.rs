@@ -171,6 +171,7 @@ impl Root {
                 format!("{} {}{}", m.distro, m.release, if m.arch == "amd64" { " · x86" } else { "" }),
                 Some(if running { ("Running", green()) } else { ("Stopped", muted()) }),
             ))
+            .when(running && self.tab == Tab::Info, |d| d.child(self.usage_card(crate::usage::Who::Machine(m.name.clone()), cx).into_any_element()))
             .child(section_label("Details"))
             .child(
                 info_card()
