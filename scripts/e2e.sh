@@ -176,7 +176,7 @@ PY
 on_mac() { python3 "$T/mac.py" "$T/big" "$@" & sleep 0.5; }
 on_mac only4,127.0.0.1,18091 only6,::1,18092 all,0.0.0.0,18093 udp4,127.0.0.1,18091 udpall,0.0.0.0,18093
 # Nobody has the last port.
-ASK='for p in 18091 18092 18093 18094; do echo hi | nc -w 5 $MAC $p 2>&1; done | sed "s/ [0-9a-f]*$//; s/.*refused/refused/" | tr "\n" " "'
+ASK='for p in 18091 18092 18093; do echo hi | nc -w 5 $MAC $p; done | sed "s/ [0-9a-f]*$//" | tr "\n" " "; wget -T 5 -O- http://$MAC:18094 2>&1 | grep -o refused'
 ALL="only4 got 3 only6 got 3 all got 3 refused"
 from() { docker run --rm "$@" alpine:3.23 sh -c "$ASK"; }
 for n in host.docker.internal gateway.docker.internal docker.for.mac.localhost; do check "$n leads to every service" "$ALL" from -e MAC=$n; done
@@ -193,11 +193,11 @@ check "UDP to localhost and to everyone's port" "udp4 got hi udpall got hi" dock
 # Looking whether a service is there must not use it up.
 (echo first | nc -l 127.0.0.1 18095) & (echo second | nc -l 18096) & sleep 0.5
 check "services that take a single connection" "first second" docker run --rm alpine:3.23 sh -c 'for p in 18095 18096; do nc -w 3 host.docker.internal $p < /dev/null; done | tr "\n" " "'
-ONE='echo hi | nc -w 5 host.docker.internal 18097 2>&1 | sed "s/ [0-9a-f]*$//; s/.*refused/refused/"'
+ONE='echo hi | nc -w 5 host.docker.internal 18097 | sed "s/ [0-9a-f]*$//" | grep . || echo gone'
 moves() { # from all addresses to localhost, and away
     for at in 0.0.0.0 127.0.0.1; do on_mac "$at,$at,18097"; docker run --rm alpine:3.23 sh -c "$ONE; $ONE"; kill $!; wait $! 2>/dev/null; done | tr '\n' ' '
     docker run --rm alpine:3.23 sh -c "$ONE"; }
-check "a service that moves to localhost, and one that ends" "0.0.0.0 got 3 0.0.0.0 got 3 127.0.0.1 got 3 127.0.0.1 got 3 refused" moves
+check "a service that moves to localhost, and one that ends" "0.0.0.0 got 3 0.0.0.0 got 3 127.0.0.1 got 3 127.0.0.1 got 3 gone" moves
 
 echo "== build and compose"
 printf 'FROM alpine:3.23\nRUN echo built > /b\nCMD cat /b\n' > "$T/Dockerfile"

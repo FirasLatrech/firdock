@@ -3,10 +3,11 @@
 use crate::daemon::{PORT_CONTROL, PORT_DIAL};
 use crate::relay;
 use crate::vm::Vm;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{TcpStream, UdpSocket, UnixStream};
@@ -87,6 +88,12 @@ fn who(kind: &List, mut list: &[u8], mac: Ipv4Addr, port: u16) -> Who {
     }
 }
 
+/// Where a TCP port that only this Mac can connect to was found, and when.
+static FOUND: LazyLock<Mutex<HashMap<u16, (IpAddr, Instant)>>> = LazyLock::new(Default::default);
+// The list has every connection of the last half minute too, so with many of them it takes long to read. What
+// it said holds for a moment, if connecting works.
+const HOLDS: Duration = Duration::from_secs(5);
+
 static OURS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
 /// A port that we hold for this Mac only, though it looks like it's for everyone.
@@ -132,6 +139,12 @@ async fn connect(vm: &Vm, id: &str, kind: &str, to: SocketAddr) -> Option<()> {
 async fn answer(vm: Arc<Vm>, line: Arc<tokio::sync::Mutex<OwnedWriteHalf>>, question: String) {
     let [id, what, kind, to] = question.split(' ').collect::<Vec<_>>()[..] else { return };
     let Ok(to) = to.parse::<SocketAddrV4>() else { return };
+    let found = FOUND.lock().unwrap().get(&to.port()).filter(|f| what == "connect" && kind == "tcp" && f.1.elapsed() < HOLDS).map(|f| f.0);
+    if let Some(at) = found {
+        if connect(&vm, id, kind, SocketAddr::new(at, to.port())).await.is_some() {
+            return;
+        }
+    }
     let list = if kind == "tcp" { &TCP } else { &UDP };
     let who = match sockets(list) {
         _ if kind == "tcp" && OURS.lock().unwrap().contains(&to.port()) => Who::Itself(Ipv4Addr::LOCALHOST.into()),
@@ -139,6 +152,9 @@ async fn answer(vm: Arc<Vm>, line: Arc<tokio::sync::Mutex<OwnedWriteHalf>>, ques
         // The way it was before anyone asked.
         None => Who::Everyone,
     };
+    if let (Who::Itself(at), "tcp") = (&who, kind) {
+        FOUND.lock().unwrap().insert(to.port(), (*at, Instant::now()));
+    }
     let said = match who {
         Who::Everyone => "everyone",
         Who::Itself(at) if what == "connect" => match connect(&vm, id, kind, SocketAddr::new(at, to.port())).await {
