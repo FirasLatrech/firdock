@@ -662,15 +662,15 @@ impl Root {
         let q = self.setup.question?;
         let name = crate::channel::name();
         let n = self.containers.iter().filter(|c| c.running()).count();
-        let stop = match n {
-            0 => "Running machines stop.".to_string(),
-            1 => "The running container stops".into(),
-            n => format!("{n} running containers stop"),
+        let (stop, again) = match n {
+            0 => ("Running machines stop.".to_string(), ""),
+            1 => ("The running container stops".into(), "starts again afterwards"),
+            n => (format!("{n} running containers stop"), "start again afterwards"),
         };
         let (title, body, label): (String, String, &str) = match q {
             Question::Restart => (format!("Restart {name}?"), if n == 0 { stop } else { format!("{stop}, and so do machines. What has a restart policy starts again by itself.") }, "Restart"),
-            Question::ApplyDocker => ("Restart Docker with these settings?".into(), if n == 0 { "Machines keep running.".into() } else { format!("{stop}, and start again afterwards. Machines keep running.") }, "Restart Docker"),
-            Question::BuiltInDocker => ("Go back to Firdock's own settings for Docker?".into(), if n == 0 { "Yours are deleted.".into() } else { format!("Yours are deleted. {stop}, and start again afterwards.") }, "Go back"),
+            Question::ApplyDocker => ("Restart Docker with these settings?".into(), if n == 0 { "Machines keep running.".into() } else { format!("{stop}, and {again}. Machines keep running.") }, "Restart Docker"),
+            Question::BuiltInDocker => ("Go back to Firdock's own settings for Docker?".into(), if n == 0 { "Yours are deleted.".into() } else { format!("Yours are deleted. {stop}, and {again}.") }, "Go back"),
             Question::Defaults => ("Use the defaults?".into(), "Memory, CPU, sleep, writing to the disk and updates go back to how they were on the first day. Your containers stay.".into(), "Use defaults"),
             Question::Undo => ("Undo the setup?".into(), "docker goes to where it went before, and your terminal, the domains, the certificate and login are as if Firdock had never been there. macOS may ask for your password. Your containers stay.".into(), "Undo setup"),
             Question::Reset => (
