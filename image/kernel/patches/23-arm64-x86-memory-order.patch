@@ -44,7 +44,7 @@ diff --git a/arch/arm64/include/asm/thread_info.h b/arch/arm64/include/asm/threa
 diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 --- a/arch/arm64/kernel/process.c
 +++ b/arch/arm64/kernel/process.c
-@@ -713,11 +713,104 @@
+@@ -713,11 +713,106 @@
  	preempt_disable();
  	update_thread_flag(TIF_TSC_SIGSEGV, tsc_sigsegv);
  	update_cntkctl_el1(current);
@@ -93,6 +93,7 @@ diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +	return test_thread_flag(TIF_TSO) ? PR_SET_MEM_MODEL_TSO : PR_SET_MEM_MODEL_DEFAULT;
 +}
 +
++/* Threads and processes start with what the one that makes them has. */
 +int set_mem_model(unsigned long val)
 +{
 +	if (val != PR_SET_MEM_MODEL_DEFAULT && val != PR_SET_MEM_MODEL_TSO)
@@ -100,13 +101,14 @@ diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +	if (!static_branch_unlikely(&tso_supported))
 +		return val == PR_SET_MEM_MODEL_DEFAULT ? 0 : -EINVAL;
 +
++	/* The flag and the processor change together, or a switch in between undoes one. */
 +	preempt_disable();
 +	update_thread_flag(TIF_TSO, val == PR_SET_MEM_MODEL_TSO);
 +	set_cpu_tso(val == PR_SET_MEM_MODEL_TSO);
  	preempt_enable();
 +	return 0;
 +}
- 
++
 +/* Older versions of macOS say that they have it, but ignore the write. */
 +static void check_cpu_tso(void *missing)
 +{
@@ -125,7 +127,7 @@ diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +	}
 +	WRITE_ONCE(*(bool *)missing, true);
 +}
-+
+ 
 +/* A processor that was switched off starts without it. */
 +static int tso_cpu_starting(unsigned int cpu)
 +{
@@ -149,7 +151,7 @@ diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  static void permission_overlay_switch(struct task_struct *next)
  {
  	if (!system_supports_poe())
-@@ -768,6 +861,7 @@
+@@ -768,6 +863,7 @@
  	entry_task_switch(next);
  	ssbs_thread_switch(next);
  	cntkctl_thread_switch(prev, next);
@@ -157,12 +159,12 @@ diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  	ptrauth_thread_switch_user(next);
  	permission_overlay_switch(next);
  	gcs_thread_switch(next);
-@@ -888,6 +982,8 @@
+@@ -888,6 +984,8 @@
  	ptrauth_thread_init_user();
  	mte_thread_init_user();
  	do_set_tsc_mode(PR_TSC_ENABLE);
-+	/* The processor follows at the next switch. Until then it's only slower. */
-+	clear_thread_flag(TIF_TSO);
++	/* Whatever comes next, Rosetta included, starts as an ARM program. */
++	set_mem_model(PR_SET_MEM_MODEL_DEFAULT);
  
  	if (task_spec_ssb_noexec(current)) {
  		arch_prctl_spec_ctrl_set(current, PR_SPEC_STORE_BYPASS,
