@@ -88,15 +88,14 @@ else
     [ $? -lt 4 ] || halt_boot "the data disk has errors that need manual repair"
 fi
 mount -o noatime,discard,errors=remount-ro /dev/vdb /data || halt_boot "the data disk could not be mounted"
-mkdir -p /data/docker /data/containerd /data/firdock /data/machines/.dhcp
+mkdir -p /data/docker /data/containerd /data/firdock/tmp /data/machines/.dhcp
 mount --bind /data/docker /var/lib/docker
 mount --bind /data/containerd /var/lib/containerd
 # Docker's builder tries all emulators before a build, by running a little program with each in Docker's folder
 # for temporary files. That takes time and the emulators' memory, and it knows them already (containerd.toml).
 # So nothing can be run there.
-rm -rf /data/firdock/tmp
-mkdir -m 700 /data/firdock/tmp
 mount -o bind,noexec /data/firdock/tmp /data/firdock/tmp
+for f in /data/firdock/tmp/*; do [ -e "$f" ] && rm -rf "$f"; done
 
 # macOS paths appear at the same locations, so bind mounts just work.
 mount -t virtiofs mac /mnt/mac
