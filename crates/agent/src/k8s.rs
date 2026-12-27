@@ -36,10 +36,12 @@ const ON: &str = "/data/k8s/on";
 /// Nothing ran in it when the VM stopped.
 const EMPTY: &str = "/data/k8s/empty";
 const LOG: &str = "/data/k8s/k3s.log";
+const KUBECONFIG: &str = "/run/firdock/kubeconfig";
 const MAX_LOG: u64 = 10 * 1024 * 1024;
 const NODE: &str = "firdock";
-/// An address of its own, so it doesn't matter when the VM's changes.
-const API: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 19, 249, 2), 6443);
+/// An address of its own, so it doesn't matter when the VM's changes. It's on the machines' bridge, because
+/// Docker Swarm can't choose an address when lo has several.
+const API: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 19, 249, 3), 6443);
 const READY: Duration = Duration::from_secs(120);
 const STOP: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
@@ -104,8 +106,11 @@ async fn fetch() -> Res {
     sh(&script).await.map(|_| ()).map_err(|e| format!("couldn't download Kubernetes: {e}"))
 }
 
-// Pods are on a bridge of their own. Its rules are here instead of being made again for each pod.
-const RULES: [&str; 3] = [
+// Pods are on a bridge of their own. Its rules are here instead of being made again for each pod. Other VMs share
+// the Mac's virtual network, and none of the cluster's addresses are for them.
+const RULES: [&str; 5] = [
+    "raw PREROUTING -i eth0 -d 198.19.249.3 -j DROP",
+    "raw PREROUTING -i eth0 -d 10.42.0.0/15 -j DROP",
     "nat POSTROUTING -s 10.42.0.0/16 ! -o cni0 -j MASQUERADE",
     "filter FORWARD -i cni0 -j ACCEPT",
     "filter FORWARD -o cni0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
@@ -138,13 +143,13 @@ fn arguments() -> Vec<String> {
         "server", "--docker", "--disable-cloud-controller", "--disable-helm-controller", "--disable-network-policy",
         "--flannel-backend=none", "--egress-selector-mode=disabled",
         "--disable=coredns,servicelb,traefik,local-storage,metrics-server,runtimes,gateway-api-crd",
-        "--write-kubeconfig=/run/firdock/kubeconfig",
     ]
     .map(String::from)
     .to_vec();
     all.extend([
         format!("--container-runtime-endpoint={sock}"),
         format!("--data-dir={DIR}/k3s"),
+        format!("--write-kubeconfig={KUBECONFIG}"),
         format!("--node-name={NODE}"),
         format!("--node-ip={}", API.ip()),
         format!("--bind-address={}", API.ip()),
@@ -155,7 +160,7 @@ fn arguments() -> Vec<String> {
     ]);
     // There's nobody to agree with on who leads.
     all.extend(["controller-manager", "scheduler"].map(|c| format!("--kube-{c}-arg=leader-elect=false")));
-    all.push("--kube-proxy-arg=nodeport-addresses=198.19.249.2/32".into());
+    all.push(format!("--kube-proxy-arg=nodeport-addresses={}/32", API.ip()));
     all.push("--kube-proxy-arg=iptables-localhost-nodeports=false".into());
     all
 }
@@ -172,7 +177,7 @@ async fn prepare() -> Res {
     fs::write(format!("{DIR}/cni/net.d/10-firdock.conflist"), network().to_string()).map_err(show)?;
     fs::write(format!("{kubelet_d}/50-firdock.conf"), kubelet().to_string()).map_err(show)?;
     let rules = RULES.map(|r| r.split_once(' ').unwrap_or_default()).map(|(t, r)| format!("iptables -w -t {t} -C {r} 2>/dev/null || iptables -w -t {t} -A {r}")).join("\n");
-    sh(&format!("mountpoint -q /var/log/pods || mount --bind {DIR}/logs /var/log/pods; ip addr replace {}/32 dev lo; {rules}", API.ip())).await.map(|_| ())
+    sh(&format!("mountpoint -q /var/log/pods || mount --bind {DIR}/logs /var/log/pods; ip addr replace {}/32 dev firdock0; {rules}", API.ip())).await.map(|_| ())
 }
 
 fn spawn() -> std::io::Result<Child> {
@@ -417,14 +422,29 @@ pub fn without_pods(target: &str, what: &str) -> Option<String> {
     docker::without_pods(target, what).filter(|_| CLUSTER.borrow().on)
 }
 
-/// A connection to the API, once it's there. Whoever asks for it starts a cluster that was left empty.
-pub async fn connect() -> Option<TcpStream> {
+/// Whoever needs the cluster starts it, if it was left empty when the VM stopped.
+pub async fn wake() -> Res {
     if !CLUSTER.borrow().on {
-        return None;
+        return Err("there's no cluster running. Start it with: firdock k8s start".into());
     }
     set(|c| c.wanted = c.on);
-    wait_ready().await.ok()?;
+    wait_ready().await
+}
+
+/// A connection to the API, once it's there.
+pub async fn connect() -> Option<TcpStream> {
+    wake().await.ok()?;
     TcpStream::connect(API).await.ok()
+}
+
+/// The kubectl that comes with k3s, for a request from the Mac. Mac folders have the same names in the VM.
+pub fn kubectl(req: &Value) -> Command {
+    let mut c = Command::new(format!("{DIR}/bin/kubectl"));
+    let text = |k: &str| req[k].as_str().filter(|v| !v.is_empty());
+    c.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").env("TERM", text("term").unwrap_or("dumb"));
+    c.env("KUBECONFIG", KUBECONFIG).env("KUBECACHEDIR", "/run/kubectl").current_dir(text("cwd").unwrap_or("/"));
+    c.args(req["argv"].as_array().into_iter().flatten().filter_map(Value::as_str)).kill_on_drop(true);
+    c
 }
 
 /// Whether anything of someone's is in it that runs, or will run by itself. When in doubt it is.

@@ -109,7 +109,7 @@ pub async fn serve(mut s: UnixStream) {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
         },
-        "exec" => return exec(req, s).await,
+        "exec" | "kubectl" => return exec(req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
     // Like Docker's answers, this one comes when what it's about is on disk.
@@ -137,6 +137,9 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<(u8, Vec
 }
 
 fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
+    if req["op"] == "kubectl" {
+        return crate::k8s::kubectl(req);
+    }
     let mut c = Command::new("nsenter");
     c.env_clear();
     if let Some(t) = req["term"].as_str() {
@@ -229,14 +232,21 @@ async fn pump<R: AsyncRead + Unpin + Send + 'static>(mut r: R, kind: u8, tx: mps
     }
 }
 
+/// The machine a command goes to, and the user there.
+fn machine(req: &Value) -> Result<(i32, String), String> {
+    let name = req["name"].as_str().unwrap_or("");
+    let pid = machines::pid_of(name).ok_or(format!("machine '{name}' is not running"))?;
+    let user = req["user"].as_str().filter(|u| !u.is_empty()).map(String::from);
+    Ok((pid, user.map_or_else(|| machines::default_user(name), Ok)?))
+}
+
 async fn exec(req: Value, mut s: UnixStream) {
-    let name = req["name"].as_str().unwrap_or("").to_string();
-    let Some(pid) = machines::pid_of(&name) else {
-        send(&mut s, json!({"error": format!("machine '{name}' is not running")})).await;
-        return;
+    let target = match req["op"] == "kubectl" {
+        true => crate::k8s::wake().await.map(|_| (1, "root".into())),
+        false => machine(&req),
     };
-    let user = match req["user"].as_str().filter(|u| !u.is_empty()).map(String::from).ok_or(()).or_else(|_| machines::default_user(&name)) {
-        Ok(u) => u,
+    let (pid, user) = match target {
+        Ok(t) => t,
         Err(e) => {
             send(&mut s, json!({"error": e})).await;
             return;

@@ -1,6 +1,6 @@
 // `firdock k8s`: the cluster in the VM, and how kubectl on the Mac finds it.
 use crate::kubeconfig::{self, Entry};
-use crate::machine::call;
+use crate::machine::{call, run_there, shared_cwd};
 use crate::{channel, Paths};
 use serde_json::{json, Value};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -75,8 +75,8 @@ fn start(p: &Paths) -> Result<(), String> {
     if !reachable(p) {
         eprintln!("Another program on this Mac uses port {}, so kubectl can't reach the cluster until that ends.", channel::k8s_port());
     }
-    println!("Use it with: export KUBECONFIG={}", file(p));
-    println!("Or add it to your own kubeconfig: firdock k8s kubeconfig --merge");
+    println!("Use it with: firdock kubectl get pods");
+    println!("Or with your own kubectl and other tools: firdock k8s kubeconfig --merge");
     Ok(())
 }
 
@@ -140,6 +140,14 @@ fn status(p: &Paths) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// kubectl as k3s brings it along, for Macs that have none.
+pub fn kubectl(p: &Paths, args: &[String]) -> Result<i32, String> {
+    if args.iter().find(|a| !a.starts_with('-')).is_some_and(|a| a == "port-forward") {
+        return Err("port-forward needs a kubectl on this Mac, because this one runs in the VM.\nA service of type LoadBalancer is on localhost without it.".into());
+    }
+    run_there(p, json!({"op": "kubectl", "cwd": shared_cwd(), "argv": args}))
 }
 
 pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
