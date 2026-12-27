@@ -1,9 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 11:08:33 +0000
+Date: Sun, 27 Dec 2026 13:12:22 +0000
 Subject: [PATCH] daemon: Set up a container's network while its task is
  created
 
+The runtime made the network namespace, so the network could be set up only
+when the runtime was done, and the container started after that. Now libnetwork
+makes the namespace, which it calls optional without user namespaces, and both
+happen at the same time.
+
+The runtime still makes it when that matters: with user namespaces, for
+checkpoints (experimental), for sysctls of the network, which have to be set
+before there are interfaces, and for runtimes that aren't like runc.
 
 diff --git a/daemon/container_operations.go b/daemon/container_operations.go
 index 80079ed..589c003 100644

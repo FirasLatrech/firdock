@@ -1,8 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 10:33:35 +0000
-Subject: [PATCH] daemon: Start a container without a second lease
+Date: Sun, 27 Dec 2026 13:12:21 +0000
+Subject: [PATCH] daemon: Create containerd's container without another lease
 
+containerd's client takes out a lease while it creates a container, to protect
+what is made along with it, and deletes it afterwards. That's two calls and two
+writes to its database. Docker makes only the record, which no lease applies to.
+A context that has a lease already keeps the client from taking out another.
 
 diff --git a/daemon/start.go b/daemon/start.go
 index c979e0b..4af333e 100644

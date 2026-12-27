@@ -1,9 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 11:06:16 +0000
-Subject: [PATCH] daemon: Mount a new container's filesystem only if something
- has to be done in it
+Date: Sun, 27 Dec 2026 13:12:22 +0000
+Subject: [PATCH] daemon: Mount a new container's filesystem only if there's a
+ use for it
 
+It's mounted to create the working directory, and volumes with what the image
+has in their place. Without either of them it was mounted and unmounted for
+nothing.
 
 diff --git a/daemon/create_unix.go b/daemon/create_unix.go
 index 5dba30f..12ae964 100644

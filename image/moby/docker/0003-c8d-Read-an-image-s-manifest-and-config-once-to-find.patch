@@ -1,9 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 10:33:34 +0000
+Date: Sun, 27 Dec 2026 13:12:21 +0000
 Subject: [PATCH] c8d: Read an image's manifest and config once to find its
  snapshot
 
+`IsUnpacked` and `RootFS` each read the manifest again, and the config too.
 
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
 index c59fa60..bb9a0e9 100644

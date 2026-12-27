@@ -1,8 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 11:10:41 +0000
+Date: Sun, 27 Dec 2026 13:12:29 +0000
 Subject: [PATCH] content: Read small blobs with a small buffer
 
+Every read took a buffer of 1 MB, for manifests and configs of a few KB as well.
+They come from a pool, but Go empties that at each garbage collection.
 
 diff --git a/plugins/services/content/contentserver/contentserver.go b/plugins/services/content/contentserver/contentserver.go
 index cfa00bf..9abab42 100644

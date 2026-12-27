@@ -1,9 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 10:42:58 +0000
+Date: Sun, 27 Dec 2026 13:12:22 +0000
 Subject: [PATCH] daemon: Tell who waits for the end of a container before
  taking it down
 
+Someone who waits for a container was told after its task, network and mounts
+were gone, some 8 ms after the end of its process, and an attached client saw
+the end of the output only when the task was deleted.
+
+This adds a wait condition for Firdock's agent (crates/agent/src/door.rs). It's
+met when the process has ended and all of its output is delivered. The agent
+asks for it only for containers that are deleted when they end and have nothing
+another one could want, and holds back every request that could notice that the
+container is still being removed. Without someone who waits like this, nothing
+changes.
 
 diff --git a/daemon/container/state.go b/daemon/container/state.go
 index 0bc84b6..11abb02 100644

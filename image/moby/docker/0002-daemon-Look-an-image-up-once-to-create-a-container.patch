@@ -1,8 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 10:33:34 +0000
-Subject: [PATCH] daemon: Look the image up once when creating a container
+Date: Sun, 27 Dec 2026 13:12:21 +0000
+Subject: [PATCH] daemon: Look an image up once to create a container
 
+It was looked up to compare its platform with the host's, and then again for
+the container, with the same arguments.
 
 diff --git a/daemon/create.go b/daemon/create.go
 index 65c0928..998563d 100644

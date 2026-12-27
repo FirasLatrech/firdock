@@ -1,9 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 11:08:32 +0000
+Date: Sun, 27 Dec 2026 13:12:22 +0000
 Subject: [PATCH] builder: Join a network namespace instead of running dockerd
  as a hook
 
+For each RUN step, the runtime made a network namespace and then ran the whole
+dockerd binary once more, as a hook, only to tell the daemon where it is.
+libnetwork can make the namespace itself, and the runtime joins it. With user
+namespaces the runtime still has to make it.
 
 diff --git a/daemon/internal/builder-next/executor.go b/daemon/internal/builder-next/executor.go
 index dd263c8..41c9738 100644

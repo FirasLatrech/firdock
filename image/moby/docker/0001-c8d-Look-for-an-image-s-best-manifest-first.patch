@@ -1,9 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Date: Sun, 27 Dec 2026 10:33:34 +0000
-Subject: [PATCH] c8d: Look up an image by its best manifest, not by all of
- them
+Date: Sun, 27 Dec 2026 13:12:21 +0000
+Subject: [PATCH] c8d: Look for an image's best manifest first
 
+Looking up an image asks the content store about every manifest, config and
+layer that its index names. For alpine that's over 20 calls to containerd,
+which `docker run` makes twice, and `docker ps` once for each container.
+
+The index says what platform each manifest is for. So sort them by preference
+and read the best one. If it isn't there, take the next. That finds the same
+manifest as comparing all that are there, which a test checks for every
+combination of present and missing ones.
+
+Nothing is remembered from one lookup to the next. An index that doesn't tell
+enough, because it's nested or doesn't name the platforms, is still walked.
 
 diff --git a/daemon/containerd/image.go b/daemon/containerd/image.go
 index 15461b9..31b6978 100644
