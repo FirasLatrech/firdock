@@ -433,7 +433,7 @@ pub fn read_file(kind: &str, name: &str, path: &str) -> Result<(Option<String>, 
 }
 
 pub fn save_file(kind: &str, name: &str, path: &str) -> Result<String, String> {
-    let dest = std::env::var("HOME").unwrap_or_default() + "/Downloads";
+    let dest = crate::mac::downloads();
     let v = agent(json!({"op": "save_file", "kind": kind, "name": name, "path": path, "dest": dest}), |_| {})?;
     Ok(v["path"].as_str().unwrap_or("").to_string())
 }
@@ -681,7 +681,7 @@ fn open_terminal(command: &str) {
     let file = std::env::temp_dir().join(format!("firdock-{}.command", std::process::id()));
     if std::fs::write(&file, format!("#!/bin/sh\nrm -f \"$0\"\nexec {command}\n")).is_ok() {
         let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
-        let _ = Command::new("/usr/bin/open").arg(&file).status();
+        crate::mac::open(&file.display().to_string());
     }
 }
 
@@ -708,7 +708,7 @@ pub fn machine_shell(name: &str) {
 }
 
 pub fn open_url(url: &str) {
-    let _ = Command::new("/usr/bin/open").arg(url).status();
+    crate::mac::open(url);
 }
 
 /// "120 B", "4 KB", "84 MB", "1.3 GB".

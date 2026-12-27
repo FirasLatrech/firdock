@@ -3,9 +3,12 @@
 //! action, answered with one line:
 //!
 //!   click X Y | click "text" [n]   double X Y   right X Y   move X Y   drag X Y X2 Y2   scroll X Y DY
-//!   key cmd-k   type some text   size W H   shot /path.png   text   quit
+//!   cmd-click X Y   shift-click X Y   drop X Y /path|/other   key cmd-k   type some text
+//!   pick /path|/other   opened   clipboard   size W H   shot /path.png   text   quit
 //!
-//! `text` lists what's written on the screen, each with its box, as JSON.
+//! `text` lists what's written on the screen, each with its box, as JSON. No file panel, browser or Finder
+//! window opens and the Mac's clipboard isn't touched: `pick` answers the next file panel (without a path:
+//! cancels it), `opened` lists what would have been opened since the last time, and `clipboard` is what was copied.
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
 use gpui::*;
@@ -59,11 +62,21 @@ fn act(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -> String {
     window.refresh();
     window.draw(cx).clear();
     match verb {
-        "click" | "double" | "right" => {
+        "click" | "double" | "right" | "cmd-click" | "shift-click" => {
             let Some(place) = at(0).or_else(|| find(rest, window)) else { return format!("error: {rest} isn't on the screen") };
             let button = if verb == "right" { MouseButton::Right } else { MouseButton::Left };
-            press(place, button, if verb == "double" { 2 } else { 1 }, window, cx);
+            let held = Modifiers { platform: verb == "cmd-click", shift: verb == "shift-click", ..Default::default() };
+            press(place, button, held, if verb == "double" { 2 } else { 1 }, window, cx);
         }
+        "drop" => {
+            let (Some(position), Some(paths)) = (at(0), rest.splitn(3, ' ').nth(2)) else { return "error: drop X Y /path".into() };
+            window.simulate_event(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths: ExternalPaths::new(split_paths(paths)) }), cx);
+            window.draw(cx).clear();
+            window.simulate_event(PlatformInput::FileDrop(FileDropEvent::Submit { position }), cx);
+        }
+        "pick" => crate::mac::ANSWERS.lock().unwrap().push_back(split_paths(rest)),
+        "opened" => return serde_json::json!(std::mem::take(&mut *crate::mac::OPENED.lock().unwrap())).to_string(),
+        "clipboard" => return serde_json::json!(cx.read_from_clipboard().and_then(|c| c.text())).to_string(),
         "move" => {
             let Some(position) = at(0).or_else(|| find(rest, window)) else { return "error: move X Y".into() };
             window.simulate_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
@@ -125,12 +138,16 @@ fn act(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -> String {
     "ok".into()
 }
 
-fn press(position: Point<Pixels>, button: MouseButton, clicks: usize, window: &mut Window, cx: &mut App) {
-    window.simulate_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+fn split_paths(list: &str) -> Vec<std::path::PathBuf> {
+    list.split('|').filter(|p| !p.is_empty()).map(Into::into).collect()
+}
+
+fn press(position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, clicks: usize, window: &mut Window, cx: &mut App) {
+    window.simulate_event(PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, ..Default::default() }), cx);
     window.draw(cx).clear();
     for click_count in 1..=clicks {
-        window.simulate_event(PlatformInput::MouseDown(MouseDownEvent { button, position, click_count, ..Default::default() }), cx);
-        window.simulate_event(PlatformInput::MouseUp(MouseUpEvent { button, position, click_count, ..Default::default() }), cx);
+        window.simulate_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, ..Default::default() }), cx);
+        window.simulate_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
     }
 }
 

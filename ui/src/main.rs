@@ -6,6 +6,7 @@ mod input;
 mod keys;
 mod logos;
 mod logs;
+mod mac;
 mod status;
 mod terminal;
 mod ui;
