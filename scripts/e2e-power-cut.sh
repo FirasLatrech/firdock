@@ -16,7 +16,7 @@ sed -i '' 's#/sys/fs/ext4/vdb/#/sys/fs/ext4/dm-0/#' "$T/src/crates/agent/src/lat
 sed -i '' 's/apk add --no-cache docker-engine/apk add --no-cache device-mapper python3 docker-engine/' "$T/src/image/Dockerfile"
 python3 - "$T/src/image/firdock-init" <<'PY'
 import sys
-t = open(sys.argv[1]).read(); at = t.index("# Data disk. Only the host may ask")
+t = open(sys.argv[1]).read(); at = t.index("# Data disk: formatted on first boot")
 print("""modprobe dm-log-writes
 mkdir -p /run/wlog; mount -t tmpfs -o size=7g tmpfs /run/wlog; truncate -s 7G /run/wlog/log; losetup /dev/loop7 /run/wlog/log
 dmsetup create --noudevsync wlog --table "0 $(blockdev --getsz /dev/vdb) log-writes /dev/vdb /dev/loop7"

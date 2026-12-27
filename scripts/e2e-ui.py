@@ -222,13 +222,13 @@ def first_time():
     print("== dialogs, menus and the palette")
     do("key cmd-backspace")
     check("what's in use can't be deleted, and it says why", until(lambda: seen("e2e-ui-vol is used by e2e-ui-web. Delete that container first.")))
-    open_container("e2e-ui-one")
+    open_container("e2e-ui-live")
     do("key cmd-backspace")
-    check("deleting asks, and names what would go", until(lambda: seen("Delete one?")))
+    check("deleting asks, and names what would go", until(lambda: seen("Delete e2e-ui-live?")))
     for _ in range(5):
         do("key tab")
     do("key escape")
-    check("Escape says no", until(lambda: not seen("Delete one?")) and "e2e-ui-one" in docker("ps", "-a", "--format", "{{.Names}}"))
+    check("Escape says no", until(lambda: not seen("Delete e2e-ui-live?")) and "e2e-ui-live" in docker("ps", "--format", "{{.Names}}"))
     # A program on this Mac has the port of a container that's to start.
     with socket.create_server(("127.0.0.1", 0)) as mine:
         port = mine.getsockname()[1]
