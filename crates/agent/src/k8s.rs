@@ -9,7 +9,7 @@ mod services;
 mod volumes;
 
 pub use docker::changed as docker_changed;
-pub use services::{answer, hosts, route};
+pub use services::{hosts, route};
 
 use crate::{late, state};
 use api::Api;
@@ -45,7 +45,8 @@ const API: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 19, 249, 3), 6443
 /// The agent answers DNS here for all containers.
 const DNS: &str = "198.19.249.1";
 const READY: Duration = Duration::from_secs(120);
-const STOP: Duration = Duration::from_secs(3);
+/// Resolvers ask again after 5 seconds.
+const NAMES: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(50);
 
 type Res<T = ()> = Result<T, String>;
@@ -242,7 +243,12 @@ async fn attend() {
         tokio::time::sleep(POLL).await;
     };
     furnish(&api).await;
-    set(|c| c.ready = true);
+    let known = || {
+        if services::complete() {
+            set(|c| c.ready = true);
+        }
+        state::changed();
+    };
     let announce = |group: &'static str, kind: &'static str| {
         let api = api.clone();
         move |all: &api::Objects| {
@@ -256,28 +262,21 @@ async fn attend() {
     tokio::join!(
         api.follow("/api/v1/services", |all| {
             services::set_services(all);
-            state::changed();
+            known();
             services_told(all);
         }),
-        api.follow("/apis/discovery.k8s.io/v1/endpointslices", services::set_endpoints),
+        api.follow("/apis/discovery.k8s.io/v1/endpointslices", |all| {
+            services::set_endpoints(all);
+            known();
+        }),
         api.follow("/apis/networking.k8s.io/v1/ingresses", |all| {
             services::set_ingresses(all);
-            state::changed();
+            known();
             ingresses_told(all);
         }),
         api.follow("/api/v1/persistentvolumeclaims", |all| volumes::provide(&api, all)),
         api.follow("/api/v1/persistentvolumes", |all| volumes::remove(&api, all)),
     );
-}
-
-async fn end(k3s: &mut Child) {
-    if let Some(pid) = k3s.id() {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    }
-    // Its database is made for being cut off at any time.
-    if tokio::time::timeout(STOP, k3s.wait()).await.is_err() {
-        let _ = k3s.kill().await;
-    }
 }
 
 /// Finds out what was before the VM stopped. Comes before anyone can ask for it.
@@ -302,18 +301,19 @@ pub async fn run() {
                     let attending = tokio::spawn(attend());
                     tokio::select! {
                         r = k3s.wait() => eprintln!("agent: k3s exited ({r:?}), restarting. See {LOG}"),
-                        _ = until(|c| !c.wanted) => end(&mut k3s).await,
+                        // Its database is made for being cut off at any time, and asked nicely it takes 3 seconds.
+                        _ = until(|c| !c.wanted) => drop(k3s.kill().await),
                     }
                     attending.abort();
                 }
                 Err(e) => eprintln!("agent: k3s: {e}"),
             }
             set(|c| c.ready = false);
-            services::clear();
             if CLUSTER.borrow().wanted {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
+        services::clear();
         front.abort();
         set(|c| c.running = false);
     }
@@ -440,6 +440,14 @@ pub fn summary<'a>(containers: impl Iterator<Item = &'a Value>) -> Value {
 
 pub fn is_name(name: &str) -> bool {
     CLUSTER.borrow().on && services::is_name(name)
+}
+
+/// The answer to a DNS query for one of the cluster's names. While it starts, nothing is said not to exist.
+pub async fn answer(q: &[u8], name: &str, end: usize, qtype: u16, tcp: bool) -> Option<Vec<u8>> {
+    if !services::complete() {
+        tokio::time::timeout(NAMES, until(|c| c.ready)).await.ok()?;
+    }
+    Some(services::answer(q, name, end, qtype, tcp))
 }
 
 /// Whether web requests for this host lead to the cluster.

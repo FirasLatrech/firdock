@@ -608,7 +608,7 @@ async fn resolve_udp(query: &[u8]) -> Vec<u8> {
 async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
     let (name, end, qtype) = dns::question(query)?;
     if k8s::is_name(&name) {
-        return Some(k8s::answer(query, &name, end, qtype, false));
+        return Some(k8s::answer(query, &name, end, qtype, false).await.unwrap_or_else(|| servfail(query)));
     }
     let ip = vm_ip()?;
     Some(match local_answer(&name, ip) {
@@ -625,7 +625,7 @@ async fn serve_dns_tcp(mut c: TcpStream) {
         return;
     }
     if let Some((name, end, qtype)) = dns::question(&q).filter(|(name, ..)| k8s::is_name(name)) {
-        let r = k8s::answer(&q, &name, end, qtype, true);
+        let Some(r) = k8s::answer(&q, &name, end, qtype, true).await else { return };
         let _ = c.write_all(&[&(r.len() as u16).to_be_bytes()[..], &r].concat()).await;
         return;
     }

@@ -72,6 +72,8 @@ struct Tables {
     services: BTreeMap<String, Service>,
     endpoints: BTreeMap<String, Vec<Endpoint>>,
     rules: Vec<Rule>,
+    /// Which of these three have been told, a bit each.
+    known: u8,
 }
 
 static TABLES: LazyLock<RwLock<Tables>> = LazyLock::new(Default::default);
@@ -134,15 +136,26 @@ fn rules(ingresses: &Objects) -> Vec<Rule> {
 }
 
 pub fn set_services(all: &Objects) {
-    TABLES.write().unwrap().services = all.iter().map(|(k, o)| (k.clone(), service(o))).collect();
+    let mut t = TABLES.write().unwrap();
+    t.services = all.iter().map(|(k, o)| (k.clone(), service(o))).collect();
+    t.known |= 1;
 }
 
 pub fn set_endpoints(all: &Objects) {
-    TABLES.write().unwrap().endpoints = endpoints(all);
+    let mut t = TABLES.write().unwrap();
+    t.endpoints = endpoints(all);
+    t.known |= 2;
 }
 
 pub fn set_ingresses(all: &Objects) {
-    TABLES.write().unwrap().rules = rules(all);
+    let mut t = TABLES.write().unwrap();
+    t.rules = rules(all);
+    t.known |= 4;
+}
+
+/// Whether everything is known, so that a name which isn't there doesn't exist.
+pub fn complete() -> bool {
+    TABLES.read().unwrap().known == 7
 }
 
 pub fn clear() {
@@ -402,7 +415,7 @@ mod tests {
                 {"host": "*.shop.localhost", "http": {"paths": [path("/", "Prefix", "web", json!({"number": 8080}))]}}]}})),
             object("other", json!({"spec": {"ingressClassName": "nginx", "rules": [{"host": "x", "http": {"paths": [path("/", "Prefix", "web", json!({"number": 8080}))]}}]}})),
         ]);
-        Tables { services: services.iter().map(|(k, o)| (k.clone(), service(o))).collect(), endpoints: endpoints(&slices), rules: rules(&ingresses) }
+        Tables { services: services.iter().map(|(k, o)| (k.clone(), service(o))).collect(), endpoints: endpoints(&slices), rules: rules(&ingresses), known: 7 }
     }
 
     #[test]
