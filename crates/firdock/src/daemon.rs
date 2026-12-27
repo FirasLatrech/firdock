@@ -37,7 +37,6 @@ const MAX_OPEN_FILES: u64 = 65536;
 // Memory the VM has touched only goes back to macOS when it stops, so an engine that has sat empty
 // for `idle_secs` does. The next request starts it again.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
-const DISK_GIB: u64 = 128;
 
 // The VM's own network address. A new one is no loss, so whatever isn't one gets replaced.
 fn load_mac(path: &str) -> std::io::Result<String> {
