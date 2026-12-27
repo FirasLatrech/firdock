@@ -177,11 +177,17 @@ pub enum Trouble {
     /// Asking would start the VM, or Docker in it.
     Asleep,
     Unsupported,
+    /// BuildKit doesn't know this build any more.
+    Forgotten,
     Lost,
 }
 
 fn trouble(e: std::io::Error) -> Trouble {
-    if e.kind() == ErrorKind::Unsupported { Trouble::Unsupported } else { Trouble::Lost }
+    match e.kind() {
+        ErrorKind::Unsupported => Trouble::Unsupported,
+        ErrorKind::NotFound => Trouble::Forgotten,
+        _ => Trouble::Lost,
+    }
 }
 
 /// Tells about every build there is, and then about each change, until the cord is pulled or `tell` returns
