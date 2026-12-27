@@ -94,17 +94,20 @@ impl Pulse {
         }
     }
 
-    /// Goes on for as long as the guest lives. `tell` sends it a line and returns its answer.
-    pub async fn follow<F: Future<Output = std::result::Result<String, String>>>(&self, p: &Paths, problems: &Problems, tell: impl Fn(String) -> F) -> Ended {
+    /// Goes on for as long as the guest lives. `tell` sends it a line and returns its answer. `cuts` is how often the
+    /// guest says that it has given back deleted space.
+    pub async fn follow<F: Future<Output = std::result::Result<String, String>>>(&self, p: &Paths, problems: &Problems, cuts: impl Fn() -> u64, tell: impl Fn(String) -> F) -> Ended {
         let mut silent = 0;
         loop {
+            // First, because the guest must know that the size isn't older than that.
+            let cuts = cuts();
             let room = disk::room(&p.data);
             match &room {
                 None if !std::path::Path::new(&p.home).exists() => return Ended::DriveGone,
                 None => problems.found("deleted", format!("Docker's disk {} has been deleted, and only lives on while this VM runs. Copy what you need out of your containers and volumes before Firdock stops", p.data)),
                 Some(_) => {}
             }
-            let disk = room.as_ref().map(|r| format!(" {} {}", r.grow, r.taken)).unwrap_or_default();
+            let disk = room.as_ref().map(|r| format!(" {} {} {cuts}", r.grow, r.taken)).unwrap_or_default();
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             match tell(format!("time {} {}{disk}", now.as_secs(), now.subsec_nanos())).await {
                 Ok(said) => {
@@ -197,7 +200,7 @@ mod tests {
             let boot = boots.lock().unwrap().pop().unwrap();
             async move { Ok(format!("ok {boot} 100000000000 137000000000 rw own")) }
         };
-        let follow = pulse.follow(&p, &problems, tell);
+        let follow = pulse.follow(&p, &problems, || 0, tell);
         let ask = async {
             pulse.fresh().await;
             pulse.fresh().await;

@@ -543,8 +543,9 @@ async fn control(mut s: VsockStream) {
                         let _ = Command::new("pkill").args(["-USR1", "-x", "udhcpc"]).status().await;
                     }
                 }
-                if let (Some(room), Some(taken)) = (parts.next().and_then(|r| r.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
-                    space::keep(room, taken);
+                let mut number = || parts.next().and_then(|n| n.parse().ok());
+                if let (Some(room), Some(taken), Some(cuts)) = (number(), number(), number()) {
+                    space::keep(room, taken, cuts);
                 }
                 let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
                 format!("ok {} {}", boot.trim(), space::state())

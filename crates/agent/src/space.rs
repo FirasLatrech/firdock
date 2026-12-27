@@ -38,8 +38,8 @@ static JOURNAL: AtomicU64 = AtomicU64::new(0);
 enum Extra {
     Unknown,
     Cutting,
-    /// All that could be is cut out. What the file takes then is the least it can.
-    Cut,
+    /// All that could be is cut out, except for what was deleted since so many blocks were free.
+    Cut(u64),
     Known(u64),
 }
 
@@ -72,12 +72,13 @@ fn for_files(room: u64, journal: u64, extra: u64) -> u64 {
 }
 
 impl Extra {
-    /// Whether it's worth cutting out what was deleted. `own` is the most that ext4's tables and journal can take.
-    fn is_worth_it(&mut self, extra: u64, own: u64) -> bool {
+    /// Whether it's worth cutting out what was deleted. `free` is how many blocks are free now, and `own` the most
+    /// that ext4's tables and journal can take.
+    fn is_worth_it(&mut self, extra: u64, free: u64, own: u64) -> bool {
         let least = match *self {
             Extra::Unknown => extra.min(own),
             Extra::Cutting => return false,
-            Extra::Cut => extra,
+            Extra::Cut(before) => extra.saturating_sub(free.saturating_sub(before) * BLOCK),
             Extra::Known(least) => least.min(extra),
         };
         *self = Extra::Known(least);
@@ -85,38 +86,45 @@ impl Extra {
     }
 }
 
-/// `room` is how many bytes the Mac's disk can still take, `taken` how many this one takes there now.
-pub fn keep(room: u64, taken: u64) {
+/// Blocks nothing has a place in. What has been written but has no place yet counts as used here, and the Mac
+/// doesn't know about it.
+fn free_blocks(s: &libc::statvfs) -> u64 {
+    s.f_bfree as u64 + number(DELAYED)
+}
+
+/// `room` is how many bytes the Mac's disk can still take, and `taken` how many this one took there after `cuts` cuts.
+pub fn keep(room: u64, taken: u64, cuts: u64) {
     let Some(s) = look() else { return };
-    let (free, all) = (s.f_bfree as u64, s.f_blocks as u64);
+    let (free, all) = (free_blocks(&s), s.f_blocks as u64);
     let now = number(RESERVED);
     let _ = USUAL.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-    // What has been written but has no place yet counts as used here, and the Mac doesn't know about it.
-    let extra_now = taken.saturating_sub((all - free) * BLOCK);
+    let extra_now = taken.saturating_sub(all.saturating_sub(free) * BLOCK);
     let room = for_files(room, JOURNAL.load(Ordering::Relaxed), extra_now);
-    let new = hold_back(free + number(DELAYED), room, USUAL.load(Ordering::Relaxed));
+    let new = hold_back(free, room, USUAL.load(Ordering::Relaxed));
     if new != now {
         let _ = fs::write(RESERVED, new.to_string());
     }
     let own = (number(SIZE) * 512).saturating_sub(all * BLOCK);
     let mut extra = EXTRA.lock().unwrap();
-    if extra.is_worth_it(extra_now, own) {
+    // The Mac looked at the file before the last cut was done.
+    if matches!(*extra, Extra::Cut(_)) && cuts != CUTS.load(Ordering::Relaxed) {
+        return;
+    }
+    if extra.is_worth_it(extra_now, free, own) {
         *extra = Extra::Cutting;
-        std::thread::spawn(|| {
-            cut_out();
-            *EXTRA.lock().unwrap() = Extra::Cut;
-            CUTS.fetch_add(1, Ordering::Relaxed);
-            crate::state::changed();
-        });
+        std::thread::spawn(give_back);
     }
 }
 
-/// Cuts out all that was deleted, however little it is, for someone who waits for the space.
+/// Cuts out all that was deleted, however little it is, and has the Mac look at the file again.
 pub fn give_back() {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap();
     *EXTRA.lock().unwrap() = Extra::Cutting;
-    cut_out();
-    *EXTRA.lock().unwrap() = Extra::Cut;
+    let before = cut_out();
+    *EXTRA.lock().unwrap() = before.map_or(Extra::Unknown, Extra::Cut);
     CUTS.fetch_add(1, Ordering::Relaxed);
+    crate::state::changed();
 }
 
 /// Gets to know the disk, and uses all of it if `FIRDOCK_DISK_GIB` has made it larger since the last time.
@@ -145,15 +153,22 @@ fn size_in(head: &[u8; 1024]) -> u64 {
     number_in(head, 4) | number_in(head, 0x150) << 32
 }
 
-// Returns early if the disk fails: then what's deleted here may still be there after the next start.
-fn cut_out() {
-    let Ok(disk) = File::open(DISK) else { return };
+// Returns how many blocks were free before: all of those are cut out. Stops if the disk fails, because then what's
+// deleted here may still be there after the next start.
+fn cut_out() -> Option<u64> {
+    let disk = File::open(DISK).ok()?;
+    let before = free_blocks(&look()?);
+    // ext4 counts what is deleted as free at once, but only cuts it out once that is committed.
+    if unsafe { libc::syncfs(disk.as_raw_fd()) } != 0 {
+        return None;
+    }
     for start in (0..number(SIZE) * 512).step_by(PIECE as usize) {
         let mut piece = [start, PIECE, SMALLEST];
         if fs::write(COMMIT, "1").is_err() || unsafe { libc::ioctl(disk.as_raw_fd(), FITRIM as _, &mut piece) } != 0 {
-            return;
+            return None;
         }
     }
+    Some(before)
 }
 
 /// After an error Linux only reads from it, until the next start.
@@ -196,18 +211,26 @@ mod tests {
 
     #[test]
     fn space_is_cut_out_when_enough_was_deleted() {
-        let mb = 1 << 20;
+        let (mb, own) = (1 << 20, 3000 << 20);
+        let blocks = |mb: u64| mb * 256;
         let mut e = Extra::Unknown;
         // A journal that is written for the first time isn't something deleted.
-        assert!(!e.is_worth_it(100 * mb, 3000 * mb) && !e.is_worth_it(300 * mb, 3000 * mb));
-        assert!(e.is_worth_it(400 * mb, 3000 * mb));
+        assert!(!e.is_worth_it(100 * mb, 0, own) && !e.is_worth_it(300 * mb, 0, own));
+        assert!(e.is_worth_it(400 * mb, 0, own));
         e = Extra::Cutting;
-        assert!(!e.is_worth_it(900 * mb, 3000 * mb) && e == Extra::Cutting);
-        e = Extra::Cut;
-        assert!(!e.is_worth_it(350 * mb, 3000 * mb), "what couldn't be cut out stays");
-        assert!(!e.is_worth_it(200 * mb, 3000 * mb) && e.is_worth_it(500 * mb, 3000 * mb));
+        assert!(!e.is_worth_it(900 * mb, 0, own) && e == Extra::Cutting);
+        e = Extra::Cut(blocks(5000));
+        assert!(!e.is_worth_it(350 * mb, blocks(5000), own), "what couldn't be cut out stays");
+        assert!(!e.is_worth_it(200 * mb, blocks(5000), own) && e.is_worth_it(500 * mb, blocks(5300), own));
+        // Something was deleted after the cut began, a lot or a little. Files may have come instead, too.
+        e = Extra::Cut(blocks(5000));
+        assert!(e.is_worth_it(750 * mb, blocks(5600), own) && e == Extra::Known(150 * mb));
+        e = Extra::Cut(blocks(5000));
+        assert!(!e.is_worth_it(250 * mb, blocks(5100), own) && e == Extra::Known(150 * mb));
+        e = Extra::Cut(blocks(5000));
+        assert!(!e.is_worth_it(150 * mb, blocks(4000), own) && e == Extra::Known(150 * mb));
         // More than ext4 could need: left over from another time.
-        assert!(Extra::Unknown.is_worth_it(4000 * mb, 3000 * mb));
+        assert!(Extra::Unknown.is_worth_it(4000 * mb, 0, own));
     }
 
     #[test]

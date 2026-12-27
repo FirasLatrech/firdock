@@ -1084,7 +1084,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
             r = idle_engine(&vm, &guest, &activity, engine.idle_secs.subscribe()) => r,
             _ = &mut serving => break None,
             _ = watch_vm(&vm) => break Some("the old one stopped by itself"),
-            ended = engine.pulse.follow(&p, &engine.problems, |line| control_call(&vm, line)) => break Some(match ended {
+            ended = engine.pulse.follow(&p, &engine.problems, || guest.borrow()["cuts"].as_u64().unwrap_or(0), |line| control_call(&vm, line)) => break Some(match ended {
                 Ended::StartedOver => "Linux in the old one crashed",
                 Ended::CanBeWritten => "Docker's disk couldn't be written, and now it can",
                 Ended::DriveGone => {
