@@ -48,6 +48,7 @@ const READY: Duration = Duration::from_secs(120);
 /// Resolvers ask again after 5 seconds.
 const NAMES: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_millis(50);
+const SLACK: Duration = Duration::from_millis(50);
 
 type Res<T = ()> = Result<T, String>;
 
@@ -165,6 +166,8 @@ fn arguments() -> Vec<String> {
     all.extend(["controller-manager", "scheduler"].map(|c| format!("--kube-{c}-arg=leader-elect=false")));
     // Numbers about its database, counted again and again for nobody. kine tidies it up itself.
     all.extend(["etcd-count-metric-poll-period=0", "etcd-db-metric-poll-interval=0", "etcd-compaction-interval=0"].map(|a| format!("--kube-apiserver-arg={a}")));
+    // Every ten seconds it would write down that it's still the API server, and where (`furnish` says so once).
+    all.extend(["endpoint-reconciler-type=none", "feature-gates=APIServerIdentity=false"].map(|a| format!("--kube-apiserver-arg={a}")));
     // With one node, nobody has to find out whether it's still there. After the Mac's sleep it would look dead.
     all.push("--kube-controller-manager-arg=node-monitor-grace-period=2h".into());
     all.push("--kube-proxy-arg=iptables-sync-period=1h".into());
@@ -201,7 +204,13 @@ fn spawn() -> std::io::Result<Child> {
     // Nobody renews certificates of a cluster that's only looked at now and then.
     k3s.env("CATTLE_NEW_SIGNED_CERT_EXPIRATION_DAYS", "3650");
     let fd = group.as_raw_fd();
-    unsafe { k3s.pre_exec(move || crate::join_group(fd)) };
+    unsafe {
+        k3s.pre_exec(move || {
+            // Its many clocks may wait for each other. Idle, it wakes the VM a fifth as often, for half the CPU.
+            libc::prctl(libc::PR_SET_TIMERSLACK, SLACK.as_nanos() as libc::c_ulong);
+            crate::join_group(fd)
+        })
+    };
     k3s.spawn()
 }
 
@@ -220,21 +229,26 @@ async fn furnish(api: &Api) {
         "apiVersion": "networking.k8s.io/v1", "kind": "IngressClass", "spec": {"controller": "firdock.dev/ingress"},
         "metadata": {"name": services::CLASS, "annotations": {"ingressclass.kubernetes.io/is-default-class": "true"}},
     });
-    let ports = [("dns", "UDP"), ("dns-tcp", "TCP")].map(|(name, proto)| json!({"name": name, "protocol": proto, "port": 53}));
+    let at = |service: &str, address: String, ports: Value| {
+        json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "ports": ports,
+            "metadata": {"name": service, "labels": {"kubernetes.io/service-name": service}},
+            "endpoints": [{"addresses": [address], "conditions": {"ready": true}}],
+        })
+    };
+    let api_at = at("kubernetes", API.ip().to_string(), json!([{"name": "https", "protocol": "TCP", "port": API.port()}]));
+    let ports = json!([("dns", "UDP"), ("dns-tcp", "TCP")].map(|(name, proto)| json!({"name": name, "protocol": proto, "port": 53})));
     let dns = json!({
         "apiVersion": "v1", "kind": "Service", "metadata": {"name": "kube-dns", "labels": {"k8s-app": "kube-dns"}},
         "spec": {"clusterIP": "10.43.0.10", "ports": ports},
     });
-    let dns_at = json!({
-        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "ports": ports,
-        "metadata": {"name": "kube-dns", "labels": {"kubernetes.io/service-name": "kube-dns"}},
-        "endpoints": [{"addresses": [DNS], "conditions": {"ready": true}}],
-    });
+    let dns_at = at("kube-dns", DNS.into(), ports);
     tokio::join!(
         api.create("/apis/storage.k8s.io/v1/storageclasses", volumes::class()),
         api.create("/apis/networking.k8s.io/v1/ingressclasses", class),
         api.create("/api/v1/namespaces/kube-system/services", dns),
         api.create("/apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices", dns_at),
+        api.create("/apis/discovery.k8s.io/v1/namespaces/default/endpointslices", api_at),
     );
 }
 
