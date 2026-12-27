@@ -59,8 +59,8 @@ pub fn install(cx: &mut App) {
         cx.set_menus(menus());
     })
     .detach();
-    cx.on_action(|_: &Quit, cx| cx.quit());
     // Once the window that heard the key can be reached again.
+    cx.on_action(|_: &Quit, cx| cx.defer(crate::ui::quit));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(crate::open_settings));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());

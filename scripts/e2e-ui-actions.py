@@ -51,7 +51,9 @@ class Window(App):
 
     def need(self, text, seconds=10.0):
         if not self.until(text, seconds):
-            sys.exit(f"'{text}' didn't show up within {seconds} s. On the screen: {[t[0] for t in self.texts()]}")
+            picture = f"{self.shots or tempfile.gettempdir()}/not-there.png"
+            self.do(f"shot {picture}")
+            sys.exit(f"'{text}' didn't show up within {seconds} s, see {picture}. On the screen: {[t[0] for t in self.texts()]}")
 
     def click(self, text, beside=None, last=False, verb="click", exact=False):
         """Clicks a text. An icon is a text in brackets, and `beside` picks the one in the same row as another text."""
@@ -276,15 +278,30 @@ def compose(app, tmp):
     app.click("Logs")
     check("its logs are one", app.until("tick", 10) and app.until("nginx", 10))
     app.shot("project-logs")
+    # More of one than the file says, which Compose would delete again without a word.
+    subprocess.run(["docker", "compose", "-f", folder / "compose.yaml", "up", "-d", "--no-recreate", "--scale", "worker=3"], capture_output=True)
+    on = lambda: sorted(docker("ps", "--format", "{{.Names}}", "--filter", "label=com.docker.compose.project=t-shop").split())
+    app.until("t-shop-worker-3")
+    app.do("key cmd-f")
+    app.do("type worker")
+    app.do("key down")
+    app.do("key cmd-a")
+    app.need("3 containers picked")
+    app.shot("picked-by-filter")
+    app.click("Stop", exact=True)
+    check("what the filter hides isn't stopped with the others", app.until(lambda: len(on()) < 4, 15) and app.until(lambda: len(on()) == 1, 15) and on() == ["t-shop-web-1"], on())
+    app.do("key escape")
+    app.do("key escape")
     app.click("[Stop all]", beside="t-shop")
-    check("it stops", app.until(lambda: not docker("ps", "-q", "--filter", "label=com.docker.compose.project=t-shop"), 30))
+    check("it stops", app.until(lambda: not on(), 30))
     # The file has changed meanwhile. Starting may not make the containers again, which would delete these ones.
     ids = lambda: set(docker("ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=t-shop").split())
     was = ids()
     (folder / "compose.yaml").write_text(text.replace("    ports:", "    environment: {NEW: '1'}\n    ports:"))
-    app.until("0 of 2 running")
+    app.click("t-shop")
+    app.until("0 of 4 running")
     app.click("Start", exact=True)
-    check("and starts again, with the same containers", app.until(up, 30) and ids() == was, (names("containers"), ids() == was))
+    check("and starts again, with the same containers", app.until(lambda: len(on()) == 4, 30) and ids() == was, (names("containers"), ids() == was))
 
     app.click("[More]")
     app.shot("project-menu")
@@ -318,6 +335,18 @@ def compose(app, tmp):
     check("then exactly the volumes that were named are deleted", lost == shown == {"t-shop_data"}, (lost, shown))
     check("and not someone's own, nor one without a name", "t-mine" in names("volumes") and any(len(v) == 64 for v in names("volumes")), names("volumes"))
     docker("volume", "rm", "t-mine")
+
+
+def update(app, name):
+    """Asks for the newest image for a container that was just made, and says yes."""
+    app.until(name)
+    # Until its page is about this one, and not one that had the name before.
+    time.sleep(1.5)
+    app.click(name)
+    app.click("[More]")
+    app.click("Update to the newest image…")
+    app.need(f"Update {name}?")
+    app.click("Update", last=True)
 
 
 def container(app):
@@ -395,8 +424,8 @@ def container(app):
     # Now really: the container is made from another image than the name leads to.
     docker("rm", "-f", "t-new")
     docker("tag", "busybox:1.37", SMALL)
-    docker("run", "-d", "--name", "t-new", "--label", "team=blue", "-e", "KEEP=me", "-v", "t-keep:/data", "-v", "/anon", SMALL, "sleep", "100000")
-    docker("exec", "t-new", "sh", "-c", "echo here > /anon/f")
+    docker("run", "-d", "--name", "t-new", "--label", "team=blue", "-e", "KEEP=me", "-v", "t-keep:/data", "-v", "/anon", "--mount", "type=volume,target=/db", SMALL, "sleep", "100000")
+    docker("exec", "t-new", "sh", "-c", "echo here > /anon/f; echo there > /db/f")
     was = inspect("t-new")
     # The one before had the same name, so its row looks the same until the list is fresh.
     time.sleep(1.5)
@@ -409,8 +438,41 @@ def container(app):
     done = lambda: (lambda c: c.get("Id") not in (None, was["Id"]) and c["State"]["Running"] and "t-new-before-update" not in names("containers"))(inspect("t-new"))
     check("it's made again from the newer one", app.until(done, 60), names("containers"))
     now = inspect("t-new")
-    kept = docker("exec", "t-new", "cat", "/data/f", "/anon/f").split()
-    check("with its settings and all its volumes", now["Image"] != was["Image"] and "KEEP=me" in now["Config"]["Env"] and now["Config"]["Labels"].get("team") == "blue" and kept == ["data", "here"], kept)
+    kept = docker("exec", "t-new", "cat", "/data/f", "/anon/f", "/db/f").split()
+    check("with its settings and all its volumes", now["Image"] != was["Image"] and "KEEP=me" in now["Config"]["Env"] and now["Config"]["Labels"].get("team") == "blue" and kept == ["data", "here", "there"], kept)
+    # One for Intel processors stays one.
+    docker("pull", "-q", "--platform", "linux/amd64", "busybox:1.37")
+    docker("tag", "busybox:1.37", SMALL)
+    docker("run", "-d", "--platform", "linux/amd64", "--name", "t-intel", SMALL, "sleep", "100000")
+    was = inspect("t-intel")
+    update(app, "t-intel")
+    check("one for Intel is made again for Intel", app.until(lambda: inspect("t-intel").get("Id") not in (None, was["Id"]) and "t-intel-before-update" not in names("containers"), 60) and docker("exec", "t-intel", "uname", "-m") == "x86_64", docker("exec", "t-intel", "uname", "-m"))
+    docker("rm", "-f", "t-intel")
+
+    # The newest version ends after a moment, but its restart policy starts it again, so it runs when it's looked at.
+    docker("pull", "-q", "busybox:1.37")
+    docker("tag", "busybox:1.37", SMALL)
+    docker("run", "-d", "--name", "t-loop", "--restart", "always", SMALL, "sh", "-c", "if [ -e /etc/alpine-release ]; then sleep 1.5; exit 1; fi; sleep 100000")
+    was = inspect("t-loop")["Id"]
+    update(app, "t-loop")
+    check("an update that keeps crashing is undone", app.until("Couldn't make t-loop again", 60) and inspect("t-loop").get("Id") == was and inspect("t-loop")["State"]["Running"], names("containers"))
+    docker("rm", "-f", "t-loop")
+
+    # Canceled while it's being stopped, which Docker goes on with.
+    docker("tag", "busybox:1.37", SMALL)
+    docker("run", "-d", "--name", "t-slow", "--stop-timeout", "4", SMALL, "sh", "-c", "trap '' TERM; while true; do sleep 1; done")
+    was = inspect("t-slow")
+    update(app, "t-slow")
+    app.need("Stopping t-slow", 40)
+    app.click("Updating t-slow")
+    app.need("Running work")
+    app.click("[Cancel]")
+    again = lambda: (lambda c: c["Id"] == was["Id"] and c["State"]["Running"] and c["State"]["StartedAt"] != was["State"]["StartedAt"])(inspect("t-slow"))
+    check("one that's canceled while the container stops leaves it running", app.until(again, 20), inspect("t-slow").get("State"))
+    app.do("click 900 300")
+    docker("rm", "-f", "t-slow")
+    docker("pull", "-q", SMALL)
+
     # The newest version hasn't got the program that this one runs. The old one has to come back as it was.
     docker("tag", "nginx:alpine", SMALL)
     docker("run", "-d", "--name", "t-back", SMALL, "nginx", "-g", "daemon off;")
@@ -588,7 +650,18 @@ def clean(app, tmp):
     app.click("t-done")
     app.shot("clean-containers")
     promised = next(t[0] for t in app.texts() if t[0].startswith("Frees about"))
+    # An error message lies in the corner where the button is, and may not take its clicks.
+    wrong = tmp / "wrong.tar"
+    subprocess.run(["tar", "-cf", wrong, "-T", "/dev/null"])
+    app.section("Images")
+    app.do(f"pick {wrong}")
+    app.click("[New]")
+    app.click("Import from a tar…")
+    app.need("Couldn't import wrong.tar", 15)
+    app.section("Clean up")
+    app.need("Frees about", 20)
     app.click("Clean up…")
+    check("an error message doesn't lie over the button", app.has("Couldn't import wrong.tar") and app.until("Delete this and free"))
     app.need("Delete this and free")
     # What's written after the question's title is in it. What comes before lies behind it.
     asked = [t[0] for t in app.texts()]
@@ -627,6 +700,42 @@ def clean(app, tmp):
     app.until(lambda: "t-data" not in names("volumes"), 20)
     has = there()
     check("only the volume that was picked goes", {k: had[k] - has[k] for k in had} == {"containers": set(), "images": set(), "volumes": {"t-data"}}, (had, has))
+
+
+def leave(app, process):
+    """⌘Q while a volume is being cloned and a container updated."""
+    docker("run", "--rm", "-v", "t-big:/v", SMALL, "dd", "if=/dev/zero", "of=/v/f", "bs=1M", "count=1500")
+    docker("pull", "-q", "busybox:1.37")
+    docker("tag", "busybox:1.37", SMALL)
+    docker("run", "-d", "--name", "t-slow", "--stop-timeout", "6", SMALL, "sh", "-c", "trap '' TERM; while true; do sleep 1; done")
+    was = inspect("t-slow")["Id"]
+    app.section("Containers")
+    update(app, "t-slow")
+    app.need("Stopping t-slow", 40)
+    app.section("Volumes")
+    app.click("t-big")
+    app.click("[More]")
+    app.click("Clone…")
+    app.need("Clone t-big")
+    app.do("key enter")
+    app.until(lambda: "t-big-copy" in names("volumes"))
+    app.do("key cmd-q")
+    app.need("Stop and quit")
+    asked = [t[0] for t in app.texts()]
+    asked = asked[next(i for i, t in enumerate(asked) if t.startswith("Quit ") and t.endswith(" now?")) :]
+    check("quitting asks first, and names what runs", "Updating t-slow" in asked and any("t-big" in t for t in asked) and process.poll() is None, asked)
+    app.shot("quit")
+    app.click("Stop and quit")
+    end = time.time() + 30
+    while process.poll() is None and time.time() < end:
+        time.sleep(0.1)
+    now = inspect("t-slow")
+    check("then the app quits", process.poll() is not None)
+    check("the half copied volume is gone", "t-big-copy" not in names("volumes") and "t-big" in names("volumes"), names("volumes"))
+    check("and the container runs again under its own name", now.get("Id") == was and now["State"]["Running"], names("containers"))
+    docker("rm", "-f", "t-slow")
+    docker("volume", "rm", "t-big")
+    docker("pull", "-q", SMALL)
 
 
 def megabytes(text):
@@ -680,15 +789,15 @@ def main():
         app = Window(str(tmp / "ui.sock"), shots)
         app.need("Containers", 20)
         app.until("Connecting…", 10, gone=True)
-        parts = {"pull": lambda: pull(app), "run": lambda: run(app), "compose": lambda: compose(app, tmp), "container": lambda: container(app), "volume": lambda: volume(app, tmp), "image": lambda: image(app, tmp), "clean": lambda: clean(app, tmp)}
+        parts = {"pull": lambda: pull(app), "run": lambda: run(app), "compose": lambda: compose(app, tmp), "container": lambda: container(app), "volume": lambda: volume(app, tmp), "image": lambda: image(app, tmp), "clean": lambda: clean(app, tmp), "quit": lambda: leave(app, process)}
         for name in args or parts:
             print(name, flush=True)
             parts[name]()
             if process.poll() is not None:
                 break
     finally:
-        alive = process.poll() is None
-        check("the app is still running", alive, (tmp / "app.log").read_text()[-600:])
+        if "quit" not in (args or parts):
+            check("the app is still running", process.poll() is None, (tmp / "app.log").read_text()[-600:])
         process.terminate()
         left = docker("ps", "-aq").split()
         if left:

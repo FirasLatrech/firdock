@@ -10,9 +10,11 @@ impl Root {
             "delete" => "Deleting",
             _ => "Restarting",
         };
-        if self.busy.insert(key.clone(), doing).is_some() {
-            return;
-        }
+        match self.busy.get(&key).copied() {
+            Some(now) if now == doing => return,
+            Some(now) => return self.say_busy(&format!("{now} {name}"), cx),
+            None => self.busy.insert(key.clone(), doing),
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async move { data::agent(json!({"op": op, "name": name}), |_| {}) }).await;

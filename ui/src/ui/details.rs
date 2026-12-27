@@ -508,26 +508,39 @@ impl Root {
     /// Says what making a container again means, and what it loses, then does it.
     pub(super) fn ask_update(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(c) = self.container(id).cloned() else { return };
+        // Compose keeps track of its containers, so it should be the one that replaces them.
+        let compose = c.origin.clone().filter(|o| o.missing().is_none()).zip(c.service.clone());
         cx.spawn(async move |this, cx| {
             let ask = c.id.clone();
-            let inside = cx.background_spawn(async move { crate::recreate::written_inside(&ask) }).await;
+            let found = cx.background_spawn(async move { (crate::recreate::written_inside(&ask), compose.filter(|_| crate::compose::find().is_some())) });
+            let (inside, compose) = found.await;
             let _ = this.update(cx, |t, cx| {
                 let lost = if inside > 100_000 { format!(" It has written {} inside itself, outside volumes: that is lost.", data::fmt_bytes(inside)) } else { " Files written inside it, outside volumes, are lost.".to_string() };
-                let words = format!("Pulls the newest {}. If there is one, {} is stopped and made again from it, with the same settings and volumes.{lost} If the new one doesn't start, the old one comes back.", c.image, c.label());
-                t.ask(Ask { title: format!("Update {}?", c.label()), words, lists: Vec::new(), extra: None, go: "Update".into(), go_extra: None, act: std::rc::Rc::new(move |t, _, _, cx| t.update_container(&c, cx)) }, cx);
+                let (words, lists) = match &compose {
+                    None => (format!("Pulls the newest {}. If there is one, {} is stopped and made again from it, with the same settings and volumes.{lost} If the new one doesn't start, the old one comes back.", c.image, c.label()), Vec::new()),
+                    // It replaces all containers of a service, and deletes each before the new one has started.
+                    Some((_, service)) => {
+                        let all: Vec<String> = t.containers.iter().filter(|o| o.project == c.project && o.service == c.service).map(|o| o.name.clone()).collect();
+                        let words = format!("Pulls the newest {}. If there is one, or the Compose file has changed, {service} is deleted and made again as the file says. Its volumes stay.{lost} The old one can't come back if the new one doesn't start.", c.image);
+                        (words, if all.len() > 1 { vec![("All its containers".to_string(), all, false)] } else { Vec::new() })
+                    }
+                };
+                t.ask(Ask { title: format!("Update {}?", c.label()), words, lists, extra: None, go: "Update".into(), go_extra: None, act: std::rc::Rc::new(move |t, _, _, cx| t.update_container(&c, compose.clone(), cx)) }, cx);
             });
         })
         .detach();
     }
 
-    fn update_container(&mut self, c: &Container, cx: &mut Context<Self>) {
+    /// With Compose, for the service it names, or without, as the question said.
+    fn update_container(&mut self, c: &Container, compose: Option<(crate::compose::Origin, String)>, cx: &mut Context<Self>) {
         let (id, title) = (c.id.clone(), format!("Updating {}", c.label()));
-        // Compose keeps track of its containers, so it should be the one that replaces them.
-        let compose = c.origin.clone().filter(|o| o.missing().is_none() && self.actions.compose != Some(false)).zip(c.service.clone());
+        if !self.free_for(&About::Container(id.clone()), cx) {
+            return;
+        }
         self.actions.work.clone().update(cx, |w, cx| {
             w.start(About::Container(id.clone()), title, cx, move |r| match compose {
-                Some((origin, service)) if crate::compose::find().is_some() => crate::compose::update(&origin, &service, r),
-                _ => crate::recreate::run(&id, r),
+                Some((origin, service)) => crate::compose::update(&origin, &service, r),
+                None => crate::recreate::run(&id, r),
             })
         });
     }
