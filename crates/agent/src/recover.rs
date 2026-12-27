@@ -30,7 +30,7 @@ fn should_run(c: &Value) -> bool {
 /// for ever. Killing what's gone already makes dockerd look again.
 pub async fn after_containerd() {
     tokio::time::sleep(SETTLED).await;
-    for id in state::running().into_iter().filter(|id| !state::is_alive(id)) {
+    for id in state::running_ids().into_iter().filter(|id| !state::is_alive(id)) {
         eprintln!("agent: container {id} ended while containerd was away");
         post(&format!("/containers/{id}/kill")).await;
     }

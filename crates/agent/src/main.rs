@@ -259,7 +259,7 @@ async fn supervise(name: &'static str, args: impl Fn() -> Vec<String>, pid: &Ato
             eprintln!("agent: {name} ended, starting it again");
             wait = Duration::ZERO;
             match name {
-                "dockerd" => drop(tokio::spawn(recover::after_dockerd(state::running()))),
+                "dockerd" => drop(tokio::spawn(recover::after_dockerd(state::running_ids()))),
                 _ => drop(tokio::spawn(recover::after_containerd())),
             }
         } else {

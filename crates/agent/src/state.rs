@@ -133,7 +133,7 @@ fn sorted(d: &Docker) -> Vec<&Value> {
 }
 
 /// The containers that run, as far as Docker has said.
-pub fn running() -> Vec<String> {
+pub fn running_ids() -> Vec<String> {
     DOCKER.lock().unwrap().containers.keys().cloned().collect()
 }
 
