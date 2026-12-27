@@ -1151,7 +1151,7 @@ index 0e0608f..22ffed0 100644
  	if (!value)
  		return fuse_removexattr(inode, name);
 diff --git a/fs/notify/kiri_inject.c b/fs/notify/kiri_inject.c
-index e16f86a..600fabe 100644
+index e16f86a..2fee116 100644
 --- a/fs/notify/kiri_inject.c
 +++ b/fs/notify/kiri_inject.c
 @@ -14,6 +14,7 @@
@@ -1342,7 +1342,7 @@ index e16f86a..600fabe 100644
  	err = vfs_path_lookup(share->dentry, share->mnt, rel, KIRI_SCOPED, &target);
  	dput(cached);
  	if (err)
-@@ -348,6 +436,98 @@ out:
+@@ -348,6 +436,106 @@ out:
  	return err;
  }
  
@@ -1380,7 +1380,7 @@ index e16f86a..600fabe 100644
 +{
 +	bool watched = fsnotify_sb_has_watchers(share->dentry->d_sb);
 +	const struct kiri_look gone = {};
-+	struct dentry *from, *to, *child;
++	struct dentry *from, *to, *child, *replaced = NULL;
 +	struct qstr from_name, to_name;
 +	struct inode *source = NULL;
 +	struct path target;
@@ -1401,6 +1401,11 @@ index e16f86a..600fabe 100644
 +	}
 +	to = kiri_cached_dir(share->dentry, new, &to_name);
 +	if (to) {
++		/* Held until the new file is found, as in kiri_event, or the
++		 * watchers of the one it replaced don't hear of it. */
++		replaced = try_lookup_noperm(&to_name, to);
++		if (IS_ERR(replaced))
++			replaced = NULL;
 +		kiri_forget(to, &to_name, false, true, &gone);
 +		dput(to);
 +	}
@@ -1409,6 +1414,8 @@ index e16f86a..600fabe 100644
 +		goto out;
 +
 +	err = vfs_path_lookup(share->dentry, share->mnt, new, KIRI_SCOPED, &target);
++	dput(replaced);
++	replaced = NULL;
 +	if (source && S_ISDIR(source->i_mode) &&
 +	    (err || d_inode(target.dentry) != source)) {
 +		/* What's cached below it stayed where it was, and nothing will
@@ -1433,6 +1440,7 @@ index e16f86a..600fabe 100644
 +	}
 +	path_put(&target);
 +out:
++	dput(replaced);
 +	iput(source);
 +	dput(from);
 +	return err;
@@ -1441,7 +1449,7 @@ index e16f86a..600fabe 100644
  /* PATH below the share, or NULL if the line names anything else. */
  static char *kiri_relative(char *path)
  {
-@@ -362,14 +542,53 @@ static char *kiri_relative(char *path)
+@@ -362,14 +550,53 @@ static char *kiri_relative(char *path)
  	return rel;
  }
  
@@ -1497,7 +1505,7 @@ index e16f86a..600fabe 100644
  		return -EINVAL;
  	if (kern_path(KIRI_SHARE, 0, &share))
  		return -ENOENT;
-@@ -423,10 +642,15 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
+@@ -423,10 +650,15 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  				continue;
  			}
  		}
@@ -1514,7 +1522,7 @@ index e16f86a..600fabe 100644
  		/* Without a watcher there is no one to tell: walk cached
  		 * dentries only so a batch costs no requests to the Mac. */
  		if (line[0] == 'X' ||
-@@ -441,12 +665,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
+@@ -441,12 +673,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  			dir = kiri_cached_dir(share.dentry, rel, &name);
  			if (dir) {
  				kiri_forget(dir, &name, line[0] == 'D',
