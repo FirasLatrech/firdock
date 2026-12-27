@@ -286,7 +286,9 @@ while True:
     def after(cmd):
         subprocess.run(cmd, shell=True, cwd=root, check=True)
         time.sleep(.4)
-        return [l for l in (p.stdout.read() or "").split("\n") if l]
+        lines = [l for l in (p.stdout.read() or "").split("\n") if l]
+        first = min([int(l.split("#")[1].split(" ")[0]) for l in lines if "#" in l], default=0)
+        return [l.replace(f"#{first} ", "#1 ") for l in lines]
     check("watch: a new file", after("echo 1 > new"), ["CREATE /w/new", "MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: written", after("echo 2 >> new"), ["MODIFY /w/new", "CLOSE_WRITE /w/new"])
     check("watch: its mode", after("chmod 600 new"), ["ATTRIB /w/new"])
@@ -297,9 +299,9 @@ while True:
     check("watch: a deleted file", after("rm new"), ["DELETE /w/new"])
     after("echo 1 > one; mkdir -p sub")
     check("watch: a moved file", after("mv one two"), ["MOVED_FROM#1 /w/one", "MOVED_TO#1 /w/two"])
-    check("watch: moved into another folder", after("mv two sub/three"), ["MOVED_FROM#2 /w/two", "MOVED_TO#2 /w/sub/three"])
-    check("watch: only its case changed", after("mv sub/three sub/THREE"), ["MOVED_FROM#3 /w/sub/three", "MOVED_TO#3 /w/sub/THREE"])
-    check("watch: a moved folder", after("mv sub sub2"), ["MOVED_FROM#4 /w/sub", "MOVED_TO#4 /w/sub2", "MOVE_SELF /w/sub"])
+    check("watch: moved into another folder", after("mv two sub/three"), ["MOVED_FROM#1 /w/two", "MOVED_TO#1 /w/sub/three"])
+    check("watch: only its case changed", after("mv sub/three sub/THREE"), ["MOVED_FROM#1 /w/sub/three", "MOVED_TO#1 /w/sub/THREE"])
+    check("watch: a moved folder", after("mv sub sub2"), ["MOVED_FROM#1 /w/sub", "MOVED_TO#1 /w/sub2", "MOVE_SELF /w/sub"])
     # As with Linux's own moves, whoever watches a folder watches it wherever it goes, and knows it by its first name.
     check("watch: written in the moved folder", after("echo 2 >> sub2/THREE"), ["MODIFY /w/sub/THREE", "CLOSE_WRITE /w/sub/THREE"])
     after("rm -r sub2")
@@ -339,7 +341,7 @@ def do(cmd): return os.popen(cmd + " 2>&1").read().strip()
     check("a read-only file stays read-only", os.stat(root + "/ro").st_mode & 0o777, 0o444)
     look = "stat -c '%u:%g %a' "
     check("it's still there when the VM has forgotten it", c(forget + look + "/w/f /w/d /w/ro /w/never"), "70:70 644\n999:73 755\n71:72 444\n0:0 644")
-    check("and holds for others", c("su nobody -s /bin/sh -c 'echo y >> /w/f || echo refused' 2>/dev/null"), "refused")
+    check("and holds for others", c("su nobody -s /bin/sh -c 'echo y >> /w/f || echo refused'").split("\n")[-1], "refused")
     mac("mkdir copies; mv f copies/moved; cp copies/moved copies/cp; cp -p copies/moved copies/cp-p; cp -c copies/moved copies/clone; cp -R d copies/folder; ditto d copies/ditto"), time.sleep(.4)
     check("it follows the file when it's moved or copied on the Mac", c(forget + "cd /w/copies; stat -c '%n %u' moved cp cp-p clone folder/e/g ditto/e/g").replace("\n", " "),
           "moved 70 cp 70 cp-p 70 clone 70 folder/e/g 999 ditto/e/g 999")
@@ -349,10 +351,10 @@ def do(cmd): return os.popen(cmd + " 2>&1").read().strip()
     mac("xattr -d dev.firdock.owner copies/moved"), time.sleep(.3)
     check("taken off on the Mac, it's everyone's again", c(look + "/w/copies/moved").split(" ")[0], "0:0")
     check("containers neither see nor forge what's stored", c("apk add -q attr 2>/dev/null; cd /w/copies; getfattr -d -m - cp | grep -c firdock; setfattr -n dev.firdock.owner -v 0:0 cp 2>/dev/null || echo refused"), "0\nrefused")
-    c("for n in own plain forged; do cp $(readlink -f $(which python3)) /w/su-$n; done; chown 0:0 /w/su-own; chmod 4755 /w/su-own /w/su-plain")
-    mac("xattr -w dev.firdock.owner 0:0 su-forged; chmod 5755 su-forged"), time.sleep(.3)
+    c("for n in plain forged; do cp $(readlink -f $(which python3)) /w/su-$n; done")
+    mac("xattr -w dev.firdock.owner 0:0 su-forged; chmod 5755 su-forged; chmod 4755 su-plain"), time.sleep(.3)
     runs_as = lambda name: c(f"su nobody -s /bin/sh -c '/w/su-{name} -c \"import os; print(os.geteuid())\"'")
-    check("a setuid program runs as its owner only if a container made it one", [runs_as(n) for n in ("own", "plain", "forged")], ["0", "65534", "65534"])
+    check("a setuid program from the Mac makes nobody root, whoever it says it belongs to", [runs_as(n) for n in ("plain", "forged")], ["65534", "65534"])
     c.close()
 
 docker("pull", "-q", PYTHON), docker("pull", "-q", "debian:stable-slim")

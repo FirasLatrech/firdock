@@ -225,6 +225,10 @@ async fn supervise(name: &'static str, args: impl Fn() -> Vec<String>, pid: &Ato
         daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun").envs(proxy::for_docker());
         // Prepared by firdock-init.
         daemon.env("DOCKER_TMPDIR", "/data/firdock/tmp");
+        // /tmp is the Mac's, and each `docker exec` would leave a file there for a moment. This one is in memory.
+        if name == "containerd" {
+            daemon.env("TMPDIR", "/var/tmp");
+        }
         if let Some(group) = &group {
             let fd = group.as_raw_fd();
             // "0" is whoever writes it.

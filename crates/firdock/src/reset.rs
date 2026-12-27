@@ -1,6 +1,6 @@
 // `firdock reset`: deletes everything that's in Firdock, so it starts out empty like on the first day. What's on
 // the Mac itself stays: its folders, Firdock's settings and what `firdock setup` has done.
-use crate::{ask, channel, start, stop, Paths};
+use crate::{ask, channel, is_alive, start, stop, Paths};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{IsTerminal, Write};
