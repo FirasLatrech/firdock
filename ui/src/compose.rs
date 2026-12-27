@@ -76,7 +76,8 @@ pub enum Act {
     Start,
     Stop,
     Restart,
-    /// Never with Compose's own `--volumes`: that also deletes volumes nobody was told about. See `down`.
+    /// Never with Compose's own `--volumes`: that also deletes the ones without a name, and before version 5 any
+    /// that has a name from the file, whoever made it. See `down`.
     Down,
     Pull,
 }
