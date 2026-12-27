@@ -408,13 +408,23 @@ def container(app):
     now = inspect("t-new")
     kept = docker("exec", "t-new", "cat", "/data/f", "/anon/f").split()
     check("with its settings and all its volumes", now["Image"] != was["Image"] and "KEEP=me" in now["Config"]["Env"] and now["Config"]["Labels"].get("team") == "blue" and kept == ["data", "here"], kept)
-    # A new version that ends right away: the old one has to come back.
-    docker("tag", "nginx:alpine", "t-app:1")
-    docker("run", "-d", "--name", "t-back", "t-app:1", "nginx", "-g", "daemon off;")
-
-    # A new row moves the others down.
+    # The newest version hasn't got the program that this one runs. The old one has to come back as it was.
+    docker("tag", "nginx:alpine", SMALL)
+    docker("run", "-d", "--name", "t-back", SMALL, "nginx", "-g", "daemon off;")
+    docker("exec", "t-back", "sh", "-c", "echo mine > /kept")
+    was = inspect("t-back")["Id"]
     app.until("t-back")
-    time.sleep(0.5)
+    time.sleep(1)
+    app.click("t-back")
+    app.click("[More]")
+    app.click("Update to the newest image…")
+    app.need("Update t-back?")
+    app.click("Update", last=True)
+    check("an update that doesn't start is undone", app.until("Couldn't make t-back again", 60))
+    app.shot("update-undone")
+    now = inspect("t-back")
+    check("and the old container runs again, with its own files", now.get("Id") == was and now["State"]["Running"] and docker("exec", "t-back", "cat", "/kept") == "mine" and not [n for n in names("containers") if "before-update" in n], names("containers"))
+    app.section("Containers")
     app.click("t-stubborn")
     app.click("[Stop]", beside="t-stubborn")
     check("a container that won't stop is noticed", app.until("isn't stopping", 8))
@@ -432,7 +442,6 @@ def container(app):
     check("a container is deleted, and only that one", app.until(lambda: "t-stubborn" not in names("containers")) and "t-crash" in names("containers"))
     docker("rm", "-f", "t-back", "t-new", "t-crash")
     docker("volume", "rm", "t-keep")
-    docker("rmi", "t-app:1")
 
 
 def volume(app, tmp):
