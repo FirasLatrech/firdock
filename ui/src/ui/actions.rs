@@ -7,11 +7,28 @@ pub(super) struct Actions {
     pub work: Entity<Work>,
     /// The list of running work is open.
     pub work_open: bool,
-    pub menu: Option<kit::OpenMenu>,
     pub pull_sheet: Option<pulling::PullSheet>,
     /// The pull in the detail pane.
     pub pull: Option<u64>,
     pub run: Option<running::RunSheet>,
+    /// A question, and what has the keyboard while it's asked.
+    pub ask: Option<(kit::Ask, FocusHandle)>,
+    /// The project in the detail pane, while no container is selected.
+    pub project: Option<String>,
+    pub page: Option<project::ProjectPage>,
+    pub known: project::Known,
+    /// Whether there's a Docker Compose on this Mac, once it was looked for.
+    pub compose: Option<bool>,
+    pub looking: bool,
+    pub clean: tidying::CleanUp,
+    pub details: Option<details::Details>,
+    pub rename: Option<details::Rename>,
+    pub image: Option<image_actions::ImagePage>,
+    pub new_volume: Option<volume_actions::NewVolume>,
+    /// Containers that were asked to stop, and when.
+    pub stopping: HashMap<String, std::time::Instant>,
+    /// The window is in front, so what's on screen is worth keeping fresh.
+    pub active: bool,
     /// Selected as soon as it turns up in a list.
     pub expected: Option<About>,
 }
@@ -21,18 +38,33 @@ impl Actions {
         let work = Work::shared(cx);
         cx.observe(&work, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&work, |t, _, ended: &Ended, cx| t.job_ended(ended.0, cx)).detach();
-        Actions { work, work_open: false, menu: None, pull_sheet: None, pull: None, run: None, expected: None }
+        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, project: None, page: None, known: project::Known::load(), compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
     }
 }
 
 impl Root {
     /// Everything of ours that lies over the window.
     pub(super) fn render_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        [self.render_work(cx), self.render_pull_sheet(window, cx), self.render_run_sheet(window, cx), self.render_menu(cx)].into_iter().flatten().collect()
+        if self.section != Section::Containers || self.selected.is_some() || self.tab != Tab::Logs {
+            // Nobody sees the project's logs, so nobody needs to stream them.
+            self.actions.page = None;
+        }
+        self.actions.clean.shown &= self.section == Section::CleanUp;
+        let active = window.is_window_active();
+        if !std::mem::replace(&mut self.actions.active, active) && active {
+            self.load_details(cx);
+        }
+        [self.render_work(cx), self.render_pull_sheet(window, cx), self.render_run_sheet(window, cx), self.render_rename(window, cx), self.render_new_volume(window, cx), self.render_ask(window, cx)].into_iter().flatten().collect()
     }
 
     /// Called when the lists have changed.
     pub(super) fn lists_changed(&mut self, cx: &mut Context<Self>) {
+        self.clean_up_changed(cx);
+        self.show_expected(cx);
+    }
+
+    /// Selects what a job has just made, once it's in a list.
+    pub(super) fn show_expected(&mut self, cx: &mut Context<Self>) {
         let found = match &self.actions.expected {
             Some(About::Pull { image, .. } | About::Image(image)) => self.images.iter().find(|i| i.tags.contains(image)).map(|i| i.id.clone()).map(|id| {
                 if self.section == Section::Images && self.selected_image.is_none() {
@@ -40,8 +72,15 @@ impl Root {
                 }
             }),
             Some(About::Container(id)) => self.containers.iter().find(|c| c.id == *id).map(|c| c.id.clone()).map(|id| {
-                if self.section == Section::Containers && self.selected.is_none() {
+                // An updated container took the place of the one that was selected.
+                let gone = self.selected.as_ref().is_none_or(|s| !self.containers.iter().any(|c| c.id == *s));
+                if self.section == Section::Containers && gone {
                     self.selected = Some(id);
+                }
+            }),
+            Some(About::Volume(name)) => self.volumes.iter().find(|v| v.name == *name).map(|v| v.name.clone()).map(|name| {
+                if self.section == Section::Volumes {
+                    self.selected_volume = Some(name);
                 }
             }),
             _ => None,
@@ -56,13 +95,18 @@ impl Root {
     fn watching(&self, job: &Job) -> bool {
         match &job.about {
             About::Pull { .. } => self.section == Section::Images && self.selected_image.is_none() && self.actions.pull == Some(job.id),
-            _ => false,
+            About::Project(name) => self.section == Section::Containers && self.selected.is_none() && self.actions.project.as_ref() == Some(name),
+            About::CleanUp => self.section == Section::CleanUp,
+            About::Container(id) => self.section == Section::Containers && self.selected.as_ref() == Some(id),
+            About::Run(_) | About::Image(_) | About::Volume(_) | About::Files(_) => false,
         }
     }
 
     fn job_ended(&mut self, id: u64, cx: &mut Context<Self>) {
         let work = self.actions.work.clone();
         let Some((about, state, watching)) = work.read(cx).job(id).map(|j| (j.about.clone(), j.state.clone(), self.watching(j) || self.actions.work_open)) else { return };
+        let about_clean = about == About::CleanUp;
+        let into = if let About::Files(name) = &about { Some(name.clone()) } else { None };
         if let About::Run(_) = about {
             if self.run_ended(id, &state, cx) {
                 return cx.notify();
@@ -70,15 +114,29 @@ impl Root {
         }
         match state {
             State::Done(done) => {
+                if watching && matches!(about, About::Project(_) | About::Container(_)) {
+                    self.show_info(done.words.clone(), cx);
+                }
                 if watching {
                     self.actions.expected = Some(done.made.unwrap_or(about));
-                    self.lists_changed(cx);
+                    self.show_expected(cx);
                 } else {
+                    // What was just made is shown, if that's the list on screen.
+                    if let Some(made) = done.made.filter(|_| matches!(about, About::Volume(_) | About::Image(_))) {
+                        self.actions.expected = Some(made);
+                        self.show_expected(cx);
+                    }
                     self.show_info(done.words, cx);
                 }
             }
             State::Failed(p) if !watching => self.show_error(if p.hint.is_empty() { p.title } else { format!("{}. {}", p.title, p.hint) }, cx),
             _ => {}
+        }
+        if about_clean {
+            self.clean_up_changed(cx);
+        }
+        if let Some(name) = into {
+            self.files_changed(&name, cx);
         }
         cx.notify();
     }
@@ -105,7 +163,24 @@ impl Root {
                 self.section = Section::Containers;
                 self.selected = Some(id);
             }
-            _ => {}
+            About::Project(name) => self.open_project(&name, cx),
+            About::CleanUp => self.section = Section::CleanUp,
+            About::Image(name) => {
+                self.section = Section::Images;
+                self.selected_image = self.images.iter().find(|i| i.id == name || i.tags.contains(&name)).map(|i| i.id.clone());
+            }
+            About::Volume(name) => {
+                self.section = Section::Volumes;
+                self.selected_volume = self.volumes.iter().find(|v| v.name == name).map(|v| v.name.clone());
+            }
+            About::Files(name) => {
+                self.tab = Tab::Files;
+                if self.volumes.iter().any(|v| v.name == name) {
+                    (self.section, self.selected_volume) = (Section::Volumes, Some(name));
+                } else {
+                    (self.section, self.selected) = (Section::Containers, Some(name));
+                }
+            }
         }
         cx.notify();
     }
@@ -257,7 +332,7 @@ impl Root {
             }
             Remedy::Open(page) => button(id, "See its tags", false).on_click(move |_, _, _| crate::mac::open(&page)),
             Remedy::Intel => button(id, "Pull for Intel", true).on_click(cx.listener(|t, _, _, cx| t.pull_again(Some(Some("linux/amd64")), cx))),
-            Remedy::CleanUp => return None,
+            Remedy::CleanUp => button(id, "Clean up", true).on_click(cx.listener(|t, _, _, cx| t.open_clean_up(cx))),
         };
         Some(button.cursor_pointer().into_any_element())
     }

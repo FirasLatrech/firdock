@@ -4,7 +4,7 @@ use super::*;
 impl Root {
     pub(super) fn render_volumes(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.volumes.is_empty() {
-            return empty_state("drive", "No volumes yet", "Named volumes keep data outside containers.").into_any_element();
+            return empty_state("drive", "No volumes yet", "Volumes keep data outside containers. The plus above makes one.").into_any_element();
         }
         let shown: Vec<Volume> = self.volumes.iter().filter(|v| self.matches(&v.name)).cloned().collect();
         if shown.is_empty() {
@@ -51,8 +51,7 @@ impl Root {
                     )
                     .child(row_action(format!("del-{}", v.name), "delete", "Delete volume", &group).on_click(cx.listener(move |t, _, _, cx| {
                         cx.stop_propagation();
-                        t.confirm = Some(Confirm { title: format!("Delete {name}?"), body: "This permanently deletes the volume's data.".into(), action: Action::DeleteVolume(name.clone()) });
-                        cx.notify();
+                        t.ask_delete_volumes(vec![name.clone()], cx);
                     }))),
             );
         }
@@ -65,16 +64,13 @@ impl Root {
     }
 
     pub(super) fn render_volume(&mut self, v: Volume, cx: &mut Context<Self>) -> AnyElement {
-        let name = v.name.clone();
+        let (name, root) = (v.name.clone(), cx.entity());
         let bar = top_bar()
             .child(pane_title(v.name.clone()))
             .child(self.tab_button(Tab::Files, "Files", cx))
             .child(self.tab_button(Tab::Info, "Info", cx))
             .child(div().w(px(6.)))
-            .child(icon_button("vol-del", "delete", 14., "Delete volume").on_click(cx.listener(move |t, _, _, cx| {
-                t.confirm = Some(Confirm { title: format!("Delete {name}?"), body: "This permanently deletes the volume's data.".into(), action: Action::DeleteVolume(name.clone()) });
-                cx.notify();
-            })));
+            .child(crate::menu::button(icon_button("vol-more", "more", 14., "More"), move |_, cx| root.update(cx, |t, cx| t.volume_items(&name, cx))));
         let users: Vec<(String, String, bool)> = self.containers.iter().filter(|c| c.volumes.iter().any(|x| x == &v.name)).map(|c| (c.id.clone(), c.label().to_string(), c.running())).collect();
         let content = if self.tab == Tab::Info {
             let header = detail_header(avatar(&v.name, "drive", None, None, 44.), v.name.clone(), "Volume".to_string(), Some(if users.is_empty() { ("Unused", muted()) } else { ("In use", green()) }));

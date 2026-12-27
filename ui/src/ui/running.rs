@@ -2,6 +2,7 @@
 //! command that would do the same.
 use super::kit::*;
 use super::*;
+use crate::menu::Item;
 use crate::pull::Reference;
 use crate::run::{self, Defaults, Mount, Port, Spec};
 use crate::work::{Problem, State};
@@ -68,9 +69,17 @@ enum Field {
 impl Root {
     fn run_input(&self, placeholder: &str, value: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
         let input = cx.new(|cx| TextInput::new(placeholder, cx));
-        set_text(&input, value, cx);
+        input.update(cx, |i, cx| i.set(value, cx));
         cx.observe(&input, |t, _, cx| t.run_changed(cx)).detach();
         input
+    }
+
+    /// What the button above the list of containers offers.
+    pub(super) fn new_items(&mut self, cx: &mut Context<Self>) -> Vec<Item> {
+        vec![
+            Item::new("Run an image…").icon("play").on_click(cx.listener(|t, _, window, cx| t.open_run("", window, cx))),
+            Item::new("Open a Compose file…").icon("folder").on_click(cx.listener(|t, _, _, cx| t.choose_compose_file(cx))),
+        ]
     }
 
     pub(super) fn open_run(&mut self, image: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,8 +121,8 @@ impl Root {
         // Nothing of the image's own is filled in over it.
         s.filled = true;
         let (name, command) = (s.name.clone(), s.command.clone());
-        set_text(&name, &spec.name, cx);
-        set_text(&command, &spec.command.iter().map(|w| run::quote(w)).collect::<Vec<_>>().join(" "), cx);
+        name.update(cx, |i, cx| i.set(&spec.name, cx));
+        command.update(cx, |i, cx| i.set(&spec.command.iter().map(|w| run::quote(w)).collect::<Vec<_>>().join(" "), cx));
         // Changing a field clears these, and it was the sheet itself that did just now.
         cx.defer_in(window, move |t, _, cx| {
             if let Some(s) = t.actions.run.as_mut() {
@@ -211,7 +220,7 @@ impl Root {
         (s.ports, s.mounts, s.env, s.defaults) = (ports, mounts, env, defaults);
         s.own_name = name.clone();
         let input = s.name.clone();
-        set_text(&input, &name, cx);
+        input.update(cx, |i, cx| i.set(&name, cx));
         self.check_ports(cx);
         cx.notify();
     }
@@ -330,7 +339,7 @@ impl Root {
                 self.selected = None;
                 self.tab = Tab::Logs;
                 self.actions.expected = done.made.clone();
-                self.lists_changed(cx);
+                self.show_expected(cx);
             }
             State::Failed(p) => {
                 s.problem = Some(p.clone());
@@ -340,16 +349,6 @@ impl Root {
             _ => self.actions.work.clone().update(cx, |w, cx| w.forget(id, cx)),
         }
         true
-    }
-
-    fn run_fields(&self, cx: &App) -> Vec<FocusHandle> {
-        let Some(s) = self.actions.run.as_ref() else { return Vec::new() };
-        let mut all = vec![&s.image, &s.name];
-        all.extend(s.ports.iter().flat_map(|p| [&p.mac, &p.inside]));
-        all.extend(s.env.iter().flat_map(|e| [&e.name, &e.value]));
-        all.extend(s.mounts.iter().flat_map(|m| [&m.from, &m.to]));
-        all.push(&s.command);
-        all.into_iter().map(|i| i.read(cx).focus.clone()).collect()
     }
 
     fn change_run(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut RunSheet)) {
@@ -374,7 +373,7 @@ impl Root {
             let _ = this.update_in(cx, |t, window, cx| match row {
                 Some(i) => {
                     if let Some(input) = t.actions.run.as_ref().and_then(|s| s.mounts.get(i)).map(|m| m.from.clone()) {
-                        set_text(&input, &path, cx);
+                        input.update(cx, |i, cx| i.set(&path, cx));
                     }
                 }
                 None => t.add_run_mount(&path, window, cx),
@@ -398,7 +397,7 @@ impl Root {
 
         let mut body = div().flex().flex_col().pb_2().children(s.problem.as_ref().map(|p| div().mt_2().child(notice("alert", red(), p.title.clone(), p.hint.clone()))));
 
-        body = body.child(label("Image")).child(field("run-image", &s.image, why(Field::Image).is_some(), window, cx)).children(why(Field::Image).map(|w| hint(w, true)));
+        body = body.child(label("Image")).child(field(&s.image, why(Field::Image).is_some().then_some(""), window, cx)).children(why(Field::Image).map(|w| hint(w, true)));
         if text_of(&s.image, cx).is_empty() {
             let mut newest: Vec<&Image> = self.images.iter().filter(|i| !i.untagged()).collect();
             newest.sort_by_key(|i| std::cmp::Reverse(i.created));
@@ -406,7 +405,7 @@ impl Root {
                 let name = i.name.clone();
                 div().id(SharedString::from(format!("run-pick-{name}"))).flex().items_center().h(px(24.)).px_2().rounded_md().bg(white(0.04)).text_xs().text_color(muted()).cursor_pointer().hover(|s| s.bg(white(0.08)).text_color(text())).child(name.clone()).on_click(cx.listener(move |t, _, _, cx| {
                     if let Some(input) = t.actions.run.as_ref().map(|s| s.image.clone()) {
-                        set_text(&input, &name, cx);
+                        input.update(cx, |i, cx| i.set(&name, cx));
                     }
                 }))
             })));
@@ -415,7 +414,7 @@ impl Root {
         }
 
         let domain = (!spec.name.is_empty() && why(Field::Name).is_none()).then(|| format!("Its address will be {}.firdock.local.", spec.name.to_lowercase()));
-        body = body.child(label("Name")).child(field("run-name", &s.name, why(Field::Name).is_some(), window, cx)).children(why(Field::Name).map(|w| hint(w, true)).or(domain.map(|d| hint(d, false))));
+        body = body.child(label("Name")).child(field(&s.name, why(Field::Name).is_some().then_some(""), window, cx)).children(why(Field::Name).map(|w| hint(w, true)).or(domain.map(|d| hint(d, false))));
 
         body = body.child(label("Ports, on this Mac → in the container"));
         for (i, p) in s.ports.iter().enumerate() {
@@ -423,9 +422,9 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(format!("run-mac-{i}"), &p.mac, bad, window, cx).w(px(120.)).flex_none())
+                        .child(field(&p.mac, bad.then_some(""), window, cx).w(px(120.)).flex_none())
                         .child(arrow("→"))
-                        .child(field(format!("run-in-{i}"), &p.inside, bad, window, cx).flex_1())
+                        .child(field(&p.inside, bad.then_some(""), window, cx).flex_1())
                         .child(remove(format!("run-port-x-{i}"), cx, |s, i| drop(s.ports.remove(i)), i)),
                 )
                 .children(error(Field::Port(i)));
@@ -442,9 +441,9 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(format!("run-env-{i}"), &e.name, bad, window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&e.name, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
                         .child(arrow("="))
-                        .child(field(format!("run-val-{i}"), &e.value, bad, window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&e.value, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
                         .child(remove(format!("run-env-x-{i}"), cx, |s, i| drop(s.env.remove(i)), i)),
                 )
                 .children(error(Field::Env(i)));
@@ -497,12 +496,10 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(format!("run-from-{i}"), &m.from, bad, window, cx).flex_1().flex_basis(px(0.)).pr_0().child(icon_button(format!("run-choose-{i}"), "folder", 12., "Choose a folder of the Mac").on_click(cx.listener(move |t, _, window, cx| {
-                            cx.stop_propagation();
-                            t.choose_run_folder(Some(i), window, cx)
-                        }))))
+                        .child(field(&m.from, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
+                        .child(icon_button(format!("run-choose-{i}"), "folder", 12., "Choose a folder of the Mac").on_click(cx.listener(move |t, _, window, cx| t.choose_run_folder(Some(i), window, cx))))
                         .child(arrow("→"))
-                        .child(field(format!("run-to-{i}"), &m.to, bad, window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&m.to, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
                         .child(
                             div()
                                 .id(("run-ro", i))
@@ -540,7 +537,7 @@ impl Root {
         let own_command = s.defaults.as_ref().map(|d| d.command.clone()).filter(|c| !c.is_empty()).filter(|_| spec.command.is_empty());
         body = body
             .child(label("Command"))
-            .child(field("run-command", &s.command, why(Field::Command).is_some(), window, cx))
+            .child(field(&s.command, why(Field::Command).is_some().then_some(""), window, cx))
             .children(why(Field::Command).map(|w| hint(w, true)).or(own_command.map(|c| hint(format!("By itself it runs: {c}"), false))))
             .when(spec.terminal, |d| d.child(hint("That's a shell, so it gets a terminal and keeps running.", false)));
 
@@ -602,11 +599,10 @@ impl Root {
         };
         Some(
             sheet(600., "Run an image", body, foot, window)
-                .capture_key_down(cx.listener(|t, e: &KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
                     match e.keystroke.key.as_str() {
                         "escape" => t.actions.run = None,
                         "enter" => t.submit_run(cx),
-                        "tab" => cycle(&t.run_fields(cx), e.keystroke.modifiers.shift, window),
                         _ => return,
                     }
                     cx.stop_propagation();

@@ -130,6 +130,11 @@ impl Machine {
     }
 }
 
+/// Whether Docker made up this volume's name, because nobody gave it one.
+pub fn is_anonymous(volume: &str) -> bool {
+    volume.len() == 64 && volume.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn docker(method: &str, path: &str) -> Result<Vec<u8>, String> {
     let mut s = UnixStream::connect(docker_socket()).map_err(|_| "Firdock isn't running".to_string())?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
@@ -250,6 +255,10 @@ fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
                 used.insert(i.to_string());
             }
             let labels = &c["Labels"];
+            // Only there to reach a volume, for a moment.
+            if labels[crate::transfer::HELPER].is_string() {
+                return None;
+            }
             let label = |k: &str| labels[k].as_str().map(String::from);
             let mut ports: Vec<String> = c["Ports"]
                 .as_array()?
@@ -301,6 +310,9 @@ fn parse_images(raw: &Value, used: &HashSet<String>) -> Vec<Image> {
             let id = i["Id"].as_str()?.to_string();
             let mut tags: Vec<String> = i["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|t| *t != "<none>:<none>").map(String::from).collect();
             tags.sort();
+            if tags.iter().any(|t| t == crate::transfer::EMPTY_IMAGE) {
+                return None;
+            }
             Some(Image {
                 name: tags.first().cloned().unwrap_or_else(|| id.trim_start_matches("sha256:").chars().take(12).collect()),
                 tags,

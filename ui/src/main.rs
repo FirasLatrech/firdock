@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
+mod cleanup;
 mod commands;
 mod compose;
 mod data;
@@ -6,16 +7,19 @@ mod docker;
 #[cfg(feature = "drive")]
 mod drive;
 mod input;
+mod inspect;
 mod keys;
 mod logos;
 mod logs;
 mod mac;
 mod menu;
 mod pull;
+mod recreate;
 mod run;
 mod status;
 mod terminal;
 mod theme;
+mod transfer;
 mod ui;
 mod update;
 mod work;

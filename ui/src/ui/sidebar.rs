@@ -76,7 +76,8 @@ impl Root {
                     .child(self.nav_row(Section::Containers, "box", "Containers", running, cx))
                     .child(self.nav_row(Section::Images, "layers", "Images", self.images.len(), cx))
                     .child(self.nav_row(Section::Volumes, "drive", "Volumes", self.volumes.len(), cx))
-                    .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx)),
+                    .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx))
+                    .child(self.nav_row(Section::CleanUp, "clean", "Clean up", 0, cx)),
             )
             .children(self.work_line(cx))
             .when(on, |d| {

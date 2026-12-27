@@ -16,7 +16,7 @@ impl Root {
         let mut list = div().id("images").flex().flex_col().flex_1().gap(px(1.)).overflow_y_scroll().px_2().pb_2().children(pulls);
         for i in shown {
             let group = SharedString::from(format!("i-{}", i.id));
-            let (id, id2, name, run) = (i.id.clone(), i.id.clone(), i.name.clone(), i.name.clone());
+            let (id, id2, run) = (i.id.clone(), i.id.clone(), i.name.clone());
             let selected = self.selected_image.as_deref() == Some(&i.id);
             let (repo, tag) = i.repo_tag();
             let logo = self.logos.get(&i.name).copied().flatten();
@@ -51,8 +51,7 @@ impl Root {
                     })))
                     .child(row_action(format!("del-{}", i.id), "delete", "Delete image", &group).on_click(cx.listener(move |t, _, _, cx| {
                         cx.stop_propagation();
-                        t.confirm = Some(Confirm { title: format!("Delete {name}?"), body: "You can pull it again later.".into(), action: Action::DeleteImage(id.clone()) });
-                        cx.notify();
+                        t.ask_delete_images(vec![id.clone()], cx);
                     })))
                     .on_click(cx.listener(move |t, _, _, cx| {
                         t.selected_image = Some(id2.clone());
@@ -64,11 +63,8 @@ impl Root {
     }
 
     pub(super) fn render_image(&mut self, i: Image, cx: &mut Context<Self>) -> AnyElement {
-        let (id, name, run) = (i.id.clone(), i.name.clone(), i.name.clone());
-        let bar = top_bar().child(pane_title(i.name.clone())).child(button("img-run", "Run", true).h(px(26.)).text_xs().cursor_pointer().on_click(cx.listener(move |t, _, window, cx| t.open_run(&run, window, cx)))).child(icon_button("img-del", "delete", 14., "Delete image").on_click(cx.listener(move |t, _, _, cx| {
-            t.confirm = Some(Confirm { title: format!("Delete {name}?"), body: "You can pull it again later.".into(), action: Action::DeleteImage(id.clone()) });
-            cx.notify();
-        })));
+        let (id, run, root) = (i.id.clone(), i.name.clone(), cx.entity());
+        let bar = top_bar().child(pane_title(i.name.clone())).child(button("img-run", "Run", true).h(px(26.)).text_xs().cursor_pointer().on_click(cx.listener(move |t, _, window, cx| t.open_run(&run, window, cx)))).child(crate::menu::button(icon_button("img-more", "more", 14., "More"), move |_, cx| root.update(cx, |t, cx| t.image_items(&id, cx))));
         let users: Vec<(String, String, bool)> = self.containers.iter().filter(|c| c.image_id == i.id).map(|c| (c.id.clone(), c.label().to_string(), c.running())).collect();
         let logo = self.logos.get(&i.name).copied().flatten();
         let (repo, _) = i.repo_tag();
@@ -84,6 +80,7 @@ impl Root {
         }
         let created = if i.created == 0 { "Unknown".to_string() } else { format!("{} · {}", data::fmt_date(i.created), data::fmt_ago(i.created)) };
         let used = self.used_by_card(users, "No container uses this image.", cx);
+        let insides = self.image_insides(&i, cx);
         let body = div()
             .id("image-info")
             .flex()
@@ -96,7 +93,8 @@ impl Root {
             .child(info_card().child(info_row("Size", data::fmt_bytes(i.size))).child(info_row("Created", created)).child(info_row("ID", i.id.trim_start_matches("sha256:").chars().take(12).collect())))
             .when(!i.untagged(), |d| d.child(section_label("Tags")).child(tags))
             .child(section_label("Used by"))
-            .child(used);
+            .child(used)
+            .children(insides);
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).into_any_element()
     }
 }

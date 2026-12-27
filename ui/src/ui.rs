@@ -17,18 +17,24 @@ use std::time::Duration;
 
 mod actions;
 mod containers;
+mod details;
 mod files;
+mod image_actions;
 mod images;
 mod importing;
 mod kit;
 mod log_view;
 mod machines;
+mod merged_logs;
 mod parts;
+mod project;
 mod pulling;
 mod resources;
 mod running;
 mod sidebar;
+mod tidying;
 mod updates;
+mod volume_actions;
 mod volumes;
 use parts::*;
 // Named, because gpui has its own things of these names.
@@ -51,6 +57,7 @@ enum Section {
     Images,
     Volumes,
     Machines,
+    CleanUp,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -546,6 +553,7 @@ impl Root {
             Section::Images => self.render_images(cx),
             Section::Volumes => self.render_volumes(cx),
             Section::Machines => self.render_machines(cx),
+            Section::CleanUp => div().into_any_element(),
         }
     }
 
@@ -585,7 +593,7 @@ impl Root {
         match self.section {
             Section::Containers => match self.containers.iter().find(|c| Some(&c.id) == self.selected.as_ref()).cloned() {
                 Some(c) => self.render_container(c, window, cx),
-                None => empty_state("box", "Nothing selected", "Select a container to see its logs and details.").into_any_element(),
+                None => self.render_project(window, cx).unwrap_or_else(|| empty_state("box", "Nothing selected", "Select a container to see its logs and details.").into_any_element()),
             },
             Section::Machines => match self.machines.iter().find(|m| Some(&m.name) == self.selected_machine.as_ref()).cloned() {
                 Some(m) => self.render_machine(m, window, cx),
@@ -600,6 +608,8 @@ impl Root {
                 Some(v) => self.render_volume(v, cx),
                 None => empty_state("drive", "Nothing selected", "Select a volume to browse its files and see what uses it.").into_any_element(),
             },
+            Section::CleanUp if self.engine == Engine::Running => self.render_clean_up(window, cx),
+            Section::CleanUp => div().into_any_element(),
         }
     }
 
@@ -713,7 +723,10 @@ impl Render for Root {
             Section::Images => "Images",
             Section::Volumes => "Volumes",
             Section::Machines => "Machines",
+            Section::CleanUp => "Clean up",
         };
+        // A page of its own takes the list's place too, unless the engine is off and the list says so.
+        let whole = self.section == Section::CleanUp && self.engine == Engine::Running;
         let on = self.engine == Engine::Running;
         let sidebar = self.render_sidebar(cx);
         let list = self.render_list(cx);
@@ -749,14 +762,25 @@ impl Render for Root {
                             .flex_col()
                             .flex_none()
                             .w(px(320.))
+                            .when(whole, |d| d.hidden())
                             .h_full()
                             .border_r_1()
                             .border_color(border())
                             .child(
                                 top_bar()
                                     .child(pane_title(list_title.to_string()))
-                                    .when(self.section == Section::Containers && on, |d| d.child(icon_button("run", "plus", 14., "Run an image").on_click(cx.listener(|t, _, window, cx| t.open_run("", window, cx)))))
-                                    .when(self.section == Section::Images && on, |d| d.child(icon_button("pull", "plus", 14., "Pull an image").on_click(cx.listener(|t, _, window, cx| t.open_pull(window, cx)))))
+                                    .when(self.section == Section::Containers && on, |d| {
+                                        let root = cx.entity();
+                                        d.child(crate::menu::button(icon_button("run", "plus", 14., "New"), move |_, cx| root.update(cx, |t, cx| t.new_items(cx))))
+                                    })
+                                    .when(self.section == Section::Images && on, |d| {
+                                        let root = cx.entity();
+                                        d.child(crate::menu::button(icon_button("pull", "plus", 14., "New"), move |_, cx| root.update(cx, |t, cx| t.new_image_items(cx))))
+                                    })
+                                    .when(self.section == Section::Volumes && on, |d| {
+                                        let root = cx.entity();
+                                        d.child(crate::menu::button(icon_button("volume", "plus", 14., "New"), move |_, cx| root.update(cx, |t, cx| t.new_volume_items(cx))))
+                                    })
                                     .when(self.section == Section::Machines && on, |d| {
                                         d.child(icon_button("new", "plus", 14., "New machine").on_click(cx.listener(|t, _, window, cx| {
                                             if t.creating.is_none() {

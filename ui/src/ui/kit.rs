@@ -2,31 +2,9 @@
 use super::*;
 use crate::work::Stage;
 
-/// Amber, for what deserves a second look.
-pub(super) fn amber() -> Rgba { rgb(0xf5c66d) }
-
+/// What's in a field, without spaces around it.
 pub(super) fn text_of(input: &Entity<TextInput>, cx: &App) -> String {
     input.read(cx).value.trim().to_string()
-}
-
-pub(super) fn set_text(input: &Entity<TextInput>, value: &str, cx: &mut App) {
-    input.update(cx, |i, cx| {
-        i.value = value.to_string();
-        cx.notify();
-    });
-}
-
-/// Moves the focus on, or back, among a sheet's fields.
-pub(super) fn cycle(fields: &[FocusHandle], back: bool, window: &mut Window) {
-    let now = fields.iter().position(|f| f.is_focused(window));
-    let next = match (now, back) {
-        (Some(i), false) => (i + 1) % fields.len(),
-        (Some(i), true) => (i + fields.len() - 1) % fields.len(),
-        (None, _) => 0,
-    };
-    if let Some(f) = fields.get(next) {
-        window.focus(f);
-    }
 }
 
 /// A sheet over the window. It's never taller than the window: `body` scrolls, and what's above and below
@@ -52,26 +30,6 @@ pub(super) fn sheet_foot(left: Option<AnyElement>) -> Div {
 /// A button that can't be pressed right now.
 pub(super) fn unless(blocked: bool, b: Stateful<Div>) -> Stateful<Div> {
     if blocked { b.opacity(0.4).cursor_default() } else { b.cursor_pointer() }
-}
-
-/// The frame around a text field.
-pub(super) fn field(id: impl Into<SharedString>, input: &Entity<TextInput>, wrong: bool, window: &Window, cx: &App) -> Stateful<Div> {
-    let focus = input.read(cx).focus.clone();
-    let focused = focus.is_focused(window);
-    div()
-        .id(id.into())
-        .flex()
-        .items_center()
-        .min_w_0()
-        .h(px(30.))
-        .px_2()
-        .rounded_md()
-        .bg(white(0.04))
-        .border_1()
-        .border_color(if wrong { Hsla::from(red()).opacity(0.7) } else if focused { Hsla::from(accent()).opacity(0.7) } else { white(0.08) })
-        .text_sm()
-        .child(input.clone())
-        .on_click(move |_, window, _| window.focus(&focus))
 }
 
 /// Choices side by side, one of them picked.
@@ -157,90 +115,114 @@ pub(super) fn notice(name: &str, color: Rgba, title: impl Into<SharedString>, bo
         )
 }
 
-/// One thing a menu offers. None in a list of them draws a line.
-pub(super) struct Choice {
-    pub icon: &'static str,
-    pub label: SharedString,
-    /// Deletes something.
-    pub red: bool,
-    /// Why it can't be picked now.
-    pub off: Option<SharedString>,
-    pub act: std::rc::Rc<dyn Fn(&mut Root, &mut Window, &mut Context<Root>)>,
+/// More that can be deleted along with something. It's never chosen beforehand.
+pub(super) struct Extra {
+    pub label: String,
+    pub items: Vec<String>,
+    pub warning: String,
+    pub on: bool,
 }
 
-impl Choice {
-    pub fn new(icon: &'static str, label: impl Into<SharedString>, act: impl Fn(&mut Root, &mut Window, &mut Context<Root>) + 'static) -> Option<Choice> {
-        Some(Choice { icon, label: label.into(), red: false, off: None, act: std::rc::Rc::new(act) })
-    }
+/// A question before something that can't be undone.
+pub(super) struct Ask {
+    pub title: String,
+    /// What will happen, naming what's deleted.
+    pub words: String,
+    /// What goes, under a heading for each kind. Red ones hold data.
+    pub lists: Vec<(String, Vec<String>, bool)>,
+    pub extra: Option<Extra>,
+    /// The button that does it, and what it says when the extra is chosen.
+    pub go: String,
+    pub go_extra: Option<String>,
+    /// Told whether the extra was chosen.
+    pub act: std::rc::Rc<dyn Fn(&mut Root, bool, &mut Window, &mut Context<Root>)>,
 }
 
-pub(super) fn red_choice(choice: Option<Choice>) -> Option<Choice> {
-    choice.map(|c| Choice { red: true, ..c })
-}
-
-pub(super) fn off_choice(choice: Option<Choice>, why: Option<&str>) -> Option<Choice> {
-    choice.map(|c| Choice { off: why.map(|w| w.to_string().into()), ..c })
-}
-
-/// An open menu: what's in it, and the corner it hangs from.
-pub(super) struct OpenMenu {
-    pub at: Point<Pixels>,
-    pub choices: Vec<Option<Choice>>,
+/// Like `button`, for what deletes something.
+pub(super) fn red_button(id: &'static str, label: &str) -> Stateful<Div> {
+    ringed(div().id(id))
+        .focusable()
+        .tab_stop(true)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(30.))
+        .px_3()
+        .rounded_lg()
+        .text_sm()
+        .bg(red())
+        .text_color(on_accent())
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.75))
+        .child(label.to_string())
 }
 
 impl Root {
-    pub(super) fn open_menu(&mut self, at: Point<Pixels>, choices: Vec<Option<Choice>>, cx: &mut Context<Self>) {
-        self.actions.menu = Some(OpenMenu { at, choices });
+    pub(super) fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        self.actions.ask = Some((ask, cx.focus_handle()));
         cx.notify();
     }
 
-    pub(super) fn render_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.actions.menu.as_ref()?;
-        let close = |t: &mut Root, cx: &mut Context<Root>| {
-            t.actions.menu = None;
-            cx.notify();
-        };
-        let mut list = div().id("menu").flex().flex_col().min_w(px(190.)).max_w(px(300.)).p_1().rounded_lg().bg(card()).border_1().border_color(white(0.12)).shadow_lg().occlude();
-        for (i, choice) in menu.choices.iter().enumerate() {
-            let Some(c) = choice else {
-                list = list.child(div().h(px(1.)).my_1().mx_2().bg(white(0.08)));
-                continue;
-            };
-            let color = if c.red { red() } else { text() };
-            let (act, off) = (c.act.clone(), c.off.clone());
-            list = list.child(
-                div()
-                    .id(("choice", i))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(28.))
-                    .px_2()
-                    .rounded_md()
-                    .text_sm()
-                    .when(off.is_some(), |d| d.opacity(0.45))
-                    .when(off.is_none(), |d| d.cursor_pointer().hover(|s| s.bg(white(0.08))))
-                    .child(icon(c.icon, 14.).text_color(if c.red { red() } else { muted() }))
-                    .child(div().flex_1().min_w_0().truncate().text_color(color).child(c.label.clone()))
-                    .when_some(off.clone(), |d, why| d.tooltip(tip(why)))
-                    .on_click(cx.listener(move |t, _, window, cx| {
-                        if off.is_none() {
-                            t.actions.menu = None;
-                            act(t, window, cx);
-                            cx.notify();
-                        }
-                    })),
-            );
+    pub(super) fn render_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (ask, focus) = self.actions.ask.as_ref()?;
+        if !focus.contains_focused(window, cx) {
+            // For the Escape key.
+            window.focus(focus);
         }
-        Some(
+        let on = ask.extra.as_ref().is_some_and(|e| e.on);
+        let words = (!ask.words.is_empty()).then(|| div().mt_1().child(ask.words.clone()));
+        let lists = ask.lists.iter().map(|(head, names, data)| {
             div()
-                .id("menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |t, _, _, cx| close(t, cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |t, _, _, cx| close(t, cx)))
-                .child(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())))
+                .flex()
+                .flex_col()
+                .mt_2()
+                .child(div().text_color(if *data { red() } else { text() }).child(head.clone()))
+                .children(names.iter().map(|n| div().pl_3().truncate().text_xs().child(n.clone())))
+        });
+        let body = div().flex().flex_col().text_sm().text_color(muted()).children(words).children(lists).children(ask.extra.as_ref().map(|e| {
+            div()
+                .flex()
+                .flex_col()
+                .mt_3()
+                .p_3()
+                .gap_1()
+                .rounded_lg()
+                .bg(if on { Hsla::from(red()).opacity(0.07) } else { white(0.03) })
+                .border_1()
+                .border_color(if on { Hsla::from(red()).opacity(0.25) } else { border().into() })
+                .child(div().id("ask-extra").flex().items_center().gap_2().text_color(text()).cursor_pointer().child(check_box(Some(on))).child(e.label.clone()).on_click(cx.listener(|t, _, _, cx| {
+                    if let Some(e) = t.actions.ask.as_mut().and_then(|(a, _)| a.extra.as_mut()) {
+                        e.on = !e.on;
+                    }
+                    cx.notify();
+                })))
+                .children(e.items.iter().map(|i| div().pl(px(22.)).text_xs().truncate().child(i.clone())))
+                .when(on, |d| d.child(div().pl(px(22.)).pt_1().text_xs().text_color(red()).child(e.warning.clone())))
+        }));
+        let go = if on { ask.go_extra.as_ref().unwrap_or(&ask.go) } else { &ask.go }.clone();
+        let act = ask.act.clone();
+        let foot = sheet_foot(None)
+            .child(button("ask-cancel", "Cancel", false).cursor_pointer().on_click(cx.listener(|t, _, _, cx| {
+                t.actions.ask = None;
+                cx.notify();
+            })))
+            .child(red_button("ask-go", &go).on_click(cx.listener(move |t, _, window, cx| {
+                t.actions.ask = None;
+                act(t, on, window, cx);
+                cx.notify();
+            })));
+        Some(
+            sheet(420., &ask.title, body, foot, window)
+                .track_focus(focus)
+                .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        t.actions.ask = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .into_any_element(),
         )
     }

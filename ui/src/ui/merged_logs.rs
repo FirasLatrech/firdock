@@ -193,7 +193,7 @@ impl Render for MergedLogs {
                 labels.push((s.label.clone(), s.color));
             }
         }
-        labels.sort();
+        labels.sort_by(|a, b| a.0.cmp(&b.0));
         let toolbar = div()
             .id("merged-toolbar")
             .flex()

@@ -75,14 +75,13 @@ impl Root {
     pub(super) fn render_pull_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.actions.pull_sheet.as_ref()?;
         let empty = s.name.read(cx).value.trim().is_empty();
-        let words = s.wrong.unwrap_or("From Docker Hub, unless the name starts with another registry.");
         let root = cx.entity();
         let body = div()
             .flex()
             .flex_col()
             .child(section_label("Image"))
-            .child(field("pull-name", &s.name, s.wrong.is_some(), window, cx))
-            .child(hint(words, s.wrong.is_some()))
+            .child(field(&s.name, s.wrong, window, cx))
+            .when(s.wrong.is_none(), |d| d.child(hint("From Docker Hub, unless the name starts with another registry.", false)))
             .child(section_label("Processor"))
             .child(div().flex().child(segments("pull-platform", &PLATFORMS, s.platform, move |p, _, cx| {
                 root.update(cx, |t, cx| {
@@ -100,7 +99,7 @@ impl Root {
             .child(unless(empty, button("pull-go", "Pull", true)).on_click(cx.listener(|t, _, _, cx| t.submit_pull(cx))));
         Some(
             sheet(440., "Pull an image", body, foot, window)
-                .capture_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
                     match e.keystroke.key.as_str() {
                         "escape" => t.actions.pull_sheet = None,
                         "enter" => t.submit_pull(cx),

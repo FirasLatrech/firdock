@@ -1,8 +1,8 @@
 //! Compose projects. What they're made of is read from the labels Compose puts on its containers, and whatever
 //! changes one goes through the `docker compose` on this Mac, pointed at this engine and no other.
-use crate::docker::Fault;
+use crate::docker::{self, enc, Fault};
 use crate::work::{sentence, Outcome, Part, Problem, Progress, Remedy, Report, Stage};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,8 @@ fn project_name(dir: &Path) -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Up,
+    /// Only what's there already, for when there's no Compose or no file.
+    Start,
     Stop,
     Restart,
     Down { volumes: bool },
@@ -79,6 +81,7 @@ impl Act {
     fn args(self) -> &'static [&'static str] {
         match self {
             Act::Up => &["up", "-d"],
+            Act::Start => &["start"],
             Act::Stop => &["stop"],
             Act::Restart => &["restart"],
             Act::Down { volumes: false } => &["down"],
@@ -91,6 +94,7 @@ impl Act {
     pub fn doing(self, name: &str) -> String {
         match self {
             Act::Up => format!("Bringing {name} up"),
+            Act::Start => format!("Starting {name}"),
             Act::Stop => format!("Stopping {name}"),
             Act::Restart => format!("Restarting {name}"),
             Act::Down { .. } => format!("Taking {name} down"),
@@ -101,6 +105,7 @@ impl Act {
     fn done(self, name: &str) -> String {
         match self {
             Act::Up => format!("{name} is up"),
+            Act::Start => format!("Started {name}"),
             Act::Stop => format!("Stopped {name}"),
             Act::Restart => format!("Restarted {name}"),
             Act::Down { .. } => format!("{name} is down"),
@@ -111,6 +116,7 @@ impl Act {
     fn failed(self, name: &str) -> String {
         match self {
             Act::Up => format!("Couldn't bring {name} up"),
+            Act::Start => format!("Couldn't start {name}"),
             Act::Stop => format!("Couldn't stop {name}"),
             Act::Restart => format!("Couldn't restart {name}"),
             Act::Down { .. } => format!("Couldn't take {name} down"),
@@ -165,11 +171,36 @@ fn command(program: &Path) -> Command {
     c
 }
 
-/// Runs Compose for a project, passing on what it says. Canceling interrupts it, as Ctrl+C would.
+/// Runs Compose for a project. Canceling interrupts it, as Ctrl+C would.
 pub fn run(project: &Origin, act: Act, report: &Report) -> Outcome {
+    let Some(program) = find() else {
+        return match act {
+            Act::Up | Act::Pull => Err(no_compose()),
+            _ => by_hand(&project.name, act, report),
+        };
+    };
+    match compose(&program, project, act.args(), report)? {
+        None => Ok(act.done(&project.name).into()),
+        Some(said) => Err(explain(act, &project.name, &said)),
+    }
+}
+
+/// Pulls a service's image and, if that brought a newer one, makes its containers again from it.
+pub fn update(project: &Origin, service: &str, report: &Report) -> Outcome {
     let Some(program) = find() else { return Err(no_compose()) };
-    let mut c = command(&program);
-    c.args(["--progress", "json"]).args(project.args()).args(act.args());
+    if let Some(said) = compose(&program, project, &["pull", service], report)? {
+        return Err(explain(Act::Pull, &project.name, &said));
+    }
+    match compose(&program, project, &["up", "-d", "--no-deps", service], report)? {
+        None => Ok(format!("{service} runs the newest image").into()),
+        Some(said) => Err(explain(Act::Up, &project.name, &said)),
+    }
+}
+
+/// Runs one Compose command, passing on what it says. Returns what it complained about, if it failed.
+fn compose(program: &Path, project: &Origin, words: &[&str], report: &Report) -> Result<Option<String>, Problem> {
+    let mut c = command(program);
+    c.args(["--progress", "json"]).args(project.args()).args(words);
     if Path::new(&project.dir).is_dir() {
         c.current_dir(&project.dir);
     }
@@ -192,10 +223,39 @@ pub fn run(project: &Origin, act: Act, report: &Report) -> Outcome {
     if report.cancel.canceled() {
         return Err(Fault::Canceled.into());
     }
-    match status {
-        Ok(s) if s.success() => Ok(act.done(&project.name).into()),
-        _ => Err(explain(act, &project.name, &said.error())),
+    Ok(match status {
+        Ok(s) if s.success() => None,
+        _ => Some(said.error()),
+    })
+}
+
+/// What needs no Compose file, done with plain Docker requests when there's no Compose.
+fn by_hand(name: &str, act: Act, report: &Report) -> Outcome {
+    let labeled = enc(&json!({"label": [format!("com.docker.compose.project={name}")]}).to_string());
+    let list = |path: &str| docker::call("GET", &format!("{path}filters={labeled}"), None).map(|v| v.as_array().or(v["Volumes"].as_array()).cloned().unwrap_or_default());
+    let failed = |f: Fault| Problem { title: act.failed(name), ..f.into() };
+    let containers = list("/containers/json?all=1&").map_err(failed)?;
+    let order = match act {
+        Act::Start => "start",
+        Act::Restart => "restart",
+        _ => "stop",
+    };
+    report.note(act.doing(name));
+    // All at once, because one that won't stop takes ten seconds.
+    let done: Vec<Result<Value, Fault>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = containers.iter().filter_map(|c| c["Id"].as_str()).map(|id| s.spawn(move || docker::call("POST", &format!("/containers/{id}/{order}"), None))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    });
+    done.into_iter().collect::<Result<Vec<_>, _>>().map_err(failed)?;
+    if let Act::Down { volumes } = act {
+        let delete = |all: Vec<Value>, path: &str, key: &str| all.iter().filter_map(|v| v[key].as_str()).try_for_each(|n| docker::call("DELETE", &format!("{path}/{}", enc(n)), None).map(|_| ()));
+        delete(containers, "/containers", "Id").map_err(failed)?;
+        delete(list("/networks?").map_err(failed)?, "/networks", "Id").map_err(failed)?;
+        if volumes {
+            delete(list("/volumes?").map_err(failed)?, "/volumes", "Name").map_err(failed)?;
+        }
     }
+    Ok(act.done(name).into())
 }
 
 /// Whether a file is one Compose can use, and what's wrong with it if not. Prints the project's real name.
@@ -340,7 +400,6 @@ fn explain(act: Act, name: &str, message: &str) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn follow(lines: &[&str]) -> Said {
         let mut s = Said::default();

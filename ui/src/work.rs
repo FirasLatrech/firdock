@@ -101,6 +101,8 @@ pub enum About {
     Container(String),
     Project(String),
     Volume(String),
+    /// Files on their way in or out of a container or volume, by its name.
+    Files(String),
     CleanUp,
 }
 
