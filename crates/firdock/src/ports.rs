@@ -14,6 +14,7 @@ use std::os::fd::RawFd;
 use std::sync::Mutex;
 use std::time::Duration;
 
+const MACOS_DNS: u16 = 53;
 const MAX_CREATED: usize = 4096;
 const MAX_BODY: usize = 1024 * 1024;
 const WHO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,6 +48,11 @@ pub fn binds(ip: IpAddr) -> Vec<IpAddr> {
 
 impl Port {
     fn is_taken(&self) -> bool {
+        // macOS answers there itself while a VM has a network. A DNS server in a container is still of use to
+        // other containers, so it may start.
+        if self.port == MACOS_DNS {
+            return false;
+        }
         let at = place(self.bind, self.port).0;
         let r = if self.proto == "tcp" { std::net::TcpListener::bind(at).map(drop) } else { std::net::UdpSocket::bind(at).map(drop) };
         r.is_err_and(|e| e.kind() == ErrorKind::AddrInUse)
@@ -72,6 +78,7 @@ pub async fn who_has(proto: &str, port: u16) -> String {
 /// What to say when a container runs whose port can't be opened here.
 pub async fn not_reachable(proto: &str, port: u16, e: &std::io::Error) -> String {
     match e.kind() {
+        ErrorKind::AddrInUse if port == MACOS_DNS => "macOS uses port 53 itself while Firdock runs, so on this Mac it doesn't lead to your container. Other containers reach it.".into(),
         ErrorKind::AddrInUse => format!("Port {port} is in use on this Mac, by {}, so it doesn't lead to your container. It will as soon as the port is free.", who_has(proto, port).await),
         _ => format!("Port {port} can't be opened on this Mac, so it doesn't lead to your container: {}", crate::home::reason(e)),
     }
