@@ -3,10 +3,13 @@ mod api;
 mod door;
 mod edge;
 mod files;
+mod gateway;
 mod late;
 mod machines;
+mod macsock;
 mod ports;
 mod state;
+mod swarm;
 #[path = "../../../common/dns.rs"]
 mod dns;
 #[path = "../../../common/relay.rs"]
@@ -109,6 +112,9 @@ async fn serve_docker<S: AsyncRead + AsyncWrite>(client: S) {
 async fn serve_public_sock() -> std::io::Result<()> {
     let l = UnixListener::bind(PUBLIC_SOCK)?;
     late::like_dockers(PUBLIC_SOCK, None)?;
+    if let Err(e) = macsock::cover(PUBLIC_SOCK) {
+        eprintln!("agent: Docker's socket can't be mounted by its path on the Mac: {e}");
+    }
     loop {
         match l.accept().await {
             Ok((c, _)) => {
@@ -192,7 +198,7 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
 async fn run_engine() {
     // The Mac says so when it starts the VM for someone who is waiting for Docker.
     let waiting = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "firdock.docker"));
-    if waiting || has_restart_policy() {
+    if waiting || swarm::active() || has_restart_policy() {
         want_docker();
     }
     docker_started().await;

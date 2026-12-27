@@ -921,6 +921,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         format_data,
         fast_disk: std::env::var("FIRDOCK_DISK_SYNC").is_ok_and(|v| v == "fsync"),
         docker: engine.docker_wanted.load(Ordering::SeqCst),
+        docker_sock: p.docker_sock.clone(),
     };
     // A VM that was just stopped can still hold the disks for a moment, which macOS reports as an
     // invalid attachment. Starting again right after a stop must not fail on that.
