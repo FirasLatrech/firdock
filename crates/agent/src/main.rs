@@ -50,7 +50,6 @@ const PORT_LEND: u32 = 1030;
 const HOST_CID: u32 = 2;
 const WORKERS: usize = 4;
 const DOCKER_WAIT_TRIES: u32 = 6000;
-const UDP_BUF: usize = 2048;
 const DIRECT_TIMEOUT: Duration = Duration::from_millis(500);
 const STOP_MACHINES: Duration = Duration::from_secs(10);
 // The kernel reports it as soon as programs have waited 50 ms for memory within half a second.
@@ -592,7 +591,7 @@ async fn dial(mut s: VsockStream) {
             let Ok(up) = UdpSocket::bind("0.0.0.0:0").await else { return };
             let to = published("udp", addr).map(|a| a.to_string()).unwrap_or(addr.to_string());
             if up.connect(to).await.is_ok() {
-                let _ = relay_udp(s, up).await;
+                relay::datagrams(up, s).await;
             }
         }
         ["localhost", id] => localhost::connected(id, s),
@@ -612,33 +611,10 @@ async fn dial(mut s: VsockStream) {
             let std = StdUdp::from(fd);
             let _ = std.set_nonblocking(true);
             if let Ok(up) = UdpSocket::from_std(std) {
-                let _ = relay_udp(s, up).await;
+                relay::datagrams(up, s).await;
             }
         }
         _ => {}
-    }
-}
-
-// UDP over vsock: each datagram is framed with a big-endian u16 length.
-async fn relay_udp(s: VsockStream, up: UdpSocket) -> std::io::Result<()> {
-    let (mut rd, mut wr) = tokio::io::split(s);
-    let mut data = vec![0u8; UDP_BUF];
-    loop {
-        tokio::select! {
-            r = rd.read_u16() => {
-                let n = r? as usize;
-                if n > data.len() {
-                    data.resize(n, 0);
-                }
-                rd.read_exact(&mut data[..n]).await?;
-                let _ = up.send(&data[..n]).await;
-            }
-            r = up.recv(&mut data) => {
-                let Ok(n) = r else { continue };
-                wr.write_u16(n as u16).await?;
-                wr.write_all(&data[..n]).await?;
-            }
-        }
     }
 }
 

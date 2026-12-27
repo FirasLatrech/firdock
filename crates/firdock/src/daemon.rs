@@ -25,8 +25,6 @@ const PORT_DOCKER: u32 = 1024;
 pub const PORT_DIAL: u32 = 1025;
 pub const PORT_CONTROL: u32 = 1026;
 const PORT_API: u32 = 1027;
-const UDP_IDLE: Duration = Duration::from_secs(120);
-const UDP_BUF: usize = 2048;
 const MAX_UDP_FLOWS: usize = 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const TRIM_TIMEOUT: Duration = Duration::from_secs(50);
@@ -527,24 +525,29 @@ async fn udp_flow(
     let mut g = vm.connect(PORT_DIAL).await.map_err(std::io::Error::other)?;
     g.write_all(format!("{target}\n").as_bytes()).await?;
     let (mut rd, mut wr) = g.into_split();
-    let mut data = vec![0u8; UDP_BUF];
-    loop {
-        tokio::select! {
-            m = rx.recv() => {
-                let Some(m) = m else { return Ok(()) };
-                wr.write_u16(m.len() as u16).await?;
-                wr.write_all(&m).await?;
-            }
-            r = rd.read_u16() => {
-                let n = r? as usize;
-                if n > data.len() {
-                    data.resize(n, 0);
-                }
-                rd.read_exact(&mut data[..n]).await?;
-                let _ = sock.send_to(&data[..n], peer).await;
-            }
-            _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
+    let last = Mutex::new(tokio::time::Instant::now());
+    let seen = || *last.lock().unwrap() = tokio::time::Instant::now();
+    // Each way goes on by itself. Whatever interrupts reading a length halfway would lose the place in the stream.
+    let there = async {
+        while let Some(m) = rx.recv().await {
+            seen();
+            wr.write_u16(m.len() as u16).await?;
+            wr.write_all(&m).await?;
         }
+        Ok(())
+    };
+    let back = async {
+        loop {
+            let mut data = vec![0; rd.read_u16().await? as usize];
+            rd.read_exact(&mut data).await?;
+            seen();
+            let _ = sock.send_to(&data, peer).await;
+        }
+    };
+    tokio::select! {
+        r = there => r,
+        r = back => r,
+        _ = relay::quiet(&last) => Ok(()),
     }
 }
 

@@ -145,6 +145,14 @@ docker run -d --name e2e-udp -p 15354:5353/udp alpine:3.23 sh -c 'while true; do
 docker rm -f e2e-udp >/dev/null 2>&1
 docker run -d --name e2e-udp -p 18053:5353/udp alpine:3.23 sh -c 'while true; do echo udp-pong | nc -u -l -p 5353 -w 2; done' >/dev/null; sleep 1
 check "udp forward" "udp-pong" sh -c 'echo ping | nc -u -w 2 127.0.0.1 18053'
+docker rm -f e2e-udp >/dev/null 2>&1
+docker run -d --name e2e-udp -p 18053:5353/udp alpine:3.23 nc -u -l -p 5353 -e cat >/dev/null; sleep 1
+check "large datagrams arrive whole, both ways" "[3, 1500, 4000, 9000, 1]" python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3); s.connect(("127.0.0.1", 18053)); got = []
+for n in (3, 1500, 4000, 9000, 1):
+    s.send(b"x" * n); got.append(len(s.recv(65535)))
+print(got)'
 head -c 50000000 /dev/urandom > "$T/big"; sum=$(shasum < "$T/big")
 docker cp -q "$T/big" e2e-web:/usr/share/nginx/html/big
 check "large file intact through docker cp and a port" "$sum" sh -c 'curl -sS -m 20 http://127.0.0.1:18080/big | shasum'

@@ -217,8 +217,19 @@ fn mark_incomplete(d: &Path) -> Res {
     std::fs::write(d.join(INCOMPLETE), "").map_err(|e| e.to_string())
 }
 
-fn mark_complete(d: &Path) {
-    let _ = std::fs::remove_file(d.join(INCOMPLETE));
+// First everything goes to the disk, then the mark goes, and that lasts too. Otherwise a power cut a moment later could
+// leave half a machine that looks whole, or take away a whole one.
+async fn mark_complete(d: &Path) -> Res {
+    let d = d.to_path_buf();
+    let work = move || {
+        let dir = std::fs::File::open(&d)?;
+        if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&dir)) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::remove_file(d.join(INCOMPLETE))?;
+        dir.sync_all()
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?.map_err(|e| format!("the machine couldn't be saved: {e}"))
 }
 
 // Replaces a file without following a symlink a machine or tarball may have left there.
@@ -490,8 +501,7 @@ async fn create_in(req: &Value, name: &str, distro: &str, release: Option<&str>,
         if let Err(e) = run_as_root(name, INSTALL_SUDO).await {
             progress(format!("Warning: could not install sudo: {e}"));
         }
-        mark_complete(d);
-        Ok(())
+        mark_complete(d).await
     }
 }
 
@@ -725,8 +735,7 @@ pub async fn clone(name: &str, new: &str) -> Res {
         cfg["running"] = json!(false);
         save_new(new, &mut cfg)?;
         write_dhcp(new, &cfg)?;
-        mark_complete(&d);
-        Ok(())
+        mark_complete(&d).await
     }
     .await;
     if result.is_err() {
@@ -772,8 +781,7 @@ pub async fn import(path: &str, name: &str) -> Res {
         cfg["running"] = json!(false);
         save_new(name, &mut cfg)?;
         write_dhcp(name, &cfg)?;
-        mark_complete(&d);
-        Ok(())
+        mark_complete(&d).await
     }
     .await;
     if result.is_err() {

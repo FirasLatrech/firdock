@@ -217,19 +217,21 @@ pub async fn datagrams<L: AsyncRead + AsyncWrite>(socket: UdpSocket, link: L) {
             }
         }
     };
-    let quiet = async {
-        loop {
-            let left = UDP_QUIET.saturating_sub(last.lock().unwrap().elapsed());
-            if left.is_zero() {
-                return;
-            }
-            tokio::time::sleep(left).await;
-        }
-    };
     tokio::select! {
         _ = there => {}
         _ = back => {}
-        _ = quiet => {}
+        _ = quiet(&last) => {}
+    }
+}
+
+/// Waits until nothing has been seen for a while, which is all there is to tell that a UDP flow has ended.
+pub async fn quiet(last: &std::sync::Mutex<Instant>) {
+    loop {
+        let left = UDP_QUIET.saturating_sub(last.lock().unwrap().elapsed());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left).await;
     }
 }
 
