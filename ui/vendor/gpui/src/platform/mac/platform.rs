@@ -204,7 +204,8 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
-            pasteboard: unsafe { NSPasteboard::generalPasteboard(nil) },
+            // Firdock patch: a test run has a clipboard of its own, so it can't replace what the user copied.
+            pasteboard: unsafe { if cfg!(feature = "drive") { NSPasteboard::pasteboardWithUniqueName(nil) } else { NSPasteboard::generalPasteboard(nil) } },
             text_hash_pasteboard_type: unsafe { ns_string("zed-text-hash") },
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
