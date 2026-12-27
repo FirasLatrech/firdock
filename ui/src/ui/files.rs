@@ -115,18 +115,28 @@ impl Root {
     }
 
     fn go_up(&mut self, cx: &mut Context<Self>) {
-        let Some(f) = self.files.as_mut() else { return };
-        if f.preview.take().is_some() {
-            return cx.notify();
-        }
-        if let Some((up, _)) = f.path.clone().rsplit_once('/').filter(|(_, last)| !last.is_empty()) {
-            self.load_files(self.files.as_ref().map(|f| f.target.clone()).expect("there are files"), if up.is_empty() { "/".into() } else { up.into() }, cx);
+        let Some(f) = self.files.as_ref() else { return };
+        // Pressed twice, it goes up twice, even if the first folder hasn't come yet.
+        let from = f.opening.as_ref().map_or(&f.path, |o| &o.0);
+        if let Some((up, _)) = from.clone().rsplit_once('/').filter(|(_, last)| !last.is_empty()) {
+            let target = f.target.clone();
+            self.load_files(target, if up.is_empty() { "/".into() } else { up.into() }, cx);
         }
     }
 
     fn files_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
         let Some(f) = self.files.as_mut() else { return };
+        // A file is open: its text has keys of its own, and these go back to the folder.
+        if f.preview.is_some() {
+            if matches!(e.keystroke.key.as_str(), "escape" | "left" | "backspace") && !m.modified() || e.keystroke.key == "up" && m.platform {
+                f.preview = None;
+                window.focus(&self.files_focus);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let last = f.entries.len().saturating_sub(1);
         let page = ((f32::from(self.file_scroll.0.borrow().base_handle.bounds().size.height) / TALL) as usize).max(2) - 1;
         let at = f.picked;
@@ -146,12 +156,6 @@ impl Root {
             "left" | "backspace" if !m.platform => {
                 cx.stop_propagation();
                 return self.go_up(cx);
-            }
-            "escape" if f.preview.is_some() => {
-                f.preview = None;
-                window.focus(&self.files_focus);
-                cx.stop_propagation();
-                return cx.notify();
             }
             // A letter goes to the next name that begins with it.
             c if c.chars().count() == 1 && !m.modified() => {
@@ -177,7 +181,7 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_files(&mut self, target: Target, running: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_files(&mut self, target: Target, running: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !running {
             return empty_state("folder", "Not running", "Start it to browse its files.").into_any_element();
         }
@@ -191,6 +195,10 @@ impl Root {
         let slow = f.opening.as_ref().is_some_and(|o| o.1.elapsed() >= PATIENCE);
         let foot = |s: &str| div().flex_none().px_3().py_1().border_t_1().border_color(border()).text_xs().text_color(muted()).child(s.to_string());
         if let Some(p) = &f.preview {
+            // Opened with the keyboard, the text goes on with it.
+            if let Some(pane) = p.pane.as_ref().filter(|_| self.files_focus.is_focused(window)) {
+                window.focus(&pane.read(cx).focus);
+            }
             let (t, path) = (target.clone(), p.path.clone());
             let bar = div()
                 .flex()
@@ -223,6 +231,7 @@ impl Root {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .track_focus(&self.files_focus)
                 .on_key_down(cx.listener(Self::files_key))
                 .child(bar)
                 .child(body)
