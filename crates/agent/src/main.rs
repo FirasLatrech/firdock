@@ -168,6 +168,10 @@ async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) 
         daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null());
         // Builds don't look at Docker's default runtime.
         daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun");
+        // /tmp is the Mac's, and each `docker exec` would leave a file there for a moment. This one is in memory.
+        if name == "containerd" {
+            daemon.env("TMPDIR", "/var/tmp");
+        }
         if let Some(group) = &group {
             let fd = group.as_raw_fd();
             // "0" is whoever writes it.
