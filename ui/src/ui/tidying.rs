@@ -70,7 +70,7 @@ impl Root {
     }
 
     /// Asks Docker what there is. `fresh` forgets what was picked, and picks what can safely go.
-    fn measure(&mut self, fresh: bool, cx: &mut Context<Self>) {
+    fn measure_space(&mut self, fresh: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.actions.clean.loading, true) {
             return;
         }
@@ -97,7 +97,7 @@ impl Root {
     /// Something in Docker changed. What's on screen is measured again, unless we're the ones changing it.
     pub(super) fn clean_up_changed(&mut self, cx: &mut Context<Self>) {
         if self.section == Section::CleanUp && self.cleaning(cx).is_none_or(|s| s != State::Running) {
-            self.measure(false, cx);
+            self.measure_space(false, cx);
         }
     }
 
@@ -158,9 +158,9 @@ impl Root {
 
     pub(super) fn render_clean_up(&mut self, _: &Window, cx: &mut Context<Self>) -> AnyElement {
         if !std::mem::replace(&mut self.actions.clean.shown, true) {
-            self.measure(false, cx);
+            self.measure_space(false, cx);
         }
-        let bar_top = top_bar().child(pane_title("Clean up".into())).child(icon_button("clean-again", "refresh", 14., "Measure again").on_click(cx.listener(|t, _, _, cx| t.measure(false, cx))));
+        let bar_top = top_bar().child(pane_title("Clean up".into())).child(icon_button("clean-again", "refresh", 14., "Measure again").on_click(cx.listener(|t, _, _, cx| t.measure_space(false, cx))));
         let page = |body: AnyElement, foot: Option<AnyElement>| div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar_top).child(body).children(foot).into_any_element();
         let job = self.actions.work.read(cx).jobs.iter().rev().find(|j| j.about == About::CleanUp).map(|j| (j.id, j.state.clone(), j.progress.clone()));
         if let Some((id, State::Running, progress)) = job {
@@ -190,7 +190,7 @@ impl Root {
         let c = &self.actions.clean;
         let Some(u) = c.usage.as_ref() else {
             let body = match &c.error {
-                Some(e) => self.trouble("Couldn't measure what takes space", &explain(e).short, Some(e.clone()), |t, cx| t.measure(true, cx), cx),
+                Some(e) => self.trouble("Couldn't measure what takes space", &explain(e).short, Some(e.clone()), |t, cx| t.measure_space(true, cx), cx),
                 None => empty_state("clean", "Measuring…", "Docker is adding up what everything takes.").into_any_element(),
             };
             return page(body, None);

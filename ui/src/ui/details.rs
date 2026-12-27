@@ -138,7 +138,6 @@ impl Root {
 
     pub(super) fn render_info(&mut self, c: &Container, cx: &mut Context<Self>) -> AnyElement {
         self.sync_details(c, cx);
-        let usage = c.running().then(|| self.usage_card(crate::usage::Who::Container(c.id.clone()), cx));
         let Some(d) = self.actions.details.as_ref() else { return div().into_any_element() };
         let raw = d.raw;
         let root = cx.entity();
@@ -229,6 +228,7 @@ impl Root {
     }
 
     fn render_sections(&mut self, c: &Container, words: &str, cx: &mut Context<Self>) -> AnyElement {
+        let usage = (c.running() && words.is_empty()).then(|| self.usage_card(crate::usage::Who::Container(c.id.clone()), cx));
         let Some(d) = self.actions.details.as_ref() else { return div().into_any_element() };
         let (sections, secrets) = (inspect::search(&d.sections, words), d.secrets);
         let logo = self.logos.get(&c.image).copied().flatten();
@@ -249,7 +249,7 @@ impl Root {
         if sections.is_empty() {
             return body.child(no_matches()).into_any_element();
         }
-        body = body.children(usage.filter(|_| words.is_empty()));
+        body = body.children(usage);
         let narrow = self.page_width < 420.;
         for (n, s) in sections.iter().enumerate() {
             let hidden = s.rows.iter().any(|r| r.kind == Kind::Secret);

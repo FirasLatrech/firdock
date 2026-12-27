@@ -305,7 +305,7 @@ impl Root {
     }
 
     /// The row of a step, with its switch. `hint` says what turning it on does.
-    fn step_row(&mut self, name: &'static str, title: &str, hint: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn setup_row(&mut self, name: &'static str, title: &str, hint: &str, cx: &mut Context<Self>) -> AnyElement {
         let step = self.setup.steps.get(name).cloned();
         let (busy, on) = (self.setup.busy.contains(name), step.as_ref().is_some_and(|s| s.on));
         let says = match &step {
@@ -325,15 +325,15 @@ impl Root {
     fn general(&mut self, cx: &mut Context<Self>) -> Div {
         let (name, context) = (crate::channel::name(), crate::channel::context());
         let terminal = vec![
-            self.step_row("current", &format!("Use {name} for docker"), &format!("Turned on, it goes to {name}, in every terminal window."), cx),
-            self.step_row("context", "Docker context", "It leaves the one you use now alone.", cx),
-            self.step_row("path", "Commands in the terminal", &format!("This adds {context} to its PATH, with one line in your shell's startup file."), cx),
+            self.setup_row("current", &format!("Use {name} for docker"), &format!("Turned on, it goes to {name}, in every terminal window."), cx),
+            self.setup_row("context", "Docker context", "It leaves the one you use now alone.", cx),
+            self.setup_row("path", "Commands in the terminal", &format!("This adds {context} to its PATH, with one line in your shell's startup file."), cx),
         ];
         let browser = vec![
-            self.step_row("domains", "Domains for containers", "This adds a file in /etc/resolver, and macOS asks for an administrator's password.", cx),
-            self.step_row("https", "Trusted HTTPS", "macOS asks for your password, and then trusts Firdock's certificate, for these names only.", cx),
+            self.setup_row("domains", "Domains for containers", "This adds a file in /etc/resolver, and macOS asks for an administrator's password.", cx),
+            self.setup_row("https", "Trusted HTTPS", "macOS asks for your password, and then trusts Firdock's certificate, for these names only.", cx),
         ];
-        let login = vec![self.step_row("login", "Start on login", "Turned on, it waits in the menu bar without opening a window.", cx)];
+        let login = vec![self.setup_row("login", "Start on login", "Turned on, it waits in the menu bar without opening a window.", cx)];
         let import = setting_row(
             "Copy from another engine",
             vec![Line::Says("Containers, images and volumes from OrbStack or Docker Desktop. Nothing changes there.".into())],

@@ -131,7 +131,7 @@ impl Root {
     }
 
     /// Who is on a network, those that run first. A stopped container keeps its place.
-    fn members(&self, network: &str) -> Vec<(Container, Place)> {
+    fn network_members(&self, network: &str) -> Vec<(Container, Place)> {
         let mut all: Vec<_> = self.containers.iter().filter_map(|c| Some((c.clone(), c.networks.iter().find(|p| p.network == network)?.clone()))).collect();
         all.sort_by_key(|(c, _)| !c.running());
         all
@@ -142,7 +142,7 @@ impl Root {
         if n.built_in() {
             return self.show_error(format!("{} belongs to Docker itself and can't be deleted.", n.name), cx);
         }
-        let members = self.members(&n.id);
+        let members = self.network_members(&n.id);
         let on: Vec<&str> = members.iter().filter(|(c, _)| c.running()).map(|(c, _)| c.label()).collect();
         if !on.is_empty() {
             return self.show_error(format!("{} is in use by {}. Stop or disconnect {} first.", n.name, some_of(&on), if on.len() == 1 { "it" } else { "them" }), cx);
@@ -176,7 +176,7 @@ impl Root {
 
     pub(super) fn network_face(&mut self, id: &str, group: &SharedString, cx: &mut Context<Self>) -> Option<rows::Face> {
         let n = self.networks.list.iter().flatten().find(|n| n.id == id)?.clone();
-        let users = self.members(id).iter().filter(|(c, _)| c.running()).count();
+        let users = self.network_members(id).iter().filter(|(c, _)| c.running()).count();
         let used = if users == 0 { "unused".to_string() } else { plural(users, "container") };
         let of_docker = n.built_in().then(|| "made by Docker".to_string());
         let sub = [Some(used), of_docker, n.subnets.first().map(|(s, _)| s.clone()), n.internal.then(|| "internal".into())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -228,7 +228,7 @@ impl Root {
     }
 
     pub(super) fn render_network(&mut self, n: Network, cx: &mut Context<Self>) -> AnyElement {
-        let members = self.members(&n.id);
+        let members = self.network_members(&n.id);
         // Only a network of one's own has names.
         if !n.built_in() {
             self.load_names(&members, cx);
