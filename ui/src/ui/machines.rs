@@ -3,10 +3,22 @@ use super::*;
 
 impl Root {
     pub(super) fn machine_call(&mut self, op: &'static str, name: String, cx: &mut Context<Self>) {
+        let key = format!("machine:{name}");
+        let doing = match op {
+            "start" => "Starting",
+            "stop" => "Stopping",
+            "delete" => "Deleting",
+            _ => "Restarting",
+        };
+        if self.busy.insert(key.clone(), doing).is_some() {
+            return;
+        }
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async move { data::agent(json!({"op": op, "name": name}), |_| {}) }).await;
             let list = cx.background_spawn(async { data::machines() }).await;
             let _ = this.update(cx, |t, cx| {
+                t.busy.remove(&key);
                 if let Some(l) = list {
                     t.machines = l;
                 }
@@ -65,101 +77,20 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_machines(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.machines.is_empty() && self.creating.is_none() {
-            return empty_state("monitor", "No machines yet", "A machine is a full Linux distro that shares your Mac folders.")
-                .child(div().mt_3().child(button("new-empty", "Create machine", true).on_click(cx.listener(|t, _, window, cx| {
-                    t.open_sheet(window, cx);
-                }))))
-                .into_any_element();
-        }
-        let mut list = div().id("machines").flex().flex_col().flex_1().gap(px(1.)).overflow_y_scroll().px_2().pb_2();
-        if let Some(step) = &self.creating {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .px_3()
-                    .h(px(48.))
-                    .text_sm()
-                    .text_color(muted())
-                    .child(icon("loading", 14.).text_color(accent()))
-                    .child(format!("{step}…")),
-            );
-        }
-        let shown: Vec<Machine> = self.machines.iter().filter(|m| self.matches(&m.name) || self.matches(&m.distro)).cloned().collect();
-        if shown.is_empty() && self.creating.is_none() {
-            return div().flex().flex_col().flex_1().min_h_0().child(self.search_box(cx)).child(no_matches()).into_any_element();
-        }
-        for m in shown {
-            let selected = self.selected_machine.as_deref() == Some(&m.name);
-            let group = SharedString::from(format!("m-{}", m.name));
-            let running = m.running();
-            let (n1, n2, n3) = (m.name.clone(), m.name.clone(), m.name.clone());
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("mach-{}", m.name)))
-                    .group(group.clone())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .pl(px(10.))
-                    .pr_1()
-                    .h(px(48.))
-                    .rounded_lg()
-                    .when(selected, |d| d.bg(white(0.06)))
-                    .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-                    .child(avatar(&m.distro, "monitor", data::distro_logo(&m.distro), Some(if running { green() } else { faint() }), 30.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().text_sm().text_color(text()).child(m.name.clone()))
-                            .child(div().truncate().text_xs().text_color(muted()).child(format!("{} {}{}", m.distro, m.release, if m.arch == "amd64" { " · x86" } else { "" }))),
-                    )
-                    .when(running, |d| {
-                        d.child(row_action(format!("sh-{}", m.name), "shell", "Open shell", &group).on_click(cx.listener(move |_, _, _, cx| {
-                            cx.stop_propagation();
-                            data::machine_shell(&n1);
-                        })))
-                    })
-                    .child(row_action(format!("mt-{}", m.name), if running { "stop" } else { "play" }, if running { "Stop" } else { "Start" }, &group).on_click(cx.listener(move |t, _, _, cx| {
-                        cx.stop_propagation();
-                        t.machine_call(if running { "stop" } else { "start" }, n2.clone(), cx);
-                    })))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        t.selected_machine = Some(n3.clone());
-                        cx.notify();
-                    })),
-            );
-        }
-        div().flex().flex_col().flex_1().min_h_0().child(self.search_box(cx)).child(list).into_any_element()
-    }
-
     pub(super) fn render_machine(&mut self, m: Machine, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let running = m.running();
-        let (n2, n3) = (m.name.clone(), m.name.clone());
+        let (n2, row) = (m.name.clone(), Row::Machine(m.name.clone()));
+        let busy = self.busy.get(&format!("machine:{}", m.name)).copied();
         let domain = format!("{}.firdock.local", m.name);
         let bar = top_bar()
             .child(pane_title(m.name.clone()))
-            .child(self.tab_button(Tab::Terminal, "Terminal", cx))
-            .child(self.tab_button(Tab::Files, "Files", cx))
-            .child(self.tab_button(Tab::Info, "Info", cx))
-            .child(div().w(px(6.)))
-            .child(icon_button("m-run", if running { "stop" } else { "play" }, 14., if running { "Stop machine" } else { "Start machine" }).on_click(cx.listener(move |t, _, _, cx| t.machine_call(if running { "stop" } else { "start" }, n2.clone(), cx))))
-            .child(icon_button("m-del", "delete", 14., "Delete machine").on_click(cx.listener(move |t, _, _, cx| {
-                t.confirm = Some(Confirm {
-                    title: format!("Delete {n3}?"),
-                    body: "This deletes the machine and everything in it. Files in your Mac folders stay.".into(),
-                    action: Action::DeleteMachine(n3.clone()),
-                });
-                cx.notify();
-            })));
+            .child(self.tab_bar(cx))
+            .child(div().flex_none().w(px(4.)))
+            .child(match busy {
+                Some(b) => div().id("m-busy").flex().flex_none().items_center().justify_center().size(px(26.)).child(icon("loading", 14.).text_color(accent())).tooltip(tip(format!("{b}…"))),
+                None => icon_button("m-run", if running { "stop" } else { "play" }, 14., tip_keys(if running { "Stop machine" } else { "Start machine" }, "⌘.")).on_click(cx.listener(move |t, _, _, cx| t.machine_call(if running { "stop" } else { "start" }, n2.clone(), cx))),
+            })
+            .child(icon_button("m-del", "delete", 14., tip_keys("Delete machine", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_delete(&row, cx))));
         let body = div()
             .id("m-info")
             .flex()
@@ -181,11 +112,11 @@ impl Root {
                     .child(info_row("Architecture", if m.arch == "amd64" { "x86 through Rosetta".into() } else { "Apple Silicon".into() }))
                     .child(info_row("Address", m.ip.clone())),
             )
-            .child(section_label("Domain"))
+            .child(section_label("Address"))
             .child(info_card().child(self.copy_row("m-dom".into(), domain, cx)));
         let content = match self.tab {
             Tab::Terminal => self.render_terminal(format!("machine:{}", m.name), data::machine_shell_argv(&m.name), running, window, cx),
-            Tab::Files => self.render_files(Target { kind: "machine", name: m.name.clone() }, running, cx),
+            Tab::Files => self.render_files(Target { kind: "machine", name: m.name.clone() }, running, window, cx),
             _ => body.into_any_element(),
         };
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(content).into_any_element()
@@ -207,6 +138,11 @@ impl Root {
             chips = chips.child(
                 div()
                     .id(SharedString::from(format!("d-{d}")))
+                    .focusable()
+                    .tab_stop(true)
+                    .border_1()
+                    .border_color(white(0.))
+                    .focus_visible(ring)
                     .px_2()
                     .h(px(26.))
                     .flex()
@@ -243,24 +179,31 @@ impl Root {
                         .child(chips)
                         .child(section_label("Name"))
                         .child(field(&self.name_input, wrong, window, cx).on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
-                            if e.keystroke.key == "escape" {
-                                t.sheet = None;
-                            } else if e.keystroke.key == "enter" && can_create {
+                            if e.keystroke.key == "enter" && can_create {
+                                cx.stop_propagation();
                                 t.create_machine(cx);
                             }
-                            cx.notify();
                         })))
                         .child(
                             div()
                                 .id("x86")
+                                .focusable()
+                                .tab_stop(true)
                                 .mt_3()
+                                .ml(px(-4.))
+                                .px(px(4.))
+                                .py(px(3.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(white(0.))
+                                .focus_visible(ring)
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .text_sm()
                                 .text_color(if x86 { text() } else { muted() })
-                                .child(icon("check", 13.).text_color(if x86 { accent() } else { faint() }))
-                                .child("Intel (x86) through Rosetta")
+                                .child(check_box(x86))
+                                .child("For Intel programs (x86, through Rosetta)")
                                 .on_click(cx.listener(|t, _, _, cx| {
                                     if let Some(s) = t.sheet.as_mut() {
                                         s.x86 = !s.x86;

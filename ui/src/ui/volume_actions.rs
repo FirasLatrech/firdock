@@ -59,8 +59,12 @@ impl Root {
             Item::new("Clone…").icon("copy").on_click(cx.listener(move |t, _, window, cx| t.open_new_volume(From::Volume(clone.clone()), window, cx))),
             Item::new("Copy its name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name_too.clone(), cx))),
             Item::separator(),
-            Item::new("Delete…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_delete_volumes(vec![delete.clone()], cx))),
+            Item::new("Delete…").icon("delete").danger().keys_of(commands::Delete).on_click(cx.listener(move |t, _, _, cx| t.ask_delete_volumes(vec![delete.clone()], cx))),
         ]
+    }
+
+    pub(super) fn open_empty_volume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_volume(From::Nothing, window, cx);
     }
 
     fn open_new_volume(&mut self, from: From, window: &mut Window, cx: &mut Context<Self>) {
@@ -95,7 +99,7 @@ impl Root {
         }
         let from = s.from.clone();
         self.actions.new_volume = None;
-        self.section = Section::Volumes;
+        self.open_section(Section::Volumes, cx);
         let about = About::Volume(name.clone());
         let work = self.actions.work.clone();
         match from {
@@ -109,7 +113,7 @@ impl Root {
                             t.actions.expected = Some(About::Volume(name));
                             t.show_expected(cx);
                         }
-                        Err(p) => t.show_error(format!("{}. {}", p.title, p.hint), cx),
+                        Err(p) => t.show_problem(p, cx),
                     });
                 })
                 .detach();
@@ -156,13 +160,10 @@ impl Root {
         Some(
             sheet(400., &title, body, foot, window)
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => t.actions.new_volume = None,
-                        "enter" => t.submit_new_volume(cx),
-                        _ => return,
+                    if e.keystroke.key == "enter" {
+                        t.submit_new_volume(cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
                 }))
                 .into_any_element(),
         )
@@ -185,7 +186,8 @@ impl Root {
         let users: Vec<(String, Vec<String>)> = names.iter().map(|n| (n.clone(), self.volume_users(n))).filter(|(_, u)| !u.is_empty()).collect();
         if let Some((name, by)) = users.first() {
             let short = if data::is_anonymous(name) { "This volume".to_string() } else { name.clone() };
-            return self.show_error(format!("{short} is used by {}. Delete {} first.", by.join(", "), if by.len() == 1 { "that container" } else { "those containers" }), cx);
+            let hint = format!("Delete {} first.", if by.len() == 1 { "that container" } else { "those containers" });
+            return self.show_problem(crate::work::Problem::new(format!("{short} is used by {}", by.join(", ")), hint), cx);
         }
         let size: u64 = self.volumes.iter().filter(|v| names.contains(&v.name)).filter_map(|v| v.size).sum();
         let title = match &names[..] {

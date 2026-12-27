@@ -6,13 +6,17 @@ mod data;
 mod docker;
 #[cfg(feature = "drive")]
 mod drive;
+mod explain;
 mod input;
 mod inspect;
 mod keys;
+mod lines;
 mod logos;
 mod logs;
 mod mac;
+mod memory;
 mod menu;
+mod pane;
 mod pull;
 mod recreate;
 mod run;
@@ -43,9 +47,9 @@ macro_rules! icons {
 }
 
 icons!(
-    "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "close", "copy", "delete", "drive", "filter", "folder",
-    "globe", "layers", "loading", "logo", "monitor", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x",
-    "clean", "download", "more", "pause", "upload"
+    "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "chevron_up", "clean", "close", "copy", "delete", "download",
+    "drive", "filter", "folder", "globe", "layers", "loading", "logo", "monitor", "more", "note", "pause", "play", "plug", "plus", "refresh",
+    "search", "settings", "shell", "stop", "upload", "x"
 );
 
 impl AssetSource for Assets {
@@ -64,13 +68,15 @@ pub fn open_window(cx: &mut App) {
         cx.activate(true);
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1080.), px(680.)), cx);
+    let least = size(px(760.), px(460.));
+    let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+    let bounds = memory::Memory::load().window(least, &screens).unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1080.), px(680.)), cx)));
     let _ = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions { title: Some(channel::name().into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
             window_background: WindowBackgroundAppearance::Blurred,
-            window_min_size: Some(size(px(760.), px(460.))),
+            window_min_size: Some(least),
             show: !cfg!(feature = "drive"),
             focus: !cfg!(feature = "drive"),
             ..Default::default()

@@ -66,8 +66,7 @@ fn listed(words: &[String]) -> String {
 
 impl Root {
     pub(super) fn open_clean_up(&mut self, cx: &mut Context<Self>) {
-        self.section = Section::CleanUp;
-        cx.notify();
+        self.open_section(Section::CleanUp, cx);
     }
 
     /// Asks Docker what there is. `fresh` forgets what was picked, and picks what can safely go.
@@ -111,7 +110,7 @@ impl Root {
         c.usage.iter().flat_map(|u| u.items.iter().filter(|i| c.picked.contains(&(i.kind, i.id.clone())) && u.free(i, &c.picked))).cloned().collect()
     }
 
-    fn pick(&mut self, kind: Kind, ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
+    fn mark(&mut self, kind: Kind, ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
         for id in ids {
             if on {
                 self.actions.clean.picked.insert((kind, id));
@@ -191,10 +190,10 @@ impl Root {
         let c = &self.actions.clean;
         let Some(u) = c.usage.as_ref() else {
             let body = match &c.error {
-                Some(e) => empty_state("alert", "Couldn't measure", e).child(div().mt_3().child(button("clean-retry", "Try again", true).cursor_pointer().on_click(cx.listener(|t, _, _, cx| t.measure(true, cx))))),
-                None => empty_state("clean", "Measuring…", "Docker is adding up what everything takes."),
+                Some(e) => self.trouble("Couldn't measure what takes space", &explain(e).short, Some(e.clone()), |t, cx| t.measure(true, cx), cx),
+                None => empty_state("clean", "Measuring…", "Docker is adding up what everything takes.").into_any_element(),
             };
-            return page(body.into_any_element(), None);
+            return page(body, None);
         };
 
         let mut column = div().flex().flex_col().w_full().max_w(px(720.)).pb_2();
@@ -281,9 +280,9 @@ impl Root {
             .px_3()
             .py(px(10.))
             .when(!first, |d| d.border_t_1().border_color(white(0.06)))
-            .child(div().id(SharedString::from(format!("all-{kind:?}"))).p_1().when(blocked, |d| d.opacity(0.35)).when(!blocked, |d| d.cursor_pointer()).child(check_box(state)).on_click(cx.listener(move |t, _, _, cx| {
+            .child(div().id(SharedString::from(format!("all-{kind:?}"))).p_1().when(blocked, |d| d.opacity(0.35)).when(!blocked, |d| d.cursor_pointer()).child(tick_box(state)).on_click(cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
-                t.pick(kind, ids.clone(), state != Some(true), cx)
+                t.mark(kind, ids.clone(), state != Some(true), cx)
             })))
             .child(
                 div()
@@ -323,12 +322,12 @@ impl Root {
             .h(px(40.))
             .when(free, |d| d.cursor_pointer().hover(|s| s.bg(white(0.025))))
             .when(!free, |d| d.opacity(0.6))
-            .child(check_box(Some(on)))
+            .child(tick_box(Some(on)))
             .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_sm().text_color(text()).child(i.name.clone())).when(!detail.is_empty(), |d| d.child(div().truncate().text_xs().text_color(muted()).child(detail))))
             .child(div().flex_none().text_xs().text_color(muted()).child(data::fmt_bytes(i.size)))
             .on_click(cx.listener(move |t, _, _, cx| {
                 if free {
-                    t.pick(kind, vec![id.clone()], !on, cx);
+                    t.mark(kind, vec![id.clone()], !on, cx);
                 }
             }))
             .into_any_element()

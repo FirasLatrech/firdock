@@ -60,7 +60,7 @@ impl Root {
             Item::new("Export as a tar…").icon("upload").on_click(cx.listener(move |t, _, _, cx| t.export_images(vec![export.clone()], cx))),
             Item::new("Copy its name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(copy.clone(), cx))),
             Item::separator(),
-            Item::new("Delete…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_delete_images(vec![delete.clone()], cx))),
+            Item::new("Delete…").icon("delete").danger().keys_of(commands::Delete).on_click(cx.listener(move |t, _, _, cx| t.ask_delete_images(vec![delete.clone()], cx))),
         ]
     }
 
@@ -95,7 +95,9 @@ impl Root {
         let some: Vec<Image> = self.images.iter().filter(|i| ids.contains(&i.id)).cloned().collect();
         let used: Vec<String> = self.containers.iter().filter(|c| ids.contains(&c.image_id)).map(|c| c.name.clone()).collect();
         if !used.is_empty() {
-            return self.show_error(format!("{} is still needed by {}. Delete {} first.", if some.len() == 1 { some[0].name.clone() } else { "One of them".into() }, used.join(", "), if used.len() == 1 { "that container" } else { "those containers" }), cx);
+            let which = if some.len() == 1 { some[0].name.clone() } else { "One of them".into() };
+            let hint = format!("Delete {} first.", if used.len() == 1 { "that container" } else { "those containers" });
+            return self.show_problem(crate::work::Problem::new(format!("{which} is still needed by {}", used.join(", ")), hint), cx);
         }
         let tags: Vec<String> = some.iter().flat_map(|i| if i.untagged() { vec![i.name.clone()] } else { i.tags.clone() }).collect();
         let (title, words) = match &some[..] {
@@ -111,10 +113,9 @@ impl Root {
                     t.selected_image = None;
                 }
                 cx.spawn(async move |this, cx| {
-                    let name = i.name.clone();
                     let gone = cx.background_spawn(async move { crate::cleanup::delete_image(&i.id, &i.tags) }).await;
                     if let Err(e) = gone {
-                        let _ = this.update(cx, |t, cx| t.show_error(format!("Couldn't delete {name}. {}", crate::work::sentence(&e.to_string())), cx));
+                        let _ = this.update(cx, |t, cx| t.show_error(e.to_string(), cx));
                     }
                 })
                 .detach();
@@ -123,9 +124,12 @@ impl Root {
         self.ask(Ask { title, words: words.into(), lists, extra: None, go: "Delete".into(), go_extra: None, act }, cx);
     }
 
-    /// Takes one name off an image that has others.
-    pub(super) fn remove_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
-        self.docker_call("DELETE", format!("/images/{}", crate::docker::enc(tag)), cx);
+    /// One of an image's names. Any but the last can be taken off without deleting the image.
+    pub(super) fn tag_row(&self, n: usize, tag: &str, others: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let (off, row) = (tag.to_string(), self.copy_row(format!("tag-{n}"), tag.to_string(), cx));
+        div().flex().items_center().child(div().flex_1().min_w_0().child(row)).when(others, |d| {
+            d.child(icon_button(format!("untag-{n}"), "x", 11., "Take this name off").mr_1().on_click(cx.listener(move |t, _, _, cx| t.docker_call("DELETE", format!("/images/{}", crate::docker::enc(&off)), cx))))
+        })
     }
 
     fn load_image_page(&mut self, id: &str, cx: &mut Context<Self>) {

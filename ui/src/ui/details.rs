@@ -2,7 +2,7 @@
 //! with a container than starting and stopping it.
 use super::kit::*;
 use super::*;
-use crate::inspect::{self, Kind, Row, Section as Group};
+use crate::inspect::{self, Kind, Row as Fact, Section as Group};
 use crate::menu::Item;
 use crate::work::State;
 use serde_json::Value;
@@ -136,7 +136,7 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_info(&mut self, c: &Container, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_info(&mut self, c: &Container, cx: &mut Context<Self>) -> AnyElement {
         self.sync_details(c, cx);
         let Some(d) = self.actions.details.as_ref() else { return div().into_any_element() };
         let raw = d.raw;
@@ -183,10 +183,13 @@ impl Root {
                 }
             }));
         let body = match (&d.inspect, &d.error) {
-            (None, Some(e)) => empty_state("alert", "Couldn't read its details", e).into_any_element(),
+            (None, Some(e)) => {
+                let e = e.clone();
+                self.trouble("Couldn't read its details", &explain(&e).short, Some(e), |t, cx| t.load_details(cx), cx)
+            }
             (None, None) => div().flex_1().into_any_element(),
             (Some(_), _) if raw => self.render_json(&words, cx),
-            (Some(_), _) => self.render_sections(c, &words, window, cx),
+            (Some(_), _) => self.render_sections(c, &words, cx),
         };
         div().flex().flex_col().flex_1().min_h_0().child(toolbar).child(body).into_any_element()
     }
@@ -224,7 +227,7 @@ impl Root {
         .into_any_element()
     }
 
-    fn render_sections(&mut self, c: &Container, words: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sections(&mut self, c: &Container, words: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.actions.details.as_ref() else { return div().into_any_element() };
         let (sections, secrets) = (inspect::search(&d.sections, words), d.secrets);
         let logo = self.logos.get(&c.image).copied().flatten();
@@ -245,7 +248,7 @@ impl Root {
         if sections.is_empty() {
             return body.child(no_matches()).into_any_element();
         }
-        let narrow = window.viewport_size().width < px(900.);
+        let narrow = self.page_width < 420.;
         for (n, s) in sections.iter().enumerate() {
             let hidden = s.rows.iter().any(|r| r.kind == Kind::Secret);
             let head = div().flex().items_center().justify_between().child(section_label(s.title)).when(hidden, |h| {
@@ -265,7 +268,7 @@ impl Root {
         body.into_any_element()
     }
 
-    fn detail_row(&self, id: usize, r: &Row, line: bool, secrets: bool, narrow: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn detail_row(&self, id: usize, r: &Fact, line: bool, secrets: bool, narrow: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let group = SharedString::from(format!("detail-{id}"));
         if r.kind == Kind::Note {
             return div().id(("detail", id)).px_3().pb_2().text_xs().text_color(muted()).child(r.value.clone());
@@ -282,11 +285,9 @@ impl Root {
         let go = match r.kind.clone() {
             Kind::Link(url) => Some(icon_button(format!("go-{id}"), "globe", 13., "Open in browser").on_click(move |_, _, _| crate::mac::open(&url))),
             Kind::Folder(path) => Some(icon_button(format!("go-{id}"), "folder", 13., "Show in Finder").on_click(move |_, _, _| crate::mac::reveal(std::path::Path::new(&path)))),
-            Kind::Volume(name) => Some(icon_button(format!("go-{id}"), "drive", 13., "Go to the volume").on_click(cx.listener(move |t, _, _, cx| {
-                t.section = Section::Volumes;
-                t.selected_volume = Some(name.clone());
+            Kind::Volume(name) => Some(icon_button(format!("go-{id}"), "drive", 13., "Go to the volume").on_click(cx.listener(move |t, _, window, cx| {
                 t.tab = Tab::Files;
-                cx.notify();
+                t.go_to(Section::Volumes, &Row::Volume(name.clone()), window, cx);
             }))),
             _ => None,
         };
@@ -330,31 +331,12 @@ impl Root {
         self.actions.work.read(cx).doing(&About::Container(id.to_string())).map(|j| j.id)
     }
 
-    /// Stops a container, and notices when it doesn't.
-    pub(super) fn stop_container(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.actions.stopping.contains_key(id) {
-            return;
-        }
+    /// Notes that a container was asked to stop, and says so on its page if that hangs.
+    pub(super) fn watch_stopping(&mut self, id: &str, cx: &mut Context<Self>) {
         self.actions.stopping.insert(id.to_string(), std::time::Instant::now());
-        cx.notify();
-        let (ask, id) = (id.to_string(), id.to_string());
         cx.spawn(async move |this, cx| {
-            let stopped = cx.background_spawn(async move { crate::docker::call("POST", &format!("/containers/{ask}/stop"), None) });
-            let hangs = cx.background_executor().timer(HANGS);
-            let answer = match select(stopped, hangs).await {
-                Either::Left((answer, _)) => answer,
-                Either::Right((_, stopped)) => {
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                    stopped.await
-                }
-            };
-            let _ = this.update(cx, |t, cx| {
-                t.actions.stopping.remove(&id);
-                if let Err(e) = answer {
-                    t.show_error(crate::work::sentence(&e.to_string()), cx);
-                }
-                cx.notify();
-            });
+            cx.background_executor().timer(HANGS).await;
+            let _ = this.update(cx, |t, cx| if !t.actions.stopping.is_empty() { cx.notify() });
         })
         .detach();
     }
@@ -403,19 +385,23 @@ impl Root {
             let path = format!("/containers/{}/{order}", c.id);
             cx.listener(move |t, _, _, cx| t.docker_call("POST", path.clone(), cx))
         };
+        let run = |verb: &'static str| {
+            let id = c.id.clone();
+            cx.listener(move |t, _, _, cx| t.run_container(&id, verb, cx))
+        };
         let i = || c.id.clone();
-        let (stop, rename, update, copy, delete) = (i(), i(), i(), i(), i());
+        let (rename, update, copy, delete) = (i(), i(), i(), i());
         let mut items = Vec::new();
         if running {
-            items.push(Item::new("Stop").icon("stop").on_click(cx.listener(move |t, _, _, cx| t.stop_container(&stop, cx))));
-            items.push(Item::new("Restart").icon("refresh").on_click(post("restart")));
+            items.push(Item::new("Stop").icon("stop").keys_of(commands::StartStop).on_click(run("stop")));
+            items.push(Item::new("Restart").icon("refresh").keys_of(commands::Restart).on_click(run("restart")));
             items.push(Item::new("Pause").icon("pause").on_click(post("pause")));
             items.push(Item::new("Kill").icon("x").on_click(post("kill")));
         } else if paused {
             items.push(Item::new("Go on").icon("play").on_click(post("unpause")));
             items.push(Item::new("Kill").icon("x").on_click(post("kill")));
         } else {
-            items.push(Item::new("Start").icon("play").on_click(post("start")));
+            items.push(Item::new("Start").icon("play").keys_of(commands::StartStop).on_click(run("start")));
         }
         items.push(Item::separator());
         if running && image_kind(&c.image) != "drive" {
@@ -426,11 +412,14 @@ impl Root {
             items.push(Item::new(format!("Open {domain}")).icon("globe").on_click(move |_, _, _| crate::mac::open(&format!("https://{domain}"))));
         }
         items.push(Item::new("Copy as docker run").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy_docker_run(&copy, cx))));
+        for (label, value) in [("Copy its name", c.name.clone()), ("Copy its ID", c.id.chars().take(12).collect())] {
+            items.push(Item::new(label).icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(value.clone(), cx))));
+        }
         items.push(Item::separator());
         items.push(Item::new("Rename…").icon("note").on_click(cx.listener(move |t, _, window, cx| t.open_rename(&rename, window, cx))));
         items.push(Item::new("Update to the newest image…").icon("download").on_click(cx.listener(move |t, _, _, cx| t.ask_update(&update, cx))));
         items.push(Item::separator());
-        items.push(Item::new("Delete…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_delete_containers(vec![delete.clone()], cx))));
+        items.push(Item::new("Delete…").icon("delete").danger().keys_of(commands::Delete).on_click(cx.listener(move |t, _, _, cx| t.ask_delete_containers(vec![delete.clone()], cx))));
         items
     }
 
@@ -457,8 +446,13 @@ impl Root {
             if self.selected.as_ref() == Some(&c.id) {
                 self.selected = None;
             }
-            let (id, name, running) = (c.id.clone(), c.name.clone(), c.running());
+            let (id, running) = (c.id.clone(), c.running());
+            self.busy.insert(id.clone(), "Deleting");
+            if running {
+                self.watch_stopping(&id, cx);
+            }
             cx.spawn(async move |this, cx| {
+                let done = id.clone();
                 // Asked to stop first: a database that's just killed has to repair itself later.
                 let gone = cx.background_spawn(async move {
                     if running {
@@ -466,13 +460,17 @@ impl Root {
                     }
                     crate::docker::call("DELETE", &format!("/containers/{id}?force=1"), None)
                 });
-                match gone.await {
-                    // Those started with --rm are gone once they've stopped.
-                    Ok(_) | Err(crate::docker::Fault::Refused { status: 404 | 409, .. }) => {}
-                    Err(e) => {
-                        let _ = this.update(cx, |t, cx| t.show_error(format!("Couldn't delete {name}. {}", crate::work::sentence(&e.to_string())), cx));
+                let gone = gone.await;
+                let _ = this.update(cx, |t, cx| {
+                    t.busy.remove(&done);
+                    t.actions.stopping.remove(&done);
+                    match gone {
+                        // Those started with --rm are gone once they've stopped.
+                        Ok(_) | Err(crate::docker::Fault::Refused { status: 404 | 409, .. }) => {}
+                        Err(e) => t.show_error(e.to_string(), cx),
                     }
-                }
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -604,13 +602,10 @@ impl Root {
         Some(
             sheet(400., &format!("Rename {}", r.old), body, foot, window)
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => t.actions.rename = None,
-                        "enter" => t.submit_rename(cx),
-                        _ => return,
+                    if e.keystroke.key == "enter" {
+                        t.submit_rename(cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
                 }))
                 .into_any_element(),
         )

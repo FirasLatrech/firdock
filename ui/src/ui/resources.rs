@@ -18,10 +18,10 @@ impl Root {
                 return;
             };
             let Some(ids) = ids else { return };
-            let mem = cx.background_spawn(async move { data::container_memory(&ids) }).await;
+            let (mem, vm) = cx.background_spawn(async move { (data::container_memory(&ids), data::overview().and_then(|o| data::footprint(o.vm_pid?))) }).await;
             let open = this.update(cx, |t, cx| {
                 if t.resources && t.resources_gen == generation {
-                    t.container_mem = mem;
+                    (t.container_mem, t.vm_memory) = (mem, vm);
                     t.container_mem.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
                     cx.notify();
                 }
@@ -35,11 +35,11 @@ impl Root {
     }
 
     /// The memory popover: the VM's total, split into each container and the engine underneath them.
-    pub(super) fn render_resources(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_resources(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.resources || self.engine != Engine::Running {
             return None;
         }
-        let total = self.memory;
+        let total = self.vm_memory;
         let used: u64 = self.container_mem.iter().map(|(_, b)| *b).sum();
         let rest = total.map(|t| t.saturating_sub(used));
         let top = self.container_mem.iter().map(|(_, b)| *b).chain(rest).max().unwrap_or(1).max(1);
@@ -65,7 +65,7 @@ impl Root {
         };
         let mut body = div().flex().flex_col().gap(px(10.));
         if self.container_mem.is_empty() && self.containers.iter().any(|c| c.running()) {
-            body = body.child(div().text_xs().text_color(faint()).child("Measuring…"));
+            body = body.child(div().text_xs().text_color(muted()).child("Measuring…"));
         }
         for (name, bytes) in &self.container_mem {
             body = body.child(row(name.clone(), *bytes, false));
@@ -83,6 +83,9 @@ impl Root {
             .left(px(10.))
             .bottom(px(46.))
             .w(px(288.))
+            // Many containers scroll within the window.
+            .max_h(window.viewport_size().height - px(70.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -98,12 +101,11 @@ impl Root {
                     .flex()
                     .items_end()
                     .justify_between()
-                    .child(div().flex().flex_col().child(div().text_xs().text_color(muted()).child("Memory used")).child(div().text_size(px(22.)).text_color(text()).child(total.map(data::fmt_bytes).unwrap_or("…".into()))))
-                    .child(div().pb(px(3.)).text_xs().text_color(faint()).child(format!("{} running", self.containers.iter().filter(|c| c.running()).count()))),
+                    .child(div().flex().flex_col().child(div().text_xs().text_color(muted()).child("Memory used")).child(div().text_size(px(22.)).text_color(text()).child(total.map(data::fmt_bytes).unwrap_or(if self.asleep { "None" } else { "…" }.into())))),
             )
             .child(div().h(px(1.)).w_full().bg(white(0.06)))
             .child(body)
-            .child(div().text_size(px(10.5)).text_color(faint()).child("Taken from your Mac while Firdock runs. It goes back after 10 idle minutes."));
+            .child(div().text_xs().text_color(muted()).child("Your Mac gets it back 90 seconds after the last container has stopped."));
         // Absolute children are placed against their direct parent, so the wrapper must cover the window.
         Some(div().absolute().inset_0().child(backdrop).child(popover).into_any_element())
     }

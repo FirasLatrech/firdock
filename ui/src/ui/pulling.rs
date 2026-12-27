@@ -56,10 +56,8 @@ impl Root {
             Some(j) => j.id,
             None => w.start(about, format!("Pulling {}", image.name()), cx, move |report| pull::run(&image, platform, report)),
         });
-        self.section = Section::Images;
-        self.selected_image = None;
-        self.actions.pull = Some(id);
-        cx.notify();
+        self.open_section(Section::Images, cx);
+        self.pick(&Row::Pull(id.to_string()), cx);
     }
 
     /// Pulls once more what's in the detail pane, for another processor if one is given.
@@ -100,83 +98,52 @@ impl Root {
         Some(
             sheet(440., "Pull an image", body, foot, window)
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => t.actions.pull_sheet = None,
-                        "enter" => t.submit_pull(cx),
-                        _ => return,
+                    if e.keystroke.key == "enter" {
+                        t.submit_pull(cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
                 }))
                 .into_any_element(),
         )
     }
 
     /// Pulls that run or have failed, for the top of the list of images.
-    pub(super) fn pull_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let pulls: Vec<(u64, String, State, String, Option<f32>)> = self
-            .actions
-            .work
-            .read(cx)
-            .jobs
-            .iter()
-            .filter(|j| !matches!(j.state, State::Done(_) | State::Canceled))
-            .filter_map(|j| match &j.about {
-                About::Pull { image, .. } if self.matches(image) => Some((j.id, image.clone(), j.state.clone(), j.progress.note.clone(), j.progress.fraction)),
-                _ => None,
-            })
-            .collect();
-        pulls.into_iter().map(|(id, image, state, note, fraction)| self.pull_row(id, image, state, note, fraction, cx)).collect()
+    pub(super) fn pulls(&self, cx: &App) -> Vec<Row> {
+        let shown = |j: &&Job| !matches!(j.state, State::Done(_) | State::Canceled) && matches!(&j.about, About::Pull { image, .. } if self.matches(image));
+        self.actions.work.read(cx).jobs.iter().filter(shown).map(|j| Row::Pull(j.id.to_string())).collect()
     }
 
-    fn pull_row(&self, id: u64, image: String, state: State, note: String, fraction: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.selected_image.is_none() && self.actions.pull == Some(id);
-        let running = state == State::Running;
-        let group = SharedString::from(format!("pull-{id}"));
-        let (repo, tag) = repo_tag(&image);
-        // How much of it is here is said by the bar already. The speed isn't.
-        let short = note.split(" · ").nth(1).unwrap_or(&note).to_string();
-        let sub = if running { [tag, short].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ") } else { "Not pulled".to_string() };
-        let logo = data::image_logo(&image, true).flatten();
-        div()
-            .id(("pull", id))
-            .group(group.clone())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .pl(px(10.))
-            .pr_1()
-            .h(px(54.))
-            .rounded_lg()
-            .cursor_pointer()
-            .when(selected, |d| d.bg(white(0.06)))
-            .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-            .child(avatar(&image_base(&image), image_kind(&image), logo, None, 30.).when(running, |d| d.opacity(0.6)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().text_sm().text_color(text()).child(repo))
-                    .child(div().truncate().text_xs().text_color(if running { muted() } else { red() }).child(sub))
-                    .when(running, |d| d.child(div().mt(px(3.)).child(bar(fraction, accent(), 2.)))),
-            )
-            .child(row_action(format!("pull-x-{id}"), "x", if running { "Cancel" } else { "Take off the list" }, &group).on_click(cx.listener(move |t, _, _, cx| {
+    pub(super) fn pull_face(&self, id: &str, group: &SharedString, cx: &mut Context<Self>) -> Option<rows::Face> {
+        let id: u64 = id.parse().ok()?;
+        let Job { about: About::Pull { image, .. }, state, progress, .. } = self.actions.work.read(cx).job(id)? else { return None };
+        let running = *state == State::Running;
+        let (repo, tag) = repo_tag(image);
+        // How much of it is here is said on its page. The list has room for how far it is, and how fast.
+        let speed = progress.note.split(" · ").nth(1).unwrap_or(if progress.fraction.is_some() { "" } else { &progress.note });
+        let far = progress.fraction.map(|f| format!("{:.0}%", f * 100.)).unwrap_or_default();
+        let sub = if running { [tag.as_str(), &far, speed].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ") } else { "Not pulled".to_string() };
+        let badge = avatar(&image_base(image), image_kind(image), data::image_logo(image, true).flatten(), None, 30.).when(running, |d| d.opacity(0.55)).into_any_element();
+        let cancel = row_action(format!("pull-x-{id}"), "x", if running { "Cancel" } else { "Take off the list" }, group).on_click(cx.listener(move |t, _, _, cx| {
+            cx.stop_propagation();
+            t.actions.work.clone().update(cx, |w, cx| if running { w.cancel(id, cx) } else { w.forget(id, cx) });
+        }));
+        Some(rows::Face { badge, title: repo, sub, tint: Some(if running { accent() } else { red() }), actions: vec![cancel.into_any_element()] })
+    }
+
+    /// What starts a container from an image, in its row.
+    pub(super) fn run_action(&self, i: &Image, group: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let name = i.name.clone();
+        row_action(format!("run-{}", i.id), "play", "Run", group)
+            .when(i.untagged(), |d| d.hidden())
+            .on_click(cx.listener(move |t, _, window, cx| {
                 cx.stop_propagation();
-                t.actions.work.clone().update(cx, |w, cx| if running { w.cancel(id, cx) } else { w.forget(id, cx) });
-            })))
-            .on_click(cx.listener(move |t, _, _, cx| {
-                t.selected_image = None;
-                t.actions.pull = Some(id);
-                cx.notify();
+                t.open_run(&name, window, cx);
             }))
             .into_any_element()
     }
 
     /// The pull in the detail pane, while no image is selected.
-    pub(super) fn render_pull(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_pulling(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.actions.pull?;
         let work = self.actions.work.read(cx);
         let Job { about: About::Pull { image, platform }, state, progress, .. } = work.job(id)? else { return None };
@@ -241,9 +208,10 @@ impl Root {
             }
         }
         if !progress.parts.is_empty() {
+            let narrow = self.page_width < ROOMY;
             let mut card = info_card();
             for (i, part) in progress.parts.iter().enumerate() {
-                card = card.child(layer_row(i, part));
+                card = card.child(layer_row(i, part, narrow));
             }
             body = body.child(div().child(section_label("Layers").mt_1()).child(card));
         }
@@ -252,7 +220,7 @@ impl Root {
 }
 
 /// One layer: whether it's here, its short name, and how much of it.
-fn layer_row(i: usize, part: &Part) -> Stateful<Div> {
+fn layer_row(i: usize, part: &Part, narrow: bool) -> Stateful<Div> {
     let size = match (part.stage, part.total) {
         (_, 0) => String::new(),
         (Stage::Working, total) if part.done < total => format!("{} of {}", data::fmt_bytes(part.done), data::fmt_bytes(total)),
@@ -274,7 +242,7 @@ fn layer_row(i: usize, part: &Part) -> Stateful<Div> {
         .text_xs()
         .when(i > 0, |d| d.border_t_1().border_color(white(0.04)))
         .child(stage_icon(part.stage))
-        .child(div().flex_none().w(px(86.)).font_family(MONO).text_size(px(11.)).text_color(muted()).child(part.name.clone()))
+        .when(!narrow, |d| d.child(div().flex_none().w(px(86.)).font_family(MONO).text_size(px(11.)).text_color(muted()).child(part.name.clone())))
         .child(div().flex_1().min_w(px(20.)).child(bar(fraction, if part.stage == Stage::Done { green() } else { accent() }, 3.)))
         .child(div().flex_none().w(px(76.)).text_color(muted()).child(part.text.clone()))
         .child(div().flex_none().w(px(104.)).text_right().text_color(muted()).child(size))

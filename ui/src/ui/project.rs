@@ -1,16 +1,9 @@
 //! The page of a Compose project: its services, its logs as one, and bringing it up and down.
 use super::kit::*;
-use super::merged_logs::{service_color, MergedLogs, Wanted};
 use super::*;
 use crate::compose::{self, Act, Origin};
-use crate::menu::{self, Item};
+use crate::menu::Item;
 use crate::work::{Problem, State};
-
-/// What the page of one project remembers.
-pub(super) struct ProjectPage {
-    name: String,
-    logs: Entity<MergedLogs>,
-}
 
 /// Projects without containers that can be brought up again: taken down here, or opened from a file.
 #[derive(Default)]
@@ -63,17 +56,17 @@ impl Root {
 
     /// Remembered projects that have no containers now, by name.
     pub(super) fn projects_down(&self) -> Vec<String> {
-        self.actions.known.0.iter().map(|o| o.name.clone()).filter(|n| self.matches(n) && !self.containers.iter().any(|c| c.project.as_ref() == Some(n))).collect()
+        self.actions.known.0.iter().map(|o| o.name.clone()).filter(|n| !self.containers.iter().any(|c| c.project.as_ref() == Some(n))).collect()
+    }
+
+    /// Whether there's anything to show of a project: containers, or a file to make them from.
+    pub(super) fn has_project(&self, name: &str) -> bool {
+        self.origin_of(name).is_some() || self.containers.iter().any(|c| c.project.as_deref() == Some(name))
     }
 
     pub(super) fn open_project(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.section = Section::Containers;
-        self.selected = None;
-        self.actions.project = Some(name.to_string());
-        if !matches!(self.tab, Tab::Logs | Tab::Info) {
-            self.tab = Tab::Logs;
-        }
-        cx.notify();
+        self.open_section(Section::Containers, cx);
+        self.pick(&Row::Project(name.to_string()), cx);
     }
 
     /// Asks for a Compose file and shows its project.
@@ -93,10 +86,10 @@ impl Root {
                 Ok(origin) => {
                     let name = origin.name.clone();
                     t.actions.known.remember(origin);
-                    t.tab = Tab::Info;
                     t.open_project(&name, cx);
+                    t.tab = Tab::Info;
                 }
-                Err(p) => t.show_error(format!("{}. {}", p.title, p.hint), cx),
+                Err(p) => t.show_problem(p, cx),
             });
         })
         .detach();
@@ -147,6 +140,12 @@ impl Root {
 
     pub(super) fn ask_down(&mut self, name: &str, cx: &mut Context<Self>) {
         let members = self.members(name);
+        if members.is_empty() {
+            // There's nothing left to take down but its place in the list.
+            self.actions.known.forget(name);
+            self.selected_project = None;
+            return cx.notify();
+        }
         let volumes: Vec<&Volume> = self.volumes.iter().filter(|v| v.project.as_deref() == Some(name)).collect();
         let list: Vec<String> = volumes.iter().map(|v| match v.size {
             Some(s) => format!("{} ({})", v.name, data::fmt_bytes(s)),
@@ -190,11 +189,11 @@ impl Root {
         items.push(if self.members(name).is_empty() {
             Item::new("Take off the list").icon("x").on_click(cx.listener(move |t, _, _, cx| {
                 t.actions.known.forget(&last);
-                t.actions.project = None;
+                t.selected_project = None;
                 cx.notify();
             }))
         } else {
-            Item::new("Take down…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_down(&last, cx)))
+            Item::new("Take down…").icon("delete").danger().keys_of(commands::Delete).on_click(cx.listener(move |t, _, _, cx| t.ask_down(&last, cx)))
         });
         items
     }
@@ -213,30 +212,10 @@ impl Root {
         self.images.iter().any(|i| i.id != c.image_id && i.tags.contains(&tag))
     }
 
-    fn follow_project(&mut self, name: &str, members: &[Container], cx: &mut Context<Self>) -> Entity<MergedLogs> {
-        if self.actions.page.as_ref().is_none_or(|p| p.name != name) {
-            self.actions.page = Some(ProjectPage { name: name.to_string(), logs: cx.new(MergedLogs::new) });
-        }
-        let mut services: Vec<&str> = members.iter().map(|c| c.label()).collect();
-        services.sort();
-        services.dedup();
-        let wanted: Vec<Wanted> = members
-            .iter()
-            .map(|c| Wanted { container: c.id.clone(), label: c.label().to_string(), color: service_color(services.iter().position(|s| *s == c.label()).unwrap_or(0)), running: c.running() })
-            .collect();
-        let logs = self.actions.page.as_ref().map(|p| p.logs.clone()).expect("made just now");
-        logs.update(cx, |l, cx| l.follow(&wanted, cx));
-        logs
-    }
-
-    /// The project in the detail pane, while no container is selected.
-    pub(super) fn render_project(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let name = self.actions.project.clone()?;
+    /// The page of a project: its logs as one, or its services, volumes and files.
+    pub(super) fn render_project(&mut self, name: String, _: &Window, cx: &mut Context<Self>) -> AnyElement {
         let members = self.members(&name);
         let origin = self.origin_of(&name);
-        if members.is_empty() && origin.is_none() {
-            return None;
-        }
         self.look_for_compose(cx);
         let on = members.iter().filter(|c| c.running()).count();
         let trouble = self.no_compose_for(&origin);
@@ -248,16 +227,15 @@ impl Root {
         let all_on = on == members.len() && on > 0;
         let bar_top = top_bar()
             .child(pane_title(name.clone()))
-            .child(self.tab_button(Tab::Logs, "Logs", cx))
-            .child(self.tab_button(Tab::Info, "Services", cx))
-            .child(div().w(px(6.)))
+            .child(self.tab_bar(cx))
+            .child(div().flex_none().w(px(4.)))
             .when(!all_on, |d| {
                 let label = if members.is_empty() { "Bring up" } else { "Start" };
                 d.child(unless(busy || members.is_empty() && !with_compose, button("project-up", label, true).h(px(26.)).text_xs()).on_click(cx.listener(move |t, _, _, cx| t.compose(&up, if with_compose { Act::Up } else { Act::Start }, cx))))
             })
-            .when(on > 0, |d| {
-                d.child(icon_button("project-restart", "refresh", 14., "Restart all").on_click(cx.listener(move |t, _, _, cx| t.compose(&restart, Act::Restart, cx))))
-                    .child(icon_button("project-stop", "stop", 14., "Stop all").on_click(cx.listener(move |t, _, _, cx| t.compose(&stop, Act::Stop, cx))))
+            .when(on > 0 && self.page_width >= ROOMY, |d| {
+                d.child(icon_button("project-restart", "refresh", 14., tip_keys("Restart all", "⇧⌘R")).on_click(cx.listener(move |t, _, _, cx| t.compose(&restart, Act::Restart, cx))))
+                    .child(icon_button("project-stop", "stop", 14., tip_keys("Stop all", "⌘.")).on_click(cx.listener(move |t, _, _, cx| t.compose(&stop, Act::Stop, cx))))
             })
             .child(menu::button(icon_button("project-more", "more", 14., "More"), move |_, cx| root.update(cx, |t, cx| t.project_items(&more, cx))));
 
@@ -314,11 +292,11 @@ impl Root {
         });
 
         let content = if self.tab == Tab::Logs && !members.is_empty() {
-            self.follow_project(&name, &members, cx).into_any_element()
+            self.render_logs(&members.iter().collect::<Vec<_>>(), cx)
         } else {
-            self.render_services(&name, &members, origin, trouble, window, cx)
+            self.render_services(&name, &members, origin, trouble, cx)
         };
-        Some(div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar_top).children(banner).children(hint_newer).child(content).into_any_element())
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar_top).children(banner).children(hint_newer).child(content).into_any_element()
     }
 
     /// What the files of a project that's down say it has. Compose reads them once per visit.
@@ -343,7 +321,7 @@ impl Root {
         Vec::new()
     }
 
-    fn render_services(&mut self, name: &str, members: &[Container], origin: Option<Origin>, trouble: Option<Problem>, _: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_services(&mut self, name: &str, members: &[Container], origin: Option<Origin>, trouble: Option<Problem>, cx: &mut Context<Self>) -> AnyElement {
         let on = members.iter().filter(|c| c.running()).count();
         let volumes: Vec<Volume> = self.volumes.iter().filter(|v| v.project.as_deref() == Some(name)).cloned().collect();
         let subtitle = match (members.len(), volumes.len()) {
@@ -378,10 +356,7 @@ impl Root {
                         .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_sm().text_color(text()).child(c.label().to_string())).child(div().truncate().text_xs().text_color(muted()).child(sub.join(" · "))))
                         .child(div().flex_none().max_w(px(150.)).truncate().text_xs().text_color(muted()).child(c.status.clone()))
                         .child(icon("chevron_right", 12.).text_color(faint()))
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            t.selected = Some(pick.clone());
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(move |t, _, window, cx| t.go_to(Section::Containers, &Row::Container(pick.clone(), true), window, cx))),
                 );
             }
             body = body.child(section_label("Services")).child(card);
@@ -426,11 +401,9 @@ impl Root {
                         .child(div().flex_1().min_w_0().truncate().text_color(text()).child(v.name.clone()))
                         .children(v.size.map(|s| div().flex_none().text_xs().text_color(muted()).child(data::fmt_bytes(s))))
                         .child(icon("chevron_right", 12.).text_color(faint()))
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            t.section = Section::Volumes;
-                            t.selected_volume = Some(pick.clone());
+                        .on_click(cx.listener(move |t, _, window, cx| {
                             t.tab = Tab::Files;
-                            cx.notify();
+                            t.go_to(Section::Volumes, &Row::Volume(pick.clone()), window, cx);
                         })),
                 );
             }
@@ -459,41 +432,14 @@ impl Root {
         body.into_any_element()
     }
 
-    /// Remembered projects that are down, for the end of the list of containers.
-    pub(super) fn down_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.projects_down()
-            .into_iter()
-            .map(|name| {
-                let selected = self.selected.is_none() && self.actions.project.as_ref() == Some(&name);
-                let (pick, up) = (name.clone(), name.clone());
-                let group = SharedString::from(format!("down-{name}"));
-                div()
-                    .id(SharedString::from(format!("d-{name}")))
-                    .group(group.clone())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .pl(px(26.))
-                    .pr_1()
-                    .h(px(48.))
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(white(0.06)))
-                    .when(!selected, |d| d.hover(|s| s.bg(white(0.035))))
-                    .child(div().flex_none().opacity(0.45).child(stack_icon()))
-                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_sm().text_color(text()).child(name.clone())).child(div().text_xs().text_color(muted()).child("Down")))
-                    .child(row_action(format!("down-up-{name}"), "play", "Bring up", &group).on_click(cx.listener(move |t, _, _, cx| {
-                        cx.stop_propagation();
-                        t.open_project(&up, cx);
-                        t.compose(&up, Act::Up, cx);
-                    })))
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        t.tab = Tab::Info;
-                        t.open_project(&pick, cx)
-                    }))
-                    .into_any_element()
-            })
-            .collect()
+    /// The row of a project that's down, at the end of the list of containers.
+    pub(super) fn down_face(&self, name: &str, group: &SharedString, cx: &mut Context<Self>) -> rows::Face {
+        let up = name.to_string();
+        let bring_up = row_action(format!("down-up-{name}"), "play", "Bring up", group).on_click(cx.listener(move |t, _, _, cx| {
+            cx.stop_propagation();
+            t.open_project(&up, cx);
+            t.compose(&up, Act::Up, cx);
+        }));
+        rows::Face { badge: div().flex_none().opacity(0.45).child(stack_icon()).into_any_element(), title: name.to_string(), sub: "Down".into(), tint: None, actions: vec![bring_up.into_any_element()] }
     }
 }

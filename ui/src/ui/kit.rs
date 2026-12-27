@@ -2,6 +2,8 @@
 use super::*;
 use crate::work::Stage;
 
+pub(super) const MONO: &str = "Menlo";
+
 /// What's in a field, without spaces around it.
 pub(super) fn text_of(input: &Entity<TextInput>, cx: &App) -> String {
     input.read(cx).value.trim().to_string()
@@ -55,7 +57,7 @@ pub(super) fn segments<T: Copy + PartialEq + 'static>(id: &'static str, options:
 }
 
 /// The box of a checkbox. `on` is None when only some of what it stands for is picked.
-pub(super) fn check_box(on: Option<bool>) -> Div {
+pub(super) fn tick_box(on: Option<bool>) -> Div {
     let filled = on != Some(false);
     div()
         .flex()
@@ -140,37 +142,17 @@ pub(super) struct Ask {
 
 /// Like `button`, for what deletes something.
 pub(super) fn red_button(id: &'static str, label: &str) -> Stateful<Div> {
-    ringed(div().id(id))
-        .focusable()
-        .tab_stop(true)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .h(px(30.))
-        .px_3()
-        .rounded_lg()
-        .text_sm()
-        .bg(red())
-        .text_color(on_accent())
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.88))
-        .active(|s| s.opacity(0.75))
-        .child(label.to_string())
+    button(id, label, true).bg(red())
 }
 
 impl Root {
     pub(super) fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
-        self.actions.ask = Some((ask, cx.focus_handle()));
+        self.actions.ask = Some(ask);
         cx.notify();
     }
 
-    pub(super) fn render_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (ask, focus) = self.actions.ask.as_ref()?;
-        if !focus.contains_focused(window, cx) {
-            // For the Escape key.
-            window.focus(focus);
-        }
+    pub(super) fn render_ask(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.actions.ask.as_ref()?;
         let on = ask.extra.as_ref().is_some_and(|e| e.on);
         let words = (!ask.words.is_empty()).then(|| div().mt_1().child(ask.words.clone()));
         let lists = ask.lists.iter().map(|(head, names, data)| {
@@ -192,8 +174,8 @@ impl Root {
                 .bg(if on { Hsla::from(red()).opacity(0.07) } else { white(0.03) })
                 .border_1()
                 .border_color(if on { Hsla::from(red()).opacity(0.25) } else { border().into() })
-                .child(div().id("ask-extra").flex().items_center().gap_2().text_color(text()).cursor_pointer().child(check_box(Some(on))).child(e.label.clone()).on_click(cx.listener(|t, _, _, cx| {
-                    if let Some(e) = t.actions.ask.as_mut().and_then(|(a, _)| a.extra.as_mut()) {
+                .child(div().id("ask-extra").flex().items_center().gap_2().text_color(text()).cursor_pointer().child(tick_box(Some(on))).child(e.label.clone()).on_click(cx.listener(|t, _, _, cx| {
+                    if let Some(e) = t.actions.ask.as_mut().and_then(|a| a.extra.as_mut()) {
                         e.on = !e.on;
                     }
                     cx.notify();
@@ -208,22 +190,14 @@ impl Root {
                 t.actions.ask = None;
                 cx.notify();
             })))
-            .child(red_button("ask-go", &go).on_click(cx.listener(move |t, _, window, cx| {
+            // It has the keyboard, so Return does it and Escape doesn't.
+            .child(red_button("ask-go", &go).track_focus(&self.dialog_focus).on_click(cx.listener(move |t, _, window, cx| {
                 t.actions.ask = None;
                 act(t, on, window, cx);
                 cx.notify();
             })));
         Some(
-            sheet(420., &ask.title, body, foot, window)
-                .track_focus(focus)
-                .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
-                    if e.keystroke.key == "escape" {
-                        t.actions.ask = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
+            sheet(420., &ask.title, body, foot, window).into_any_element(),
         )
     }
 }

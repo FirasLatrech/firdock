@@ -52,6 +52,17 @@ fn when(v: &Value) -> Option<String> {
     (secs > 0).then(|| format!("{} · {}", data::fmt_date(secs as u64), data::fmt_ago(secs as u64)))
 }
 
+/// What a program wrote, without the colors.
+fn plain(raw: &str) -> String {
+    let mut ansi = crate::lines::Ansi::default();
+    let line = |l: &str| {
+        let mut text = String::new();
+        ansi.read(l, &mut text, &mut Vec::new());
+        text
+    };
+    raw.trim().lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
 /// "4 s ago". Checks come so often that "just now" would be all there is.
 fn short_ago(v: &Value) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -184,7 +195,7 @@ pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
         rows.push(plain("Every", every(&check["Interval"]).unwrap_or("30 s".into())));
         for l in health["Log"].as_array().into_iter().flatten().rev().take(5) {
             let code = l["ExitCode"].as_i64().unwrap_or(0);
-            let said = data::strip_ansi(s(&l["Output"]).trim());
+            let said = plain(s(&l["Output"]));
             rows.push(row(&short_ago(&l["Start"]), if said.is_empty() { format!("Exit code {code}, without a word") } else { said }, if code == 0 { Kind::Good } else { Kind::Bad }));
         }
         out.push(Section { title: "Health", rows });

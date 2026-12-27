@@ -56,13 +56,20 @@ pub(super) fn icon(name: &str, size: f32) -> Svg {
     svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none()
 }
 
-/// A small label that follows the pointer after a short hover.
+/// A small label that follows the pointer after a short hover. The part after a tab is a shortcut.
 pub(super) struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.0.is_empty() {
+            return div();
+        }
+        let (label, keys) = self.0.split_once('\t').unwrap_or((&self.0, ""));
         div()
             .font_family(FONT)
+            .flex()
+            .gap_2()
+            .max_w(px(420.))
             .px_2()
             .py(px(4.))
             .rounded_md()
@@ -72,7 +79,8 @@ impl Render for Tip {
             .shadow_md()
             .text_xs()
             .text_color(text())
-            .child(self.0.clone())
+            .child(div().min_w_0().child(label.to_string()))
+            .when(!keys.is_empty(), |d| d.child(div().flex_none().text_color(muted()).child(keys.to_string())))
     }
 }
 
@@ -80,6 +88,114 @@ pub(super) fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut A
     let label: SharedString = label.into();
     move |_, cx| cx.new(|_| Tip(label.clone())).into()
 }
+
+/// A tooltip that also teaches the shortcut.
+pub(super) fn tip_keys(label: &str, keys: &str) -> SharedString {
+    format!("{label}\t{keys}").into()
+}
+
+/// A name on one line. If it's cut, resting the pointer on it shows all of it.
+pub(super) fn name(id: impl Into<SharedString>, full: &str) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let full: SharedString = full.to_string().into();
+    let shown = StyledText::new(full.clone());
+    let layout = shown.layout().clone();
+    div().id(id).min_w_0().truncate().child(shown).tooltip(move |_, cx| {
+        let cut = layout.text() != full.as_ref();
+        cx.new(|_| Tip(if cut { full.clone() } else { "".into() })).into()
+    })
+}
+
+/// "1 container", "3 containers".
+pub(super) fn plural(n: usize, what: &str) -> String {
+    format!("{} {what}{}", data::fmt_count(n), if n == 1 { "" } else { "s" })
+}
+
+/// A small switch in a bar.
+pub(super) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .px_2()
+        .h(px(22.))
+        .rounded_md()
+        .text_xs()
+        .when(on, |d| d.bg(white(0.1)).text_color(text()))
+        .when(!on, |d| d.text_color(muted()).hover(|s| s.bg(white(0.05)).text_color(text())).active(|s| s.bg(white(0.1))))
+        .child(label.into())
+}
+
+/// The box of a choice that can be on or off.
+pub(super) fn check_box(on: bool) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(14.))
+        .rounded_sm()
+        .border_1()
+        .border_color(if on { accent().into() } else { white(0.3) })
+        .when(on, |d| d.bg(accent()).child(icon("check", 11.).text_color(on_accent())))
+}
+
+/// A thin bar at the right edge that says where one is in something longer than its place, and can be pulled.
+pub(super) fn scroll_bar(id: &'static str, handle: ScrollHandle) -> impl IntoElement {
+    const WIDE: f32 = 6.;
+    let (seen, held) = (handle.clone(), Rc::new(std::cell::Cell::new(None::<Pixels>)));
+    let thumb = move |b: Bounds<Pixels>, h: &ScrollHandle| {
+        let (view, more) = (b.size.height, h.max_offset().height);
+        (more > px(1.) && view > px(40.)).then(|| {
+            let tall = (view * (view / (view + more))).max(px(28.));
+            let top = (view - tall) * (-h.offset().y / more).clamp(0., 1.);
+            Bounds::new(point(b.right() - px(WIDE + 2.), b.top() + top), size(px(WIDE), tall))
+        })
+    };
+    canvas(
+        move |bounds, window, cx| window.use_keyed_state(id, cx, |_, _| held).read(cx).clone().pipe(|held| (bounds, held)),
+        move |_, (bounds, held), window, cx| {
+            let Some(t) = thumb(bounds, &seen) else { return };
+            let color = white(if held.get().is_some() { 0.34 } else { 0.17 });
+            window.paint_quad(fill(Bounds::new(t.origin + point(px(0.), px(2.)), size(t.size.width, t.size.height - px(4.))), color).corner_radii(px(WIDE / 2.)));
+            let _ = cx;
+            let zone = Bounds::new(point(t.left() - px(3.), t.top()), size(px(WIDE + 5.), t.size.height));
+            let grab = held.clone();
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                if phase.capture() && e.button == MouseButton::Left && zone.contains(&e.position) {
+                    grab.set(Some(e.position.y - zone.top()));
+                    cx.stop_propagation();
+                }
+            });
+            let (drag, view) = (held.clone(), window.current_view());
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                let Some(at) = drag.get().filter(|_| phase.capture()) else { return };
+                if e.pressed_button != Some(MouseButton::Left) {
+                    return drag.set(None);
+                }
+                let part = (e.position.y - at - bounds.top()) / (bounds.size.height - zone.size.height).max(px(1.));
+                handle.set_offset(point(handle.offset().x, -handle.max_offset().height * part.clamp(0., 1.)));
+                cx.stop_propagation();
+                cx.notify(view);
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _| {
+                if phase.capture() && held.take().is_some() {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+trait Pipe: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
 
 /// Square icon button with a tooltip. SVGs don't inherit colour, so hover is wired through a group.
 pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -154,6 +270,10 @@ pub(super) fn stack_icon() -> Img {
     img(image).size(px(30.)).flex_none()
 }
 
+/// Full-colour logos that are black or nearly so, and would be lost on the dark window.
+const DARK_LOGOS: [&str; 16] =
+    ["apachekafka", "debian", "ghost", "gradle", "haproxy", "influxdb", "mariadb", "mysql", "ollama", "opensearch", "perl", "pocketbase", "rust", "sentry", "typesense", "wordpress"];
+
 /// A bundled full-colour logo as an image, decoded once per run.
 pub(super) fn logo_image(slug: &str) -> Option<std::sync::Arc<gpui::Image>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<gpui::Image>>>> = std::sync::OnceLock::new();
@@ -178,12 +298,15 @@ pub(super) fn avatar(name: &str, kind: &str, logo: Option<&'static str>, state: 
     let tint = rgb(TINTS[(hash % TINTS.len() as u32) as usize]);
     let face = match logo.and_then(|l| crate::logos::COLORS.iter().find(|(k, _, _)| *k == l)) {
         // A full-colour logo stands on its own, filling the badge's space.
-        Some((slug, _, true)) => div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .children(logo_image(slug).map(|i| img(i).size_full().object_fit(ObjectFit::Contain))),
+        Some((slug, _, true)) => {
+            // Drawn in the background the first time. Until then the plain badge holds its place.
+            let (kind, half) = (kind.to_string(), size * 0.5);
+            let wait = move || div().size_full().rounded_full().bg(white(0.06)).flex().items_center().justify_center().child(icon(&kind, half).text_color(muted())).into_any_element();
+            let face = logo_image(slug).map(|i| img(i).size_full().object_fit(ObjectFit::Contain).with_loading(wait));
+            // Black ones, like Rust's, can't be seen on the dark window, so they stand on a light disc.
+            let dark = DARK_LOGOS.contains(slug);
+            div().size_full().flex().items_center().justify_center().when(dark, |d| d.rounded_full().bg(rgb(0xd8d8de)).p(px(size * 0.1))).children(face)
+        }
         // A one-colour logo in its brand colour; near-black brands in light grey for the dark window.
         Some((slug, color, false)) => {
             let (r, g, b) = ((color >> 16) & 255, (color >> 8) & 255, color & 255);
@@ -202,7 +325,7 @@ pub(super) fn avatar(name: &str, kind: &str, logo: Option<&'static str>, state: 
 
 /// A row action that stays quiet until the row is hovered.
 pub(super) fn row_action(id: impl Into<SharedString>, name: &str, label: impl Into<SharedString>, group: &SharedString) -> Stateful<Div> {
-    icon_button(id, name, 13., label).opacity(0.55).group_hover(group.clone(), |s| s.opacity(1.))
+    icon_button(id, name, 13., label).opacity(0.7).group_hover(group.clone(), |s| s.opacity(1.))
 }
 
 /// The card at the top of a detail pane: a badge, the name, what it is, and its state as a pill.
@@ -219,7 +342,7 @@ pub(super) fn detail_header(badge: Div, title: String, subtitle: String, pill: O
         .border_1()
         .border_color(border())
         .child(badge)
-        .child(div().flex().flex_col().flex_1().min_w_0().child(div().truncate().text_color(text()).child(title)).child(div().truncate().text_xs().text_color(muted()).child(subtitle)))
+        .child(div().flex().flex_col().flex_1().min_w_0().child(name("header-title", &title).text_color(text())).child(name("header-sub", &subtitle).text_xs().text_color(muted())))
         .children(pill.map(|(label, color)| {
             div()
                 .flex_none()
@@ -253,7 +376,8 @@ pub(super) fn empty_state(name: &str, title: &str, hint: &str) -> Div {
 }
 
 pub(super) fn pane_title(title: String) -> Div {
-    div().flex_1().min_w_0().truncate().text_sm().text_color(text()).child(title)
+    // In a narrow window its tabs and buttons may leave it no room at all, so it keeps a little.
+    div().flex_1().min_w(px(36.)).flex().child(name("pane-title", &title).text_sm().text_color(text()))
 }
 
 pub(super) fn top_bar() -> Div {
@@ -270,7 +394,7 @@ pub(super) fn info_row(label: &str, value: String) -> Div {
         .px_3()
         .text_sm()
         .child(div().flex_none().text_color(muted()).child(label.to_string()))
-        .child(div().min_w_0().truncate().text_color(text()).child(value))
+        .child(name(format!("value-{label}"), &value).text_color(text()))
 }
 
 pub(super) fn info_card() -> Div {
@@ -278,11 +402,11 @@ pub(super) fn info_card() -> Div {
 }
 
 pub(super) fn section_label(s: &str) -> Div {
-    div().mt_4().mb_1().px_1().text_xs().text_color(faint()).child(s.to_string())
+    div().mt_4().mb_1().px_1().text_xs().text_color(muted()).child(s.to_string())
 }
 
 pub(super) fn no_matches() -> Div {
-    div().flex().flex_1().items_center().justify_center().text_xs().text_color(faint()).child("No matches")
+    div().flex().flex_1().items_center().justify_center().text_xs().text_color(muted()).child("No matches")
 }
 
 pub(super) fn overlay() -> Stateful<Div> {
@@ -304,4 +428,34 @@ pub(super) fn modal_card(width: f32) -> Stateful<Div> {
         .border_color(white(0.1))
         .shadow_lg()
         .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Logos come and go with `scripts/gen-logos.py`. A black one must not slip through.
+    // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
+    #[::core::prelude::v1::test]
+    fn no_logo_is_lost_on_the_dark_window() {
+        let light = |c: u32| {
+            let l = |v: u32| ((v & 255) as f32 / 255.).powf(2.2);
+            0.2126 * l(c >> 16) + 0.7152 * l(c >> 8) + 0.0722 * l(c)
+        };
+        for (slug, _, _) in crate::logos::COLORS.iter().filter(|c| c.2) {
+            let svg = String::from_utf8_lossy(crate::logos::svg(slug).unwrap()).to_lowercase();
+            let colors: Vec<u32> = svg
+                .match_indices('#')
+                .filter_map(|(i, _)| {
+                    let hex: String = svg[i + 1..].chars().take_while(char::is_ascii_hexdigit).collect();
+                    let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex };
+                    u32::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 6)
+                })
+                .collect();
+            let brightest = colors.iter().map(|c| light(*c)).fold(0., f32::max);
+            let seen = (brightest + 0.05) / (light(0x16161a) + 0.05) >= 2.1;
+            assert!(seen || DARK_LOGOS.contains(slug), "{slug} is too dark: put it in DARK_LOGOS");
+        }
+        assert!(DARK_LOGOS.iter().all(|d| crate::logos::svg(d).is_some()));
+    }
 }

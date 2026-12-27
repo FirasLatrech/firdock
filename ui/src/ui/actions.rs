@@ -11,11 +11,8 @@ pub(super) struct Actions {
     /// The pull in the detail pane.
     pub pull: Option<u64>,
     pub run: Option<running::RunSheet>,
-    /// A question, and what has the keyboard while it's asked.
-    pub ask: Option<(kit::Ask, FocusHandle)>,
-    /// The project in the detail pane, while no container is selected.
-    pub project: Option<String>,
-    pub page: Option<project::ProjectPage>,
+    pub ask: Option<kit::Ask>,
+    pub picked: picking::Picked,
     pub known: project::Known,
     /// The services in the files of the project on screen, while it's down.
     pub services: Option<(String, Vec<(String, String)>)>,
@@ -40,17 +37,44 @@ impl Actions {
         let work = Work::shared(cx);
         cx.observe(&work, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&work, |t, _, ended: &Ended, cx| t.job_ended(ended.0, cx)).detach();
-        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, project: None, page: None, known: project::Known::load(), services: None, compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
+        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, picked: Default::default(), known: project::Known::load(), services: None, compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
+    }
+}
+
+impl Actions {
+    /// Whether one of our sheets or questions is open.
+    pub fn dialog(&self) -> bool {
+        self.pull_sheet.is_some() || self.run.is_some() || self.ask.is_some() || self.rename.is_some() || self.new_volume.is_some()
+    }
+
+    /// Closes the one that is. A run that has begun goes on without its sheet.
+    pub fn close_top(&mut self) -> bool {
+        let work = std::mem::take(&mut self.work_open);
+        self.ask.take().is_some() || self.pull_sheet.take().is_some() || self.run.take().is_some() || self.rename.take().is_some() || self.new_volume.take().is_some() || work
     }
 }
 
 impl Root {
+    /// The button over the list that makes something new.
+    pub(super) fn new_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        type Items = fn(&mut Root, &mut Context<Root>) -> Vec<menu::Item>;
+        let items: Items = match self.section {
+            Section::Containers => Root::new_items,
+            Section::Images => Root::new_image_items,
+            Section::Volumes => Root::new_volume_items,
+            _ => return None,
+        };
+        let root = cx.entity();
+        Some(menu::button(icon_button("new-thing", "plus", 14., "New"), move |_, cx| root.update(cx, items)).into_any_element())
+    }
+
+    pub(super) fn show_problem(&mut self, p: Problem, cx: &mut Context<Self>) {
+        let text = if p.hint.is_empty() { p.title } else { format!("{}. {}", p.title, p.hint) };
+        self.show_toast(Toast { text: text.into(), details: None, info: false }, cx);
+    }
+
     /// Everything of ours that lies over the window.
     pub(super) fn render_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.section != Section::Containers || self.selected.is_some() || self.tab != Tab::Logs {
-            // Nobody sees the project's logs, so nobody needs to stream them.
-            self.actions.page = None;
-        }
         if self.section != Section::Containers || self.selected.is_some() {
             self.actions.services = None;
         }
@@ -86,6 +110,7 @@ impl Root {
             Some(About::Volume(name)) => self.volumes.iter().find(|v| v.name == *name).map(|v| v.name.clone()).map(|name| {
                 if self.section == Section::Volumes {
                     self.selected_volume = Some(name);
+                    self.keep_tab();
                 }
             }),
             _ => None,
@@ -100,7 +125,7 @@ impl Root {
     fn watching(&self, job: &Job) -> bool {
         match &job.about {
             About::Pull { .. } => self.section == Section::Images && self.selected_image.is_none() && self.actions.pull == Some(job.id),
-            About::Project(name) => self.section == Section::Containers && self.selected.is_none() && self.actions.project.as_ref() == Some(name),
+            About::Project(name) => self.section == Section::Containers && self.selected.is_none() && self.selected_project.as_ref() == Some(name),
             About::CleanUp => self.section == Section::CleanUp,
             About::Container(id) => self.section == Section::Containers && self.selected.as_ref() == Some(id),
             About::Run(_) | About::Image(_) | About::Volume(_) | About::Files(_) => false,
@@ -134,7 +159,7 @@ impl Root {
                     self.show_info(done.words, cx);
                 }
             }
-            State::Failed(p) if !watching => self.show_error(if p.hint.is_empty() { p.title } else { format!("{}. {}", p.title, p.hint) }, cx),
+            State::Failed(p) if !watching => self.show_problem(p, cx),
             _ => {}
         }
         if about_clean {
@@ -156,50 +181,40 @@ impl Root {
         };
         match about {
             About::Pull { image, .. } => {
-                self.section = Section::Images;
-                self.actions.pull = Some(id);
-                self.selected_image = self.images.iter().find(|i| i.tags.contains(&image)).map(|i| i.id.clone()).filter(|_| !self.is_running(id, cx));
+                let here = self.images.iter().find(|i| i.tags.contains(&image)).map(|i| i.id.clone()).filter(|_| state != State::Running);
+                self.go_to(Section::Images, &here.map_or(Row::Pull(id.to_string()), Row::Image), window, cx);
             }
             About::Run(spec) => {
                 let running = state == State::Running;
                 self.reopen_run(*spec, running.then_some(id), if let State::Failed(p) = state { Some(p) } else { None }, window, cx);
             }
-            About::Container(id) => {
-                self.section = Section::Containers;
-                self.selected = Some(id);
-            }
-            About::Project(name) => self.open_project(&name, cx),
-            About::CleanUp => self.section = Section::CleanUp,
+            About::Container(id) => self.go_to(Section::Containers, &Row::Container(id, true), window, cx),
+            About::Project(name) => self.go_to(Section::Containers, &Row::Project(name), window, cx),
+            About::CleanUp => self.open_section(Section::CleanUp, cx),
             About::Image(name) => {
-                self.section = Section::Images;
-                self.selected_image = self.images.iter().find(|i| i.id == name || i.tags.contains(&name)).map(|i| i.id.clone());
+                if let Some(i) = self.images.iter().find(|i| i.id == name || i.tags.contains(&name)).map(|i| i.id.clone()) {
+                    self.go_to(Section::Images, &Row::Image(i), window, cx);
+                }
             }
-            About::Volume(name) => {
-                self.section = Section::Volumes;
-                self.selected_volume = self.volumes.iter().find(|v| v.name == name).map(|v| v.name.clone());
-            }
+            About::Volume(name) => self.go_to(Section::Volumes, &Row::Volume(name), window, cx),
             About::Files(name) => {
                 self.tab = Tab::Files;
                 if self.volumes.iter().any(|v| v.name == name) {
-                    (self.section, self.selected_volume) = (Section::Volumes, Some(name));
+                    self.go_to(Section::Volumes, &Row::Volume(name), window, cx);
                 } else {
-                    (self.section, self.selected) = (Section::Containers, Some(name));
+                    self.go_to(Section::Containers, &Row::Container(name, true), window, cx);
                 }
             }
         }
         cx.notify();
     }
 
-    pub(super) fn is_running(&self, id: u64, cx: &App) -> bool {
-        self.actions.work.read(cx).job(id).is_some_and(Job::running)
-    }
-
     /// The line in the sidebar that says something is running, or has failed. It opens the list.
-    pub(super) fn work_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn work_line(&self, narrow: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let work = self.actions.work.read(cx);
         let running: Vec<&Job> = work.running().collect();
         let failed = work.jobs.iter().filter(|j| matches!(j.state, State::Failed(_))).count();
-        let (name, color, label) = match running[..] {
+        let (mark, color, label) = match running[..] {
             [] if failed == 0 => return None,
             [] => ("alert", red(), format!("{failed} failed")),
             [one] => ("loading", accent(), one.title.to_string()),
@@ -220,19 +235,20 @@ impl Root {
                         .justify_center()
                         .gap(px(5.))
                         .h(px(38.))
-                        .pl_3()
-                        .pr_3()
+                        .px(px(if narrow { 6. } else { 12. }))
                         .rounded_lg()
                         .cursor_pointer()
+                        .tooltip(tip(label.clone()))
                         .when(self.actions.work_open, |d| d.bg(white(0.06)))
                         .hover(|s| s.bg(white(0.035)))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(10.))
-                                .child(icon(name, 14.).text_color(color))
-                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(text()).child(label))
+                                .gap(px(if narrow { 5. } else { 10. }))
+                                .when(narrow, |d| d.justify_center())
+                                .child(icon(mark, 14.).text_color(color))
+                                .when(!narrow, |d| d.child(div().flex_1().min_w_0().truncate().text_xs().text_color(text()).child(label)))
                                 .children(fraction.map(|f| div().flex_none().text_xs().text_color(muted()).child(format!("{:.0}%", f * 100.)))),
                         )
                         .when(!running.is_empty(), |d| d.child(kit::bar(fraction, accent(), 2.)))

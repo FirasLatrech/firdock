@@ -335,8 +335,8 @@ impl Root {
         match state {
             State::Done(done) => {
                 self.actions.run = None;
-                self.section = Section::Containers;
-                self.selected = None;
+                self.open_section(Section::Containers, cx);
+                (self.selected, self.selected_project) = (None, None);
                 self.tab = Tab::Logs;
                 self.actions.expected = done.made.clone();
                 self.show_expected(cx);
@@ -512,7 +512,7 @@ impl Root {
                                 .text_xs()
                                 .text_color(if ro { text() } else { muted() })
                                 .cursor_pointer()
-                                .child(check_box(Some(ro)))
+                                .child(tick_box(Some(ro)))
                                 .child("Read only")
                                 .on_click(cx.listener(move |t, _, _, cx| t.change_run(cx, |s| s.mounts[i].read_only = !ro))),
                         )
@@ -600,13 +600,10 @@ impl Root {
         Some(
             sheet(600., "Run an image", body, foot, window)
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, _, cx| {
-                    match e.keystroke.key.as_str() {
-                        "escape" => t.actions.run = None,
-                        "enter" => t.submit_run(cx),
-                        _ => return,
+                    if e.keystroke.key == "enter" {
+                        t.submit_run(cx);
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
                 }))
                 .into_any_element(),
         )
