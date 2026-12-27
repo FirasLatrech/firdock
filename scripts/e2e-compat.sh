@@ -70,20 +70,20 @@ check "in a mounted folder above it" "OK" docker run --rm -v "$(dirname "$(dirna
 
 echo "== published ports, from other containers"
 docker network create e2ec-net >/dev/null
-docker run -d --name e2ec-plain -p 18080:80 nginx:alpine >/dev/null
-docker run -d --name e2ec-local -p 127.0.0.1:18081:80 nginx:alpine >/dev/null
-docker run -d --name e2ec-any -p 0.0.0.0:18082:80 nginx:alpine >/dev/null
-docker run -d --name e2ec-own --network e2ec-net -p 127.0.0.1:18083:80 nginx:alpine >/dev/null
-for p in 18080 18081 18082 18083; do wait_port 127.0.0.1 $p; done
+docker run -d --name e2ec-plain -p 18180:80 nginx:alpine >/dev/null
+docker run -d --name e2ec-local -p 127.0.0.1:18181:80 nginx:alpine >/dev/null
+docker run -d --name e2ec-any -p 0.0.0.0:18182:80 nginx:alpine >/dev/null
+docker run -d --name e2ec-own --network e2ec-net -p 127.0.0.1:18183:80 nginx:alpine >/dev/null
+for p in 18180 18181 18182 18183; do wait_port 127.0.0.1 $p; done
 GW="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' bridge)"; OWN_GW="$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' e2ec-net)"
 from() { docker run --rm --network "$1" nginx:alpine curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$2"; }
-check "-p on the default network, at the gateway" "200" from bridge "$GW:18080"
-check "-p on the default network, from another network" "200" from e2ec-net "$OWN_GW:18080"
-check "-p, from the container itself" "200" docker exec e2ec-plain curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$GW:18080"
-check "-p 127.0.0.1 stays closed" "000" from bridge "$GW:18081"
-check "-p 127.0.0.1 stays closed for another network" "000" from e2ec-net "$OWN_GW:18081"
-check "-p 127.0.0.1 on a network of its own stays closed" "000 000" sh -c "$(declare -f from); echo \$(from bridge $GW:18083) \$(from e2ec-net $OWN_GW:18083)"
-check "the Mac reaches all of them" "200 200 200 200" sh -c 'for p in 18080 18081 18082 18083; do curl -s -m 3 -o /dev/null -w "%{http_code} " http://127.0.0.1:$p; done'
+check "-p on the default network, at the gateway" "200" from bridge "$GW:18180"
+check "-p on the default network, from another network" "200" from e2ec-net "$OWN_GW:18180"
+check "-p, from the container itself" "200" docker exec e2ec-plain curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$GW:18180"
+check "-p 127.0.0.1 stays closed" "000" from bridge "$GW:18181"
+check "-p 127.0.0.1 stays closed for another network" "000" from e2ec-net "$OWN_GW:18181"
+check "-p 127.0.0.1 on a network of its own stays closed" "000 000" sh -c "$(declare -f from); echo \$(from bridge $GW:18183) \$(from e2ec-net $OWN_GW:18183)"
+check "the Mac reaches all of them" "200 200 200 200" sh -c 'for p in 18180 18181 18182 18183; do curl -s -m 3 -o /dev/null -w "%{http_code} " http://127.0.0.1:$p; done'
 # Another machine on the Mac's virtual network: whatever this container sends arrives in the VM as if on eth0.
 MADE="$(docker run -d --name e2ec-neighbour --network none nginx:alpine sleep 60)"; IP="${VM_IP%.*}.250"
 docker run --rm --privileged --pid=host --network host $A sh -c "apk add -q iproute2-minimal iproute2-tc; n='nsenter -t $(docker inspect -f '{{.State.Pid}}' "$MADE") -n'
@@ -92,10 +92,10 @@ docker run --rm --privileged --pid=host --network host $A sh -c "apk add -q ipro
     ip neigh replace $IP lladdr \$(\$n ip link show e2ec1 | sed -n 's/.*ether \\([^ ]*\\).*/\\1/p') dev e2ec0
     tc qdisc add dev e2ec0 clsact; tc filter add dev e2ec0 ingress matchall action mirred ingress redirect dev eth0"
 neighbour() { docker exec e2ec-neighbour curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$1"; }
-check "another machine reaches what is published to all" "200" neighbour "$VM_IP:18082"
-check "another machine doesn't reach -p" "000" neighbour "$VM_IP:18080"
-check "another machine doesn't reach -p at the gateway" "000" neighbour "$GW:18080"
-check "another machine doesn't reach -p 127.0.0.1" "000" neighbour "$VM_IP:18081"
+check "another machine reaches what is published to all" "200" neighbour "$VM_IP:18182"
+check "another machine doesn't reach -p" "000" neighbour "$VM_IP:18180"
+check "another machine doesn't reach -p at the gateway" "000" neighbour "$GW:18180"
+check "another machine doesn't reach -p 127.0.0.1" "000" neighbour "$VM_IP:18181"
 docker rm -f e2ec-neighbour e2ec-plain e2ec-local e2ec-any e2ec-own >/dev/null
 check "a container can publish port 53" "exit=0" sh -c 'docker run -d --name e2ec-dns --network e2ec-net -p 53:53/udp -p 53:53 alpine:3.23 sleep 60; echo exit=$?'
 name() { docker run --rm --network "$1" $A nslookup -type=a host.docker.internal; }
@@ -113,14 +113,14 @@ check "the old iptables, which images up to Alpine 3.18 have" "MASQUERADE" docke
 
 echo "== swarm"
 check "swarm init picks the address itself" "is now a manager" docker swarm init
-docker service create -q --detach --name e2ec-web --replicas 2 -p 18084:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18084
-check "a service's port on the Mac" "nginx" curl -sS -m 5 -I http://127.0.0.1:18084
-docker service update -q --detach --publish-rm 80 --publish-add 18085:80 e2ec-web >/dev/null; wait_port 127.0.0.1 18085
-check "a changed port" "nginx refused" sh -c 'echo $(curl -sS -m 5 -I http://127.0.0.1:18085 | grep -o nginx) $(nc -z 127.0.0.1 18084 || echo refused)'
-$D stop >/dev/null; $D start >/dev/null; wait_port 127.0.0.1 18085
-check "it comes back after a restart, without being asked" "nginx" curl -sS -m 5 -I http://127.0.0.1:18085
+docker service create -q --detach --name e2ec-web --replicas 2 -p 18184:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18184
+check "a service's port on the Mac" "nginx" curl -sS -m 5 -I http://127.0.0.1:18184
+docker service update -q --detach --publish-rm 80 --publish-add 18185:80 e2ec-web >/dev/null; wait_port 127.0.0.1 18185
+check "a changed port" "nginx refused" sh -c 'echo $(curl -sS -m 5 -I http://127.0.0.1:18185 | grep -o nginx) $(nc -z 127.0.0.1 18184 || echo refused)'
+$D stop >/dev/null; $D start >/dev/null; wait_port 127.0.0.1 18185
+check "it comes back after a restart, without being asked" "nginx" curl -sS -m 5 -I http://127.0.0.1:18185
 docker service rm e2ec-web >/dev/null; sleep 1
-check "the port goes with the service" "refused" sh -c 'nc -z 127.0.0.1 18085 || echo refused'
+check "the port goes with the service" "refused" sh -c 'nc -z 127.0.0.1 18185 || echo refused'
 
 cleanup
 echo; echo "passed $pass, failed $fail"
