@@ -601,7 +601,8 @@ def clean(app, tmp):
     app.shot("clean-done")
     words = next((t[0] for t in app.texts() if "Your Mac got" in t[0]), "")
     check("the Mac gets the space back", said and back > 60_000_000, (words, back))
-    check("as much as it says", abs(megabytes(words) - back / 1e6) <= 12, (words, back))
+    # "1.4 GB" is anything from 1.35 to 1.45.
+    check("as much as it says", abs(megabytes(words) - back / 1e6) <= 12 + (50 if "GB" in words else 0), (words, back))
     # Docker's figures leave out what still waits to be collected, so it can only promise about as much.
     check("and about as much as it promised", abs(megabytes(promised) - back / 1e6) <= back / 1e6 * 0.25, (promised, back))
     after = {k: set(names(k)) for k in before}
