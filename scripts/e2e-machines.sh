@@ -11,6 +11,9 @@ T="$PWD/target/e2e-m"; rm -rf "$T"; mkdir -p "$T"
 ok() { "$@"; echo "exit=$?"; }
 CA="$T/ca.pem"; $D ca > "$CA"
 DISTROS="${DISTROS:-ubuntu debian alpine fedora arch}"
+# ssh is set up in a throwaway home (FIRDOCK_ROOT, see crates/firdock/src/setup/mac.rs), never in the real one.
+R="$T/root"; mkdir -p "$R/home"; FIRDOCK_ROOT="$R" FIRDOCK_HOME="$($D version | awk '$1 == "data" {print $2}')" "$D" setup ssh > "$T/setup-ssh"
+HOST="$(sed -n 's/.*ssh ubuntu@//p' "$T/setup-ssh")"; SSH="ssh -F $R/home/.ssh/config"; head -c 3000000 /dev/urandom > "$T/random"
 cleanup() { for m in $($D machine list | awk 'NR>1 && $1 ~ /^e2e-/ {print $1}'); do $D machine delete "$m"; done; }
 cleanup
 
@@ -24,6 +27,11 @@ for d in $DISTROS; do
     check "$d internet" "ok" "$D" run -m "$m" sh -c 'getent hosts example.com >/dev/null || nslookup example.com >/dev/null && echo ok'
     check "$d sees Mac files" "$(id -un)" "$D" run -m "$m" ls /Users
     check "$d cwd follows Mac" "$PWD" "$D" run -m "$m" pwd
+    check "$d ssh" "$(id -un) root exit=3" sh -c "echo \$($SSH $m@$HOST 'id -un') \$($SSH root@$m@$HOST whoami) \$($SSH $m.$HOST 'exit 3'; echo exit=\$?)"
+    check "$d scp both ways" "same" sh -c "scp -q -F '$R/home/.ssh/config' '$T/random' '$m@$HOST:/tmp/a b' && scp -q -F '$R/home/.ssh/config' '$m@$HOST:/tmp/a b' '$T/back' && cmp '$T/random' '$T/back' && echo same"
+    check "$d sftp" "/tmp/s2" sh -c "printf 'put \"$T/random\" /tmp/s\nrename /tmp/s /tmp/s2\nls /tmp/s2\n' | sftp -q -F '$R/home/.ssh/config' -b - $m@$HOST"
+    "$D" run -m "$m" -u root sh -c 'command -v rsync || apt-get install -y -qq rsync || apk add -q rsync || dnf install -y -q rsync || pacman -S --noconfirm rsync' >/dev/null 2>&1
+    check "$d rsync" "same" sh -c "rm -rf '$T/rs'; rsync -a -e '$SSH' scripts $m@$HOST:/tmp/rs/ && rsync -a -e '$SSH' $m@$HOST:/tmp/rs/scripts '$T/rs/' && diff -r scripts '$T/rs/scripts' && echo same"
 done
 check "ubuntu systemd healthy" "healthy" sh -c "sleep 5; [ \"\$($D run -m e2e-ubuntu systemctl is-system-running)\" = running ] && echo healthy || $D run -m e2e-ubuntu systemctl --failed --no-legend"
 first="e2e-$(echo $DISTROS | cut -d' ' -f1)"
@@ -36,29 +44,28 @@ check "-w sets directory" "/tmp" "$D" run -m "$first" -w /tmp pwd
 check "-u selects user" "root" "$D" run -m "$first" -u root whoami
 check "missing machine" "not running" "$D" run -m nope true
 check "large output intact" "2000000" sh -c "$D run -m $first sh -c 'head -c 2000000 /dev/zero' | wc -c"
-check "real terminal" "tty=/dev/pts" python3 - "$D" "$first" <<'PY'
-import os, pty, select, sys, time, struct, fcntl, termios
-d, m = sys.argv[1:3]
-pid, fd = pty.fork()
-if pid == 0:
-    os.execv(d, [d, "shell", m])
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-def read_for(sec):
-    out = b""
-    end = time.time() + sec
-    while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.1)
-        if r:
-            try: out += os.read(fd, 65536)
-            except OSError: break
-    return out
-read_for(1.5)
-os.write(fd, b"echo tty=$(tty) size=$(stty size)\n")
-out = read_for(1.5)
-os.write(fd, b"exit\n")
-read_for(0.5)
-print(out.decode(errors="replace"))
-PY
+check "real terminal" "tty=/dev/pts" python3 scripts/typed.py 40x120 1 'echo tty=$(tty) size=$(stty size)' 'exit' -- "$D" shell "$first"
+
+echo "== ssh"
+check "the line in ~/.ssh/config" "Include" sed -n 2p "$R/home/.ssh/config"
+check "editors find each machine by name" "Host $first.$HOST" cat "$(sed -n 's/^Include "*\([^"]*\)"*/\1/p' "$R/home/.ssh/config")"
+check "a missing machine is named" "no machine 'nope'" $SSH root@nope@$HOST true
+check "a missing user is named" "no user 'nope'" $SSH nope@$first@$HOST true
+check "stdin, stdout and stderr" "out=in err=e" sh -c "o=\$(echo in | $SSH $first@$HOST 'cat; echo e >&2' 2>'$T/err'); echo out=\$o err=\$(cat '$T/err')"
+check "30 at once" "30" sh -c "for i in \$(seq 30); do $SSH $first@$HOST echo here </dev/null & done | grep -c here"
+check "terminal, resized, interrupted" "size=50 120 left=130 exit=4" python3 scripts/typed.py 31x97 0.8 'resize 50x120' 'printf "size=%s " "$(stty size)"; sleep 30' '^C' 'echo left=$?' 'exit 4' -- $SSH $first@$HOST
+# The Mac's web server is brought into the machine, and from there back to another port of the Mac.
+(cd "$T" && exec python3 -m http.server 18121 >/dev/null 2>&1) & web=$!
+$SSH -N -R 18121:127.0.0.1:18121 -L 18122:127.0.0.1:18121 -D 18123 $first@$HOST & tunnel=$!
+sleep 4
+check "ports forwarded both ways" "BEGIN CERTIFICATE" curl -s -m 5 http://127.0.0.1:18122/ca.pem
+check "and as a proxy" "BEGIN CERTIFICATE" curl -s -m 5 --socks5-hostname 127.0.0.1:18123 http://127.0.0.1:18121/ca.pem
+check "a port from ssh -R doesn't go back to the Mac" "0" sh -c "grep -c 'm.*tcp $first 18121' '$(dirname "$(dirname "$(sed -n 's/^Include "*\([^"]*\)"*/\1/p' "$R/home/.ssh/config")")")/log/daemon.log'"
+kill $tunnel $web; wait $tunnel $web 2>/dev/null
+ssh-keygen -q -t ed25519 -N '' -C e2e-forwarded -f "$T/key"; eval "$(ssh-agent -a "$T/agent")" >/dev/null; ssh-add -q "$T/key" 2>/dev/null
+check "agent forwarding" "e2e-forwarded" $SSH -A $first@$HOST ssh-add -l
+kill "$SSH_AGENT_PID"; unset SSH_AUTH_SOCK SSH_AGENT_PID
+check "nothing stays once ssh is gone" "0 servers, 0 proxies" sh -c "sleep 1; echo \$($D run -m $first pgrep -c sshd) servers, \$(pgrep -f 'ssh-proxy $HOST' | wc -l | tr -d ' ') proxies"
 
 echo "== ports and domains"
 "$D" run -m "$first" sh -c 'mkdir -p /tmp/www; echo machine-page > /tmp/www/index.html; nohup python3 -m http.server 18100 --bind 127.0.0.1 -d /tmp/www >/dev/null 2>&1 &' 
