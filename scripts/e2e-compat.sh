@@ -108,6 +108,9 @@ check "not a program for this machine" "exec /a: exec format error exit=255" sh 
 check "a script with Windows line ends" "exec /b: no such file or directory exit=255" sh -c 'echo $(docker run --rm e2ec-img /b 2>&1; echo exit=$?)'
 check "the same through exec" "exec /a: exec format error exit=255" sh -c 'docker run -d --name e2ec-b e2ec-img sleep 30 >/dev/null; echo $(docker exec e2ec-b /a 2>&1; echo exit=$?); docker rm -f e2ec-b >/dev/null'
 
+echo "== kernel"
+check "the old iptables, which images up to Alpine 3.18 have" "MASQUERADE" docker run --rm --cap-add NET_ADMIN alpine:3.18 sh -c 'apk add -q iptables; iptables -t nat -A POSTROUTING -j MASQUERADE; iptables -t nat -S; iptables -V'
+
 echo "== swarm"
 check "swarm init picks the address itself" "is now a manager" docker swarm init
 docker service create -q --detach --name e2ec-web --replicas 2 -p 18084:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18084

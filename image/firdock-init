@@ -82,6 +82,9 @@ COMMIT
 COMMIT
 RULES
 
+# What `iptables` still means in older images, like Alpine's up to 3.18. A container can't load it itself.
+modprobe -a ip_tables ip6_tables &
+
 # Data disk: formatted on first boot, checked on every boot.
 # Data disk. Only the host may ask for a format, and only for a disk it has just created:
 # a read error here must never wipe someone's data.
