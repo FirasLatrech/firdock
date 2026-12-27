@@ -291,7 +291,8 @@ fn time(b: &[u8]) -> Option<i64> {
     let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some((days * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000 + part)
+    // Docker writes the year 1 for "never", which nanoseconds don't reach.
+    (days * 86400 + h * 3600 + mi * 60 + s).checked_mul(1_000_000_000)?.checked_add(part)
 }
 
 /// "2026-11-18T13:33:50.123456789Z" → nanoseconds since 1970.
@@ -356,6 +357,7 @@ mod tests {
         assert_eq!(parse_rfc3339("2026-11-18T13:33:50.123456789Z"), Some(1_795_008_830_123_456_789));
         assert_eq!(parse_rfc3339("2026-11-18T13:33:50Z"), Some(1_795_008_830_000_000_000));
         assert_eq!(stamp(T.as_bytes()), Some(1_795_008_830_123_456_789));
+        assert_eq!(parse_rfc3339("0001-01-01T00:00:00Z"), None, "Docker's word for never");
         assert_eq!((parse_rfc3339("yesterday"), stamp(b"2026"), local_time(0).as_str()), (None, None, ""));
         assert_eq!(local_time(1_795_008_830_123_456_789).len(), 8);
     }
