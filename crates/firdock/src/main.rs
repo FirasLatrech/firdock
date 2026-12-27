@@ -1,5 +1,7 @@
 mod daemon;
 mod import;
+mod k8s;
+mod kubeconfig;
 mod lists;
 mod machine;
 mod vm;
@@ -33,6 +35,7 @@ Usage: firdock <command>
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
   import        Copy images, volumes and containers from OrbStack or Docker Desktop
+  k8s ...       Run a Kubernetes cluster (see `firdock k8s`)
 
   machine ...   Create and manage Linux machines (see `firdock machine`)
   shell [name]  Open a shell in a machine (-u user, -w dir)
@@ -232,6 +235,7 @@ fn main() {
             .ok_or_else(|| "Not running.".to_string()),
         Some("setup") => setup(&p),
         Some("import") => import::command(&p, &args[1..]),
+        Some("k8s") => k8s::command(&p, &args[1..]),
         Some("machine") => machine::command(&p, &args[1..]),
         Some("shell") => exit_with(machine::shell(&p, &args[1..])),
         Some("run") => exit_with(machine::run(&p, &args[1..])),

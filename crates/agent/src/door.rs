@@ -7,7 +7,7 @@
 //
 // Whatever isn't a plain request like the docker command sends them takes the usual way.
 
-use crate::late;
+use crate::{k8s, late};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
@@ -235,12 +235,16 @@ impl Talk {
         }
         hold &= brief.values().any(|c| c.ended.is_some());
         drop(brief);
-        if early {
-            let line = find(all, b"\r\n").unwrap_or(0);
-            let first = String::from_utf8_lossy(&all[..line]).replace("condition=removed", "condition=next-exit");
-            let shift = first.len() - line;
-            all.splice(..line, first.into_bytes());
-            return self.rest(all, end + shift, length, upgrade, chunked, hold);
+        let line = &head[..head.find("\r\n").unwrap_or(0)];
+        let changed = match parts[..] {
+            _ if early => Some(line.replace("condition=removed", "condition=next-exit")),
+            ["containers", what @ ("json" | "prune")] => k8s::without_pods(target, what).map(|t| line.replacen(target, &t, 1)),
+            _ => None,
+        };
+        let (old, mut end) = (line.len(), end);
+        if let Some(line) = changed {
+            end = end - old + line.len();
+            all.splice(..old, line.into_bytes());
         }
         self.rest(all, end, length, upgrade, chunked, hold)
     }

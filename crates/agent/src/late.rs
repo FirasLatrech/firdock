@@ -73,15 +73,21 @@ fn journal(on: bool, dir: &str, dir_mode: u32, name: &str, mode: u32) -> Result<
     File::open(dir)?.sync_all()
 }
 
+/// Files made in this folder from now on journal their data.
+pub fn journal_folder(dir: &str) -> Result<()> {
+    let folder = File::open(dir)?;
+    let set = flags(&folder)? | JOURNAL_DATA;
+    match unsafe { libc::ioctl(folder.as_raw_fd(), 0x40086602u32 as _, &set) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Has to come before Docker starts. With `on` its syncs are late, and `on_disk` waits until they're done.
 pub fn start(on: bool) -> Result<()> {
     let (pending, commit) = (File::open(COMMIT_LATE)?, OpenOptions::new().write(true).open(COMMIT_LATE)?);
     DirBuilder::new().recursive(true).mode(0o700).create(JOURNALED)?;
-    let folder = File::open(JOURNALED)?;
-    let set = flags(&folder)? | JOURNAL_DATA;
-    if unsafe { libc::ioctl(folder.as_raw_fd(), 0x40086602u32 as _, &set) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    journal_folder(JOURNALED)?;
     for (dir, dir_mode, name, mode) in DATABASES {
         journal(on, dir, dir_mode, name, mode)?;
     }

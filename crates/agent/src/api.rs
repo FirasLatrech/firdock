@@ -32,6 +32,26 @@ fn done(r: Result<(), String>) -> Value {
     }
 }
 
+// Runs a long job and passes on what it says. It keeps going if the client disconnects, so cleanup still runs.
+async fn with_progress<T, F>(s: &mut UnixStream, job: impl FnOnce(mpsc::UnboundedSender<String>) -> F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let mut job = tokio::spawn(job(tx));
+    let result = loop {
+        tokio::select! {
+            Some(m) = rx.recv() => { send(s, json!({"progress": m})).await; }
+            r = &mut job => break r,
+        }
+    };
+    while let Ok(m) = rx.try_recv() {
+        send(s, json!({"progress": m})).await;
+    }
+    result.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 pub async fn serve(mut s: UnixStream) {
     let Some(line) = crate::read_line(&mut s).await else { return };
     let Ok(req) = serde_json::from_str::<Value>(&line) else {
@@ -53,26 +73,24 @@ pub async fn serve(mut s: UnixStream) {
             Err(e) => json!({"error": e}),
         },
         "create" => {
-            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             let req2 = req.clone();
-            let mut job = tokio::spawn(async move {
+            let job = |tx: mpsc::UnboundedSender<String>| async move {
                 let mut progress = move |m: String| {
                     let _ = tx.send(m);
                 };
                 machines::create(&req2, &mut progress).await
-            });
-            // The job keeps going if the client disconnects, so cleanup still runs.
-            let result = loop {
-                tokio::select! {
-                    Some(m) = rx.recv() => { send(&mut s, json!({"progress": m})).await; }
-                    r = &mut job => break r,
-                }
             };
-            while let Ok(m) = rx.try_recv() {
-                send(&mut s, json!({"progress": m})).await;
-            }
-            done(result.unwrap_or_else(|e| Err(e.to_string())))
+            done(with_progress(&mut s, job).await)
         }
+        "k8s" => match req["do"].as_str() {
+            Some("start") => match with_progress(&mut s, crate::k8s::start).await {
+                Ok(v) => json!({"ok": v}),
+                Err(e) => json!({"error": e}),
+            },
+            Some("stop") => done(crate::k8s::stop().await),
+            Some("delete") => done(crate::k8s::delete().await),
+            _ => json!({"ok": crate::k8s::status()}),
+        },
         "start" => done(machines::start(&name).await),
         "stop" => done(machines::stop(&name).await),
         "restart" => {

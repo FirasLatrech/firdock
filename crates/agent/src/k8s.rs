@@ -1,0 +1,450 @@
+// Kubernetes: one k3s process in the VM, whose pods are run by Docker, so every image Docker has is there.
+//
+// It's off until someone starts it, and nothing of it is there until then. k3s only does what nothing here does
+// already: the API, scheduling, and running pods. Names, volumes, load balancers and Ingress come from the agent,
+// so an empty cluster has no pods. If nothing runs in it when the VM stops, it waits for someone to ask for it.
+mod api;
+mod docker;
+mod services;
+mod volumes;
+
+pub use docker::changed as docker_changed;
+pub use services::{answer, hosts, route};
+
+use crate::{late, state};
+use api::Api;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc::UnboundedSender, watch, Mutex};
+
+// To update: take the version of k3s's `stable` channel and the digest of its image, and run scripts/e2e-k8s.sh.
+const VERSION: &str = "v1.37.4+k3s1";
+const DIGEST: &str = "sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a";
+
+const DIR: &str = "/data/k8s";
+/// It's meant to run.
+const ON: &str = "/data/k8s/on";
+/// Nothing ran in it when the VM stopped.
+const EMPTY: &str = "/data/k8s/empty";
+const LOG: &str = "/data/k8s/k3s.log";
+const MAX_LOG: u64 = 10 * 1024 * 1024;
+const NODE: &str = "firdock";
+/// An address of its own, so it doesn't matter when the VM's changes.
+const API: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 19, 249, 2), 6443);
+const READY: Duration = Duration::from_secs(120);
+const STOP: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(50);
+
+type Res<T = ()> = Result<T, String>;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Cluster {
+    /// Someone has started it, and not stopped it since.
+    on: bool,
+    /// It should be running now.
+    wanted: bool,
+    running: bool,
+    ready: bool,
+}
+
+static CLUSTER: LazyLock<watch::Sender<Cluster>> = LazyLock::new(Default::default);
+/// One start, stop or delete at a time.
+static CHANGE: Mutex<()> = Mutex::const_new(());
+
+fn set(f: impl FnOnce(&mut Cluster)) {
+    CLUSTER.send_if_modified(|c| {
+        let before = *c;
+        f(c);
+        *c != before
+    });
+    state::changed();
+}
+
+async fn until(what: impl FnMut(&Cluster) -> bool) -> Cluster {
+    CLUSTER.subscribe().wait_for(what).await.map_or(Cluster::default(), |c| *c)
+}
+
+async fn sh(script: &str) -> Res<String> {
+    let out = Command::new("sh").args(["-c", script]).stdin(Stdio::null()).output().await.map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().last().unwrap_or("failed").to_string())
+}
+
+fn installed() -> Option<String> {
+    fs::read_to_string(format!("{DIR}/bin/version")).ok()
+}
+
+// Takes the programs out of k3s's own image, which Docker checks against the digest. The image isn't kept.
+async fn fetch() -> Res {
+    crate::connect_docker().await.ok_or("Docker didn't start")?;
+    let script = format!(
+        r#"set -eo pipefail; mkdir -p {DIR}; cd {DIR}; rm -rf new; mkdir new
+        docker() {{ curl -sS --unix-socket {sock} "$@"; }}
+        pulled=$(docker -X POST 'http://d/images/create?fromImage=rancher/k3s&tag={DIGEST}')
+        case "$pulled" in *'"error"'* | *'"message"'*) echo "$pulled" | sed -n 's/.*"\(message\|error\)":"\(.*\)".*/\2/p' | tail -1 >&2; exit 1;; esac
+        id=$(docker -H 'Content-Type: application/json' -d '{{"Image":"rancher/k3s@{DIGEST}"}}' http://d/containers/create | sed 's/.*"Id":"\([0-9a-f]*\)".*/\1/')
+        docker "http://d/containers/$id/archive?path=/bin" | tar -x -C new --strip-components=1 \
+            bin/k3s bin/kubectl bin/cni bin/bridge bin/host-local bin/loopback bin/portmap bin/conntrack
+        docker -X DELETE "http://d/containers/$id"; docker -X DELETE 'http://d/images/rancher/k3s@{DIGEST}' >/dev/null
+        printf %s '{VERSION}' > new/version; sync -f new; rm -rf bin; mv new bin"#,
+        sock = crate::DOCKER_SOCK
+    );
+    sh(&script).await.map(|_| ()).map_err(|e| format!("couldn't download Kubernetes: {e}"))
+}
+
+// Pods are on a bridge of their own. Its rules are here instead of being made again for each pod.
+const RULES: [&str; 3] = [
+    "nat POSTROUTING -s 10.42.0.0/16 ! -o cni0 -j MASQUERADE",
+    "filter FORWARD -i cni0 -j ACCEPT",
+    "filter FORWARD -o cni0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+];
+
+fn network() -> Value {
+    json!({"cniVersion": "1.0.0", "name": "firdock", "plugins": [
+        {"type": "bridge", "bridge": "cni0", "isDefaultGateway": true, "forceAddress": true, "hairpinMode": true,
+         "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.42.0.0/24"}]], "dataDir": "/run/cni/networks"}},
+        {"type": "portmap", "capabilities": {"portMappings": true}},
+    ]})
+}
+
+fn kubelet() -> Value {
+    json!({
+        "apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration",
+        "address": API.ip(),
+        "clusterDNS": ["198.19.249.1"],
+        // The images are Docker's. The kubelet must never clean them up.
+        "imageGCHighThresholdPercent": 100, "imageGCLowThresholdPercent": 99,
+        "makeIPTablesUtilChains": false,
+        // How much is in each volume, counted file by file every minute.
+        "volumeStatsAggPeriod": "-1s",
+    })
+}
+
+fn arguments() -> Vec<String> {
+    let sock = docker::SOCK;
+    let mut all: Vec<String> = [
+        "server", "--docker", "--disable-cloud-controller", "--disable-helm-controller", "--disable-network-policy",
+        "--flannel-backend=none", "--egress-selector-mode=disabled",
+        "--disable=coredns,servicelb,traefik,local-storage,metrics-server,runtimes,gateway-api-crd",
+        "--write-kubeconfig=/run/firdock/kubeconfig",
+    ]
+    .map(String::from)
+    .to_vec();
+    all.extend([
+        format!("--container-runtime-endpoint={sock}"),
+        format!("--data-dir={DIR}/k3s"),
+        format!("--node-name={NODE}"),
+        format!("--node-ip={}", API.ip()),
+        format!("--bind-address={}", API.ip()),
+        format!("--https-listen-port={}", API.port()),
+        // What has been confirmed is on the disk (late.rs).
+        format!("--datastore-endpoint=sqlite://{DIR}/k3s/server/db/state.db?_journal_mode=WAL&_synchronous=FULL&_busy_timeout=30000&_txlock=immediate&_stmt_cache_size=20&cache=shared"),
+        format!("--kubelet-arg=root-dir={DIR}/kubelet"),
+    ]);
+    // There's nobody to agree with on who leads.
+    all.extend(["controller-manager", "scheduler"].map(|c| format!("--kube-{c}-arg=leader-elect=false")));
+    all.push("--kube-proxy-arg=nodeport-addresses=198.19.249.2/32".into());
+    all.push("--kube-proxy-arg=iptables-localhost-nodeports=false".into());
+    all
+}
+
+async fn prepare() -> Res {
+    let db = format!("{DIR}/k3s/server/db");
+    let kubelet_d = format!("{DIR}/k3s/agent/etc/kubelet.conf.d");
+    let show = |e: std::io::Error| e.to_string();
+    for d in ["etc", "kubelet", "cni/net.d", "logs", "volumes"].map(|d| format!("{DIR}/{d}")).iter().chain([&db, &kubelet_d, &"/run/cni".into(), &"/var/log/pods".into()]) {
+        fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
+    }
+    late::journal_folder(&db).map_err(show)?;
+    let _ = std::os::unix::fs::symlink("../bin", format!("{DIR}/cni/bin"));
+    fs::write(format!("{DIR}/cni/net.d/10-firdock.conflist"), network().to_string()).map_err(show)?;
+    fs::write(format!("{kubelet_d}/50-firdock.conf"), kubelet().to_string()).map_err(show)?;
+    let rules = RULES.map(|r| r.split_once(' ').unwrap_or_default()).map(|(t, r)| format!("iptables -w -t {t} -C {r} 2>/dev/null || iptables -w -t {t} -A {r}")).join("\n");
+    sh(&format!("mountpoint -q /var/log/pods || mount --bind {DIR}/logs /var/log/pods; ip addr replace {}/32 dev lo; {rules}", API.ip())).await.map(|_| ())
+}
+
+fn spawn() -> std::io::Result<Child> {
+    let group = crate::control_group("k8s")?;
+    if fs::metadata(LOG).is_ok_and(|m| m.len() > MAX_LOG) {
+        fs::remove_file(LOG)?;
+    }
+    let log = fs::OpenOptions::new().append(true).create(true).open(LOG)?;
+    let mut k3s = Command::new(format!("{DIR}/bin/k3s"));
+    k3s.args(arguments()).current_dir(DIR).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    k3s.env("PATH", format!("/usr/sbin:/usr/bin:/sbin:/bin:{DIR}/bin")).env("GOGC", "50").env("GOMAXPROCS", "4");
+    // Nobody renews certificates of a cluster that's only looked at now and then.
+    k3s.env("CATTLE_NEW_SIGNED_CERT_EXPIRATION_DAYS", "3650");
+    let fd = group.as_raw_fd();
+    unsafe { k3s.pre_exec(move || crate::join_group(fd)) };
+    k3s.spawn()
+}
+
+// Sees to everything k3s leaves to the agent, for as long as one k3s runs.
+async fn attend() {
+    let api = loop {
+        if let Some(api) = Api::new() {
+            if api.healthy().await {
+                break api;
+            }
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    let class = json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "IngressClass", "spec": {"controller": "firdock.dev/ingress"},
+        "metadata": {"name": services::CLASS, "annotations": {"ingressclass.kubernetes.io/is-default-class": "true"}},
+    });
+    api.create("/apis/storage.k8s.io/v1/storageclasses", &volumes::class()).await;
+    api.create("/apis/networking.k8s.io/v1/ingressclasses", &class).await;
+    set(|c| c.ready = true);
+    let announce = |group: &'static str, kind: &'static str| {
+        let api = api.clone();
+        move |all: &api::Objects| {
+            for path in services::unannounced(kind, all) {
+                let api = api.clone();
+                tokio::spawn(async move { api.change(&format!("{group}/{path}"), &json!({"status": {"loadBalancer": {"ingress": [{"hostname": "localhost"}]}}})).await });
+            }
+        }
+    };
+    let (services_told, ingresses_told) = (announce("/api/v1", "services"), announce("/apis/networking.k8s.io/v1", "ingresses"));
+    tokio::join!(
+        api.follow("/api/v1/services", |all| {
+            services::set_services(all);
+            state::changed();
+            services_told(all);
+        }),
+        api.follow("/apis/discovery.k8s.io/v1/endpointslices", services::set_endpoints),
+        api.follow("/apis/networking.k8s.io/v1/ingresses", |all| {
+            services::set_ingresses(all);
+            state::changed();
+            ingresses_told(all);
+        }),
+        api.follow("/api/v1/persistentvolumeclaims", |all| volumes::provide(&api, all)),
+        api.follow("/api/v1/persistentvolumes", |all| volumes::remove(&api, all)),
+    );
+}
+
+async fn end(k3s: &mut Child) {
+    if let Some(pid) = k3s.id() {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    // Its database is made for being cut off at any time.
+    if tokio::time::timeout(STOP, k3s.wait()).await.is_err() {
+        let _ = k3s.kill().await;
+    }
+}
+
+/// Finds out what was before the VM stopped. Comes before anyone can ask for it.
+pub fn load() {
+    let on = Path::new(ON).exists();
+    set(|c| (c.on, c.wanted) = (on, on && !Path::new(EMPTY).exists()));
+}
+
+/// Runs k3s whenever it's wanted.
+pub async fn run() {
+    loop {
+        until(|c| c.wanted).await;
+        set(|c| c.running = true);
+        let _ = fs::remove_file(EMPTY);
+        let front = tokio::spawn(docker::serve());
+        if let Err(e) = prepare().await {
+            eprintln!("agent: Kubernetes: {e}");
+        }
+        while CLUSTER.borrow().wanted {
+            match spawn() {
+                Ok(mut k3s) => {
+                    let attending = tokio::spawn(attend());
+                    tokio::select! {
+                        r = k3s.wait() => eprintln!("agent: k3s exited ({r:?}), restarting. See {LOG}"),
+                        _ = until(|c| !c.wanted) => end(&mut k3s).await,
+                    }
+                    attending.abort();
+                }
+                Err(e) => eprintln!("agent: k3s: {e}"),
+            }
+            set(|c| c.ready = false);
+            services::clear();
+            if CLUSTER.borrow().wanted {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        front.abort();
+        set(|c| c.running = false);
+    }
+}
+
+async fn wait_ready() -> Res {
+    match tokio::time::timeout(READY, until(|c| c.ready || !c.wanted)).await {
+        Ok(c) if c.ready => Ok(()),
+        Ok(_) => Err("it was stopped again".into()),
+        Err(_) => {
+            let log = fs::read_to_string(LOG).unwrap_or_default();
+            let last = log.lines().rev().find(|l| l.contains("level=fatal") || l.contains("level=error")).or(log.lines().last()).unwrap_or("");
+            Err(format!("Kubernetes didn't start. The last thing it said: {last}"))
+        }
+    }
+}
+
+pub async fn start(progress: UnboundedSender<String>) -> Res<Value> {
+    let _one = CHANGE.lock().await;
+    let old = installed();
+    if old.as_deref() != Some(VERSION) {
+        let _ = progress.send(format!("Downloading Kubernetes {VERSION} (85 MB)"));
+        match (fetch().await, old) {
+            (Ok(()), _) => {
+                set(|c| c.wanted = false);
+                until(|c| !c.running).await;
+            }
+            (Err(e), Some(old)) => drop(progress.send(format!("Staying with {old}: {e}"))),
+            (Err(e), None) => return Err(e),
+        }
+    }
+    fs::write(ON, "").map_err(|e| e.to_string())?;
+    if !CLUSTER.borrow().ready {
+        let _ = progress.send("Starting".into());
+    }
+    set(|c| (c.on, c.wanted) = (true, true));
+    wait_ready().await?;
+    let [ca, cert, key] = api::credentials().ok_or("Kubernetes has no certificates")?;
+    Ok(json!({"version": installed(), "ca": ca, "cert": cert, "key": key}))
+}
+
+// What k3s and the pods leave behind in the VM.
+const CLEAN: &str = r#"
+for ipt in iptables ip6tables; do
+    for t in nat filter mangle; do
+        rules=$($ipt-save -t $t 2>/dev/null | awk '
+            /^:(KUBE|CNI)-/ {c = substr($1, 2); chains = chains ":" c " - [0:0]\n"; gone = gone "-X " c "\n"}
+            /^-A (KUBE|CNI)-/ {next}
+            /^-A .* -j (KUBE|CNI)-/ {sub(/^-A/, "-D"); print}
+            END {printf "%s%s", chains, gone}' | LC_ALL=C sort -s -k1.1,1.1r)
+        [ -z "$rules" ] || printf '*%s\n%s\nCOMMIT\n' $t "$rules" | $ipt-restore -w --noflush
+    done
+done
+ip link del cni0 2>/dev/null
+rm -rf /run/cni/*
+grep -o ' /data/k8s/kubelet/[^ ]*' /proc/mounts | sort -ru | while read -r m; do umount -l "$(printf '%b' "$m")"; done
+umount /var/log/pods 2>/dev/null
+true
+"#;
+
+pub async fn stop() -> Res {
+    let _one = CHANGE.lock().await;
+    halt_and_clean().await
+}
+
+async fn halt_and_clean() -> Res {
+    let _ = fs::remove_file(ON);
+    let was = *CLUSTER.borrow();
+    set(|c| (c.on, c.wanted) = (false, false));
+    until(|c| !c.running).await;
+    if !was.on {
+        return Ok(());
+    }
+    remove_pods().await;
+    let undo = RULES.map(|r| r.split_once(' ').unwrap_or_default()).map(|(t, r)| format!("iptables -w -t {t} -D {r} 2>/dev/null")).join("\n");
+    sh(&format!("{undo}\n{CLEAN}")).await.map(|_| ())
+}
+
+// Containers of pods, the finished ones too. Those that run get the usual ten seconds to end.
+async fn remove_pods() {
+    let filter = "%7B%22label%22%3A%5B%22io.kubernetes.pod.uid%22%5D%7D";
+    let Some(Value::Array(all)) = state::docker_get(&format!("/containers/json?all=1&filters={filter}")).await else { return };
+    let ids: Vec<String> = all.iter().filter_map(|c| c["Id"].as_str().map(String::from)).collect();
+    let one = |id: String| async move {
+        docker::ask("POST", &format!("/containers/{id}/stop?t=10")).await;
+        docker::ask("DELETE", &format!("/containers/{id}?force=1&v=1")).await;
+    };
+    let tasks: Vec<_> = ids.into_iter().map(|id| tokio::spawn(one(id))).collect();
+    for t in tasks {
+        let _ = t.await;
+    }
+}
+
+pub async fn delete() -> Res {
+    let _one = CHANGE.lock().await;
+    halt_and_clean().await?;
+    sh(&format!("rm -rf {DIR}")).await.map(|_| ())
+}
+
+pub fn status() -> Value {
+    let c = *CLUSTER.borrow();
+    let memory = fs::read_to_string("/sys/fs/cgroup/k8s/memory.current").ok().and_then(|m| m.trim().parse::<u64>().ok()).filter(|_| c.running);
+    let state = match c {
+        Cluster { ready: true, .. } => "running",
+        Cluster { wanted: true, .. } => "starting",
+        Cluster { on: true, .. } => "asleep",
+        _ => "off",
+    };
+    json!({"state": state, "version": installed(), "newer": installed().is_some_and(|v| v != VERSION).then_some(VERSION), "memory": memory, "pods": state::pods()})
+}
+
+/// What the Mac needs to know: whether it's on, and which ports to open.
+pub fn summary<'a>(containers: impl Iterator<Item = &'a Value>) -> Value {
+    let c = *CLUSTER.borrow();
+    if !c.on {
+        return Value::Null;
+    }
+    let mut ports: BTreeMap<String, Value> = BTreeMap::new();
+    for p in containers.flat_map(services::host_ports).chain(services::on_mac()) {
+        ports.insert(format!("{} {}", p["proto"], p["port"]), p);
+    }
+    json!({"ready": c.ready, "ports": ports.into_values().collect::<Vec<_>>()})
+}
+
+pub fn is_name(name: &str) -> bool {
+    CLUSTER.borrow().on && services::is_name(name)
+}
+
+/// Whether web requests for this host lead to the cluster.
+pub fn serves(host: &str) -> bool {
+    services::hosts_match(host)
+}
+
+/// The request for Docker's containers without those of pods, if there can be any.
+pub fn without_pods(target: &str, what: &str) -> Option<String> {
+    docker::without_pods(target, what).filter(|_| CLUSTER.borrow().on)
+}
+
+/// A connection to the API, once it's there. Whoever asks for it starts a cluster that was left empty.
+pub async fn connect() -> Option<TcpStream> {
+    if !CLUSTER.borrow().on {
+        return None;
+    }
+    set(|c| c.wanted = c.on);
+    wait_ready().await.ok()?;
+    TcpStream::connect(API).await.ok()
+}
+
+/// Whether anything of someone's is in it that runs, or will run by itself. When in doubt it is.
+pub async fn busy() -> bool {
+    if !CLUSTER.borrow().running {
+        return false;
+    }
+    let Some(api) = Api::new() else { return true };
+    let some = |list: Option<Value>| list.is_none_or(|l| l["items"].as_array().is_none_or(|i| !i.is_empty()));
+    some(api.get("/api/v1/pods?limit=1&fieldSelector=status.phase%21%3DSucceeded%2Cstatus.phase%21%3DFailed").await) || some(api.get("/apis/batch/v1/cronjobs?limit=1").await)
+}
+
+/// The VM stops. The cluster comes back with it, unless it's empty.
+pub async fn halt() {
+    if !CLUSTER.borrow().running {
+        return;
+    }
+    if !busy().await {
+        let _ = fs::write(EMPTY, "");
+    }
+    set(|c| c.wanted = false);
+    until(|c| !c.running).await;
+}

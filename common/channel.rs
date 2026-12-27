@@ -25,7 +25,12 @@ pub fn dns_port() -> u16 {
     if stable() { 15353 } else { 15354 }
 }
 
-/// The Docker context `firdock setup` creates.
+/// Where kubectl finds the cluster on this Mac.
+pub fn k8s_port() -> u16 {
+    if stable() { 36443 } else { 36444 }
+}
+
+/// The Docker context `firdock setup` creates, and the Kubernetes one.
 pub fn context() -> &'static str {
     if stable() { "firdock" } else { "firdock-dev" }
 }

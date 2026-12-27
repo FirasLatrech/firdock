@@ -2,7 +2,7 @@
 //
 // Listing containers is expensive: for each one dockerd reads its image's manifests from containerd
 // again. So Docker is asked once per real change, and only about the containers that changed.
-use crate::{docker_wanted, machines, DOCKER_SOCK};
+use crate::{docker_wanted, k8s, machines, DOCKER_SOCK};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -54,7 +54,7 @@ pub async fn docker_get(path: &str) -> Option<Value> {
     serde_json::from_slice(&buf[at + 4..]).ok()
 }
 
-fn query(json: &str) -> String {
+pub fn query(json: &str) -> String {
     json.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -74,6 +74,7 @@ impl Change {
     fn add(&mut self, line: &str) {
         let Ok(e) = serde_json::from_str::<Value>(line) else { return };
         let actor = &e["Actor"];
+        k8s::docker_changed(e["Type"] == "image");
         let id = match e["Type"].as_str() {
             Some("container") => {
                 if e["Action"] == "destroy" {
@@ -103,10 +104,29 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
+fn first_process(id: &str) -> Option<String> {
+    Some(std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok()?.trim().to_string())
+}
+
+/// The control group a running container is in.
+pub fn cgroup(id: &str) -> Option<String> {
+    let groups = std::fs::read_to_string(format!("/proc/{}/cgroup", first_process(id)?)).ok()?;
+    Some(groups.lines().find_map(|l| l.strip_prefix("0::"))?.to_string())
+}
+
+fn is_pods(container: &Value) -> bool {
+    container["Labels"]["io.kubernetes.pod.uid"].is_string()
+}
+
+/// How many pods run. Each has one container that only holds it together.
+pub fn pods() -> usize {
+    DOCKER.lock().unwrap().containers.values().filter(|c| c["Labels"]["io.kubernetes.docker.type"] == "podsandbox").count()
+}
+
 // The Mac folders a container sees, as the kernel mounted them. What Docker was asked to mount doesn't tell:
 // a volume can lead to a Mac folder too, and mounting `/` brings all of them along.
 fn mac_folders(id: &str) -> BTreeSet<String> {
-    let mounts = std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok().and_then(|pid| std::fs::read_to_string(format!("/proc/{}/mountinfo", pid.trim())).ok());
+    let mounts = first_process(id).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok());
     // It may see any of them. If it has just stopped, the next event says so.
     mounts.map_or(BTreeSet::from(["/".to_string()]), |m| shared_folders(&m))
 }
@@ -207,9 +227,12 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
         // Subscribing before the full list means a change in between can't be missed.
         if let Some(mut events) = subscribe().await {
             crate::door::forget();
+            for images in [true, false] {
+                k8s::docker_changed(images);
+            }
             let mut change = Change::all();
             while apply(&change).await {
-                let containers: Vec<Value> = sorted(&DOCKER.lock().unwrap()).into_iter().cloned().collect();
+                let containers: Vec<Value> = sorted(&DOCKER.lock().unwrap()).into_iter().filter(|c| !is_pods(c)).cloned().collect();
                 on_change(&containers);
                 // The way in must be open before the Mac hears about the port.
                 let direct = crate::ports::publish(&containers).await;
@@ -251,6 +274,7 @@ fn snapshot() -> String {
         "direct": d.direct,
         "machines": machines::list(),
         "ports": machines::ports(),
+        "k8s": k8s::summary(d.containers.values()),
     })
     .to_string()
 }

@@ -41,9 +41,9 @@ impl Lists {
         Lists { file, kept: Mutex::new(Kept { saved, live: HashMap::new() }) }
     }
 
-    /// The machines as they were when the VM last ran.
-    pub async fn machines(&self) -> Value {
-        self.kept.lock().await.saved.as_ref().map_or(Value::Null, |s| s["machines"].clone())
+    /// The machines, or the cluster, as they were when the VM last ran.
+    pub async fn last(&self, what: &str) -> Value {
+        self.kept.lock().await.saved.as_ref().map_or(Value::Null, |s| s[what].clone())
     }
 
     /// The lists, or None when Docker would have to be started to know them.
@@ -96,6 +96,7 @@ impl Lists {
         let all = KINDS.map(|k| k.name);
         let Some(mut lists) = self.get(Some(vm), guest, &all).await else { return };
         lists["machines"] = json!(guest["machines"]);
+        lists["k8s"] = json!(guest["k8s"]);
         // How Docker introduces itself, for `answer`.
         let kept = |h: &&str| ["api-version", "docker-experimental", "ostype", "server", "builder-version", "swarm"].iter().any(|k| h.to_lowercase().starts_with(&format!("{k}:")));
         if let Some((head, _)) = docker_ask(vm, "HEAD", "/_ping").await {
@@ -120,7 +121,7 @@ mod tests {
         let asleep = json!({"docker": false});
         let got = lists.get(None, &asleep, &["containers"]).await.unwrap();
         assert_eq!(got, json!({"containers": [{"Id": "a"}]}));
-        assert_eq!(lists.machines().await, json!([{"name": "m"}]));
+        assert_eq!(lists.last("machines").await, json!([{"name": "m"}]));
         // It doesn't know how Docker introduces itself, so it can't speak for it.
         assert!(lists.answer("/containers/json", false).await.is_none());
         // Docker has been asked for but hasn't answered yet, so what was saved is still the best answer.
