@@ -220,7 +220,7 @@ impl Root {
                 })))
                 .child(name("file-name", &p.name).flex_1().text_color(text()))
                 .child(div().flex_none().mr_2().text_color(muted()).child(data::fmt_bytes(p.size)))
-                .child(button("save", "Save to Downloads", false).h(px(24.)).px_2().rounded_md().text_xs().on_click(cx.listener(move |r, _, _, cx| r.save_file(t.clone(), path.clone(), cx))));
+                .child(button("save", "Save to Downloads", false).h(px(24.)).px_2().rounded_md().text_xs().on_click(cx.listener(move |r, _, _, cx| r.save_out(t.clone(), path.clone(), cx))));
             let body: AnyElement = match &p.pane {
                 None => empty_state("note", "Not a text file", "It can't be shown here, but you can save it.").into_any_element(),
                 Some(pane) if pane.read(cx).count() == 0 => empty_state("note", "Empty file", "There's nothing in it.").into_any_element(),
@@ -273,6 +273,10 @@ impl Root {
             .text_xs()
             .child(crumbs)
             .when(slow, |d| d.child(div().flex_none().text_color(muted()).child("Loading…")))
+            .when(target.kind != "machine", |d| {
+                let t = target.clone();
+                d.child(icon_button("files-in", "upload", 12., "Copy files in").on_click(cx.listener(move |r, _, _, cx| r.choose_files_in(t.clone(), cx))))
+            })
             .child(icon_button("files-refresh", "refresh", 12., tip_keys("Refresh", "⌘R")).on_click(cx.listener(move |r, _, _, cx| r.load_files(t.clone(), path_now.clone(), cx))));
         let count = f.entries.len();
         let body: AnyElement = if let Some(e) = f.error.clone() {
@@ -301,16 +305,29 @@ impl Root {
                 .into_any_element()
         };
         let cut = self.files.as_ref().is_some_and(|f| f.truncated);
-        div().flex().flex_col().flex_1().min_h_0().child(bar).child(body).when(cut, |d| d.child(foot("These are the first 5,000 items."))).into_any_element()
+        let t = target.clone();
+        div()
+            .id("files-page")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(Hsla::from(accent()).opacity(0.08)))
+            .on_drop(cx.listener(move |r, dropped: &ExternalPaths, _, cx| r.copy_files_in(t.clone(), dropped.paths().to_vec(), cx)))
+            .child(bar).child(body).when(cut, |d| d.child(foot("These are the first 5,000 items."))).into_any_element()
     }
 
     fn file_row(&self, i: usize, focused: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let f = self.files.as_ref()?;
         let e = f.entries.get(i)?;
         let (dir, on) = (e.kind == "dir", f.picked == Some(i));
+        // Of a machine only files can be saved, and that's offered where they're shown.
+        let out = (f.target.kind != "machine" && matches!(e.kind.as_str(), "file" | "dir")).then(|| (f.target.clone(), join_path(&f.path, &e.name)));
+        let group = SharedString::from(format!("file-{i}"));
         Some(
             div()
                 .id(("file", i))
+                .group(group.clone())
                 .w_full()
                 .flex()
                 .items_center()
@@ -325,6 +342,12 @@ impl Root {
                 .child(name(format!("fn-{i}"), &e.name).flex_1().text_color(text()))
                 .children(e.target.as_ref().map(|t| div().flex_shrink().min_w_0().truncate().text_xs().text_color(muted()).child(format!("→ {t}"))))
                 .when(e.kind == "file", |d| d.child(div().flex_none().text_xs().text_color(muted()).child(data::fmt_bytes(e.size))))
+                .children(out.map(|(t, path)| {
+                    icon_button(format!("file-out-{i}"), "download", 11., "Save to Downloads").opacity(0.).group_hover(group, |s| s.opacity(1.)).on_click(cx.listener(move |r, _, _, cx| {
+                        cx.stop_propagation();
+                        r.save_out(t.clone(), path.clone(), cx)
+                    }))
+                }))
                 .on_click(cx.listener(move |t, _, window, cx| {
                     window.focus(&t.files_focus);
                     t.open_entry(i, cx);

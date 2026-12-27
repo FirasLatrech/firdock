@@ -18,13 +18,15 @@ pub(super) enum Row {
     Build(String),
     /// A machine that's being made.
     Making,
+    /// An image on its way, or one that didn't come, by the number of its job.
+    Pull(String),
 }
 
 impl Row {
     /// What tells it from the others in its section.
     pub(super) fn key(&self) -> &str {
         match self {
-            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) | Row::Network(k) | Row::Build(k) => k,
+            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) | Row::Network(k) | Row::Build(k) | Row::Pull(k) => k,
             Row::Making => "",
         }
     }
@@ -32,17 +34,17 @@ impl Row {
 
 /// What a row shows.
 pub(super) struct Face {
-    pub(super) badge: AnyElement,
-    pub(super) title: String,
+    pub badge: AnyElement,
+    pub title: String,
     /// The second line, and its colour when it isn't the usual one.
-    pub(super) sub: String,
-    pub(super) tint: Option<Rgba>,
-    pub(super) actions: Vec<AnyElement>,
+    pub sub: String,
+    pub tint: Option<Rgba>,
+    pub actions: Vec<AnyElement>,
 }
 
 impl Root {
     /// The rows of the section, top to bottom, as far as the filter lets them through.
-    pub(super) fn rows(&self) -> Vec<Row> {
+    pub(super) fn rows(&self, cx: &App) -> Vec<Row> {
         match self.section {
             Section::Containers => {
                 let shown: Vec<&Container> = self.containers.iter().filter(|c| self.matches(&c.name) || self.matches(&c.image) || c.project.as_ref().is_some_and(|p| self.matches(p))).collect();
@@ -58,9 +60,11 @@ impl Root {
                     }
                 }
                 rows.extend(shown.iter().filter(|c| c.project.is_none()).map(|c| Row::Container(c.id.clone(), false)));
+                rows.extend(self.projects_down().into_iter().filter(|p| self.matches(p)).map(Row::Project));
                 rows
             }
-            Section::Images => self.images.iter().filter(|i| self.matches(&i.name) || i.tags.iter().any(|t| self.matches(t))).map(|i| Row::Image(i.id.clone())).collect(),
+            Section::CleanUp => Vec::new(),
+            Section::Images => self.pulls(cx).into_iter().chain(self.images.iter().filter(|i| self.matches(&i.name) || i.tags.iter().any(|t| self.matches(t))).map(|i| Row::Image(i.id.clone()))).collect(),
             Section::Volumes => self.volumes.iter().filter(|v| self.matches(&v.name)).map(|v| Row::Volume(v.name.clone())).collect(),
             Section::Machines => {
                 let making = self.creating.is_some().then_some(Row::Making);
@@ -80,7 +84,8 @@ impl Root {
                 Some(id) => self.containers.iter().find(|c| c.id == *id).map(|c| Row::Container(id.clone(), c.project.is_some())),
                 None => self.selected_project.clone().map(Row::Project),
             },
-            Section::Images => self.selected_image.clone().map(Row::Image),
+            Section::Images => self.selected_image.clone().map(Row::Image).or_else(|| self.actions.pull.map(|p| Row::Pull(p.to_string()))),
+            Section::CleanUp => None,
             Section::Volumes => self.selected_volume.clone().map(Row::Volume),
             Section::Machines => self.selected_machine.clone().map(Row::Machine),
             Section::Networks => self.networks.selected.clone().map(Row::Network),
@@ -103,6 +108,7 @@ impl Root {
             Row::Machine(name) => self.selected_machine = Some(name.clone()),
             Row::Network(id) => self.networks.selected = Some(id.clone()),
             Row::Build(id) => self.builds.selected = Some(id.clone()),
+            Row::Pull(id) => (self.selected_image, self.actions.pull) = (None, id.parse().ok()),
             Row::Making => {}
         }
         self.keep_tab();
@@ -112,7 +118,7 @@ impl Root {
 
     fn click_row(&mut self, row: &Row, e: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus);
-        let order: Vec<String> = self.rows().iter().map(|r| r.key().to_string()).collect();
+        let order: Vec<String> = self.rows(cx).iter().map(|r| r.key().to_string()).collect();
         if !self.row_clicked(self.section, row.key(), &order, e.modifiers(), cx) {
             self.pick(row, cx);
         }
@@ -135,7 +141,7 @@ impl Root {
     /// The keys of the list: arrows, the ends, folding, Return for the page, and letters for the filter.
     pub(super) fn list_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        let rows = self.rows();
+        let rows = self.rows(cx);
         let current = self.current();
         let at = current.as_ref().and_then(|c| rows.iter().position(|r| r == c));
         let last = rows.len().saturating_sub(1);
@@ -210,7 +216,7 @@ impl Root {
     /// From the filter down into the list, to the first row if the open one isn't there.
     pub(super) fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.list_focus);
-        let rows = self.rows();
+        let rows = self.rows(cx);
         let at = self.current().and_then(|c| rows.iter().position(|r| *r == c));
         if let (None, Some(first)) = (at, rows.first()) {
             self.pick(first, cx);
@@ -219,14 +225,14 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn show_current(&self) {
-        if let Some(i) = self.current().and_then(|c| self.rows().iter().position(|r| *r == c)) {
+    pub(super) fn show_current(&self, cx: &App) {
+        if let Some(i) = self.current().and_then(|c| self.rows(cx).iter().position(|r| *r == c)) {
             self.list_scroll.scroll_to_item(i, ScrollStrategy::Center);
         }
     }
 
     pub(super) fn render_rows(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.rows();
+        let rows = self.rows(cx);
         let body = if rows.is_empty() {
             no_matches().into_any_element()
         } else {
@@ -320,6 +326,9 @@ impl Root {
             }
             Row::Project(p) => {
                 let members: Vec<Container> = self.containers.iter().filter(|c| c.project.as_ref() == Some(p)).cloned().collect();
+                if members.is_empty() {
+                    return Some(self.down_face(p, group, cx));
+                }
                 let on = members.iter().filter(|c| c.running()).count();
                 let failed = members.iter().filter(|c| c.trouble().is_some()).count();
                 let (name, stop) = (p.clone(), on > 0);
@@ -336,7 +345,7 @@ impl Root {
                                 t.run_project(&name, if stop { "stop" } else { "start" }, cx);
                             }))
                             .into_any_element(),
-                        self.delete_action(row, "Delete project", group, cx),
+                        self.delete_action(row, "Take down…", group, cx),
                     ],
                 }
             }
@@ -350,7 +359,7 @@ impl Root {
                     title: repo,
                     sub: [Some(tag).filter(|t| !t.is_empty()), more, Some(data::fmt_bytes(i.size)), i.in_use.then(|| "in use".to_string())].into_iter().flatten().collect::<Vec<_>>().join(" · "),
                     tint: None,
-                    actions: vec![self.delete_action(row, "Delete image", group, cx)],
+                    actions: vec![self.run_action(&i, group, cx), self.delete_action(row, "Delete image", group, cx)],
                 }
             }
             Row::Volume(v) => {
@@ -371,6 +380,7 @@ impl Root {
             }
             Row::Network(id) => self.network_face(id, group, cx)?,
             Row::Build(id) => self.build_face(id, group, cx)?,
+            Row::Pull(id) => self.pull_face(id, group, cx)?,
             Row::Making => Face {
                 badge: div().size(px(30.)).flex().items_center().justify_center().child(icon("loading", 16.).text_color(accent())).into_any_element(),
                 title: "New machine".into(),
@@ -393,7 +403,7 @@ impl Root {
 
     fn container_face(&self, c: &Container, group: &SharedString, cx: &mut Context<Self>) -> Face {
         let running = c.running();
-        let (id, domain) = (c.id.clone(), c.domain());
+        let (id, door) = (c.id.clone(), details::front_door(c));
         let busy = self.busy.get(&c.id).copied();
         let trouble = c.trouble();
         let state = match (&trouble, running) {
@@ -415,7 +425,7 @@ impl Root {
                 row_action(format!("web-{}", c.id), "globe", "Open in browser", group)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        data::open_url(&format!("https://{domain}"));
+                        crate::mac::open(&door);
                     })
                     .into_any_element(),
             );

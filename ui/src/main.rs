@@ -1,28 +1,38 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
 mod builds;
+mod cleanup;
 mod commands;
+mod compose;
 mod data;
+mod docker;
 #[cfg(feature = "drive")]
 mod drive;
 mod explain;
 mod grpc;
 mod input;
+mod inspect;
 mod keys;
 mod lines;
 mod logos;
+mod login;
 mod logs;
 mod mac;
 mod memory;
 mod menu;
 mod networks;
 mod pane;
+mod pull;
+mod recreate;
+mod run;
 mod setup;
 mod status;
 mod terminal;
 mod theme;
+mod transfer;
 mod ui;
 mod update;
 mod usage;
+mod work;
 #[path = "../../common/channel.rs"]
 pub mod channel;
 #[path = "../../common/json_text.rs"]
@@ -45,8 +55,9 @@ macro_rules! icons {
 }
 
 icons!(
-    "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "chevron_up", "close", "copy", "delete", "download", "drive", "filter", "folder",
-    "globe", "hammer", "layers", "loading", "logo", "monitor", "more", "network", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
+    "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "chevron_up", "clean", "close", "copy", "delete", "download",
+    "drive", "filter", "folder", "globe", "hammer", "layers", "loading", "logo", "monitor", "more", "network", "note", "pause", "play", "plug", "plus",
+    "refresh", "search", "settings", "shell", "stop", "upload", "x"
 );
 
 impl AssetSource for Assets {

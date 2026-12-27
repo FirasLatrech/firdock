@@ -8,12 +8,12 @@ impl Root {
     }
 
     pub(super) fn render_volume(&mut self, v: Volume, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let row = Row::Volume(v.name.clone());
+        let (menu_of, root) = (v.name.clone(), cx.entity());
         let bar = top_bar()
             .child(pane_title(v.name.clone()))
             .child(self.tab_bar(cx))
             .child(div().flex_none().w(px(4.)))
-            .child(icon_button("vol-del", "delete", 14., tip_keys("Delete volume", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_delete(&row, cx))));
+            .child(menu::button(icon_button("vol-more", "more", 14., "More"), move |_, cx| root.update(cx, |t, cx| t.volume_items(&menu_of, cx))));
         let users: Vec<(String, String, bool)> = self.containers.iter().filter(|c| c.volumes.iter().any(|x| x == &v.name)).map(|c| (c.id.clone(), c.label().to_string(), c.running())).collect();
         let content = if self.tab == Tab::Info {
             let header = detail_header(avatar(&v.name, "drive", None, None, 44.), v.name.clone(), "Volume".to_string(), Some(if users.is_empty() { ("Unused", muted()) } else { ("In use", green()) }));

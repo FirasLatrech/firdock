@@ -46,6 +46,7 @@ impl Root {
             Section::Builds | Section::Activity => 0,
             Section::Machines => machines_on,
             Section::Settings => 0,
+            Section::CleanUp => 0,
         };
         let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, cx).into_any_element()).collect();
         div()
@@ -73,6 +74,7 @@ impl Root {
             })
             .child(self.nav(cx).flex().flex_col().gap(px(2.)).mx(px(if narrow { 6. } else { 7. })).children(rows))
             .child(div().flex_1())
+            .children(self.work_line(narrow, cx))
             .when(on && !narrow, |d| {
                 d.child(
                     div().flex_none().px_2().pb_1().child(

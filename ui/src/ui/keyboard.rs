@@ -7,7 +7,7 @@ impl Root {
     /// Whether something lies over the window that has to be answered or closed first.
     pub(super) fn dialog(&self) -> bool {
         let mine = self.confirm.is_some() || self.sheet.is_some() || self.import.is_some() || self.details.is_some() || self.palette.is_some();
-        mine || self.networks.asks() || self.welcome.is_some() || self.setup.question.is_some()
+        mine || self.networks.asks() || self.welcome.is_some() || self.setup.question.is_some() || self.actions.dialog()
     }
 
     /// Gives a dialog the keyboard as it opens, and gives it back when it has closed.
@@ -20,7 +20,7 @@ impl Root {
         if open {
             self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus);
             // The other ones have a field that takes it.
-            if self.confirm.is_some() || self.import.is_some() || self.networks.picks() || self.welcome.is_some() || self.setup.question.is_some() {
+            if self.confirm.is_some() || self.import.is_some() || self.networks.picks() || self.welcome.is_some() || self.setup.question.is_some() || self.actions.ask.is_some() {
                 window.focus(&self.dialog_focus);
             }
             if let Some(field) = self.setup.field(cx) {
@@ -33,7 +33,7 @@ impl Root {
 
     /// Closes what lies on top. Escape does this, and on the bare window it goes back to the list.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() || self.networks.close() || self.setup.question.take().is_some() {
+        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() || self.actions.close_top() || self.networks.close() || self.setup.question.take().is_some() {
         } else if self.welcome.is_some() {
             self.leave_welcome(cx);
         } else if self.import.as_ref().is_some_and(|i| !i.running) {
@@ -42,7 +42,7 @@ impl Root {
             return;
         } else if self.resources {
             self.resources = false;
-        } else if self.toast.take().is_some() {
+        } else if self.toast.take().is_some() || self.drop_picked(cx) {
         } else if self.list_focus.is_focused(window) {
             // In the list it shows everything again.
             self.search_input.update(cx, |i, cx| i.clear(cx));
@@ -82,7 +82,7 @@ impl Root {
             self.search_input.update(cx, |i, cx| i.clear(cx));
             self.list_scroll = UniformListScrollHandle::new();
             self.keep_tab();
-            self.show_current();
+            self.show_current(cx);
             // Sizes are only measured while they can be seen.
             if section == Section::Volumes {
                 self.refresh.unbounded_send(()).ok();
@@ -115,12 +115,12 @@ impl Root {
     pub(super) fn tabs(&self) -> &'static [(Tab, &'static str)] {
         match (self.section, self.current()) {
             (_, None) => &[],
-            (Section::Containers, Some(Row::Project(_))) => &[(Tab::Logs, "Logs")],
+            (Section::Containers, Some(Row::Project(_))) => &[(Tab::Logs, "Logs"), (Tab::Info, "Services")],
             (Section::Containers, _) => &[(Tab::Logs, "Logs"), (Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Volumes, _) => &[(Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Machines, _) => &[(Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Builds, _) => &[(Tab::Steps, "Steps"), (Tab::Logs, "Log"), (Tab::Info, "Info")],
-            (Section::Images | Section::Networks | Section::Activity | Section::Settings, _) => &[],
+            (Section::Images | Section::Networks | Section::Activity | Section::Settings | Section::CleanUp, _) => &[],
         }
     }
 
@@ -239,7 +239,7 @@ impl Root {
 
     fn open_in_browser(&mut self, _: &OpenInBrowser, _: &mut Window, _: &mut Context<Self>) {
         if let Some(c) = self.current_container() {
-            data::open_url(&format!("https://{}", c.domain()));
+            crate::mac::open(&details::front_door(c));
         }
     }
 
@@ -281,6 +281,13 @@ impl Root {
                 }))
             })
             .when(on && self.current().is_some(), |d| d.on_action(cx.listener(|t, _: &Delete, _, cx| t.delete_current(cx))))
+            .when(on, |d| {
+                d.on_action(cx.listener(|t, _: &SelectAll, window, cx| {
+                    if t.list_focus.is_focused(window) {
+                        t.pick_all(cx);
+                    }
+                }))
+            })
             .when(!self.tabs().is_empty(), |d| d.on_action(cx.listener(|t, _: &NextTab, window, cx| t.step_tab(false, window, cx))).on_action(cx.listener(|t, _: &PreviousTab, window, cx| t.step_tab(true, window, cx))))
             .when(runs.is_some(), |d| d.on_action(cx.listener(Self::start_stop)))
             .when(runs == Some(true), |d| d.on_action(cx.listener(Self::restart)))
@@ -295,35 +302,29 @@ impl Root {
     }
 
     fn delete_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.current() {
+        if let Some(row) = self.current().filter(|_| !self.delete_picked(cx)) {
             self.ask_delete(&row, cx);
         }
     }
 
     /// Names what would be deleted, and asks.
     pub(super) fn ask_delete(&mut self, row: &Row, cx: &mut Context<Self>) {
-        let confirm = |title: String, body: String, action: Action| Some(Confirm { title, body, action });
-        self.confirm = match row {
-            Row::Container(id, _) => self.containers.iter().find(|c| c.id == *id).and_then(|c| {
-                let runs = if c.running() { "It's running and gets stopped first. " } else { "" };
-                confirm(format!("Delete the container {}?", c.name), format!("{runs}What it wrote outside of volumes is deleted with it. Volumes and images stay."), Action::DeleteContainer(id.clone()))
-            }),
-            Row::Project(p) => {
-                let members: Vec<&Container> = self.containers.iter().filter(|c| c.project.as_ref() == Some(p)).collect();
-                let names = members.iter().map(|c| c.label()).collect::<Vec<_>>().join(", ");
-                confirm(format!("Delete the project {p}?"), format!("This deletes its {}: {names}. Volumes and images stay.", plural(members.len(), "container")), Action::DeleteProject(members.iter().map(|c| c.id.clone()).collect()))
+        match row {
+            Row::Container(id, _) => self.ask_delete_containers(vec![id.clone()], cx),
+            Row::Project(p) => self.ask_down(p, cx),
+            Row::Image(id) => self.ask_delete_images(vec![id.clone()], cx),
+            Row::Volume(v) => self.ask_delete_volumes(vec![v.clone()], cx),
+            Row::Machine(m) => {
+                self.confirm = Some(Confirm { title: format!("Delete the machine {m}?"), body: "Everything in it is deleted for good. Files in your Mac folders stay.".into(), action: Action::DeleteMachine(m.clone()) });
             }
-            Row::Image(id) => self.images.iter().find(|i| i.id == *id).and_then(|i| confirm(format!("Delete the image {}?", i.name), format!("This frees up to {}. You can pull or build it again later.", data::fmt_bytes(i.size)), Action::DeleteImage(id.clone()))),
-            Row::Volume(v) => {
-                let users = self.volume_users(v);
-                let body = if users.is_empty() { "Its data is deleted for good.".to_string() } else { format!("{} still uses it, so Docker will refuse. Delete that container first.", users.join(", ")) };
-                confirm(format!("Delete the volume {v}?"), body, Action::DeleteVolume(v.clone()))
-            }
-            Row::Machine(m) => confirm(format!("Delete the machine {m}?"),  "Everything in it is deleted for good. Files in your Mac folders stay.".into(), Action::DeleteMachine(m.clone())),
             Row::Network(id) => return self.ask_to_delete_network(id, cx),
-            Row::Build(id) => self.builds.get(id).filter(|b| b.ended.is_some()).and_then(|b| confirm(format!("Delete the build of {} from the history?", b.name()), "Its steps and its log are deleted. What it made stays.".into(), Action::DeleteBuild(id.clone()))),
-            Row::Making => None,
-        };
+            Row::Build(id) => {
+                if let Some(b) = self.builds.get(id).filter(|b| b.ended.is_some()) {
+                    self.confirm = Some(Confirm { title: format!("Delete the build of {} from the history?", b.name()), body: "Its steps and its log are deleted. What it made stays.".into(), action: Action::DeleteBuild(id.clone()) });
+                }
+            }
+            Row::Making | Row::Pull(_) => {}
+        }
         cx.notify();
     }
 }

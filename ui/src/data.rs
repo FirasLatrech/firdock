@@ -53,6 +53,8 @@ pub struct Container {
     pub status: String,
     pub project: Option<String>,
     pub service: Option<String>,
+    /// Where its Compose project comes from.
+    pub origin: Option<crate::compose::Origin>,
     pub ports: Vec<String>,
     pub domains: Vec<String>,
     pub networks: Vec<crate::networks::Place>,
@@ -126,6 +128,8 @@ pub struct Volume {
     pub in_use: bool,
     /// Unix seconds, when Docker reports it.
     pub created: Option<u64>,
+    /// The Compose project it was made for.
+    pub project: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -142,6 +146,11 @@ impl Machine {
     pub fn running(&self) -> bool {
         self.state == "running"
     }
+}
+
+/// Whether Docker made up this volume's name, because nobody gave it one.
+pub fn is_anonymous(volume: &str) -> bool {
+    volume.len() == 64 && volume.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Why a container that isn't running stopped, in a sentence. None when it just ended or was stopped.
@@ -319,6 +328,10 @@ pub fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)
                 used.insert(i.to_string());
             }
             let labels = &c["Labels"];
+            // Only there to reach a volume, for a moment.
+            if labels[crate::transfer::HELPER].is_string() {
+                return None;
+            }
             let label = |k: &str| labels[k].as_str().map(String::from);
             let mut ports: Vec<String> = c["Ports"]
                 .as_array()?
@@ -350,6 +363,7 @@ pub fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)
                 status: c["Status"].as_str().unwrap_or("").to_string(),
                 project: label("com.docker.compose.project"),
                 service: label("com.docker.compose.service"),
+                origin: crate::compose::Origin::from_labels(labels),
                 ports,
                 domains,
                 networks: crate::networks::places(c),
@@ -371,6 +385,9 @@ fn parse_images(raw: &Value, used: &HashSet<String>) -> Vec<Image> {
             let id = i["Id"].as_str()?.to_string();
             let mut tags: Vec<String> = i["RepoTags"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|t| *t != "<none>:<none>").map(String::from).collect();
             tags.sort();
+            if tags.iter().any(|t| t == crate::transfer::EMPTY_IMAGE) {
+                return None;
+            }
             Some(Image {
                 name: tags.first().cloned().unwrap_or_else(|| id.trim_start_matches("sha256:").chars().take(12).collect()),
                 tags,
@@ -398,6 +415,7 @@ fn parse_volumes(raw: &Value, containers: &[Container]) -> Vec<Volume> {
             Some(Volume {
                 size: v["UsageData"]["Size"].as_i64().filter(|s| *s >= 0).map(|s| s as u64),
                 in_use: containers.iter().any(|c| c.volumes.contains(&name)),
+                project: v["Labels"]["com.docker.compose.project"].as_str().map(String::from),
                 name,
                 created: v["CreatedAt"].as_str().and_then(crate::logs::parse_rfc3339).map(|n| (n / 1_000_000_000) as u64),
             })

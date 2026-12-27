@@ -9,6 +9,7 @@ use crate::menu;
 use crate::pane::{Gutter, Pane};
 use crate::terminal::TermView;
 use crate::update::{self, Status as UpdateStatus, Updater};
+use crate::work::About;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures::future::{select, Either};
 use futures::StreamExt;
@@ -20,25 +21,34 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod actions;
 mod activity;
 mod builds;
 mod containers;
 mod controls;
+mod details;
 mod files;
+mod image_actions;
 mod images;
 mod importing;
 mod keyboard;
+mod kit;
 mod log_view;
 mod machines;
 mod networks;
 mod palette;
 mod parts;
 mod picking;
+mod project;
+mod pulling;
 mod resources;
 mod rows;
 mod settings;
+mod running;
 mod sidebar;
+mod tidying;
 mod updates;
+mod volume_actions;
 mod volumes;
 mod welcome;
 use log_view::{LogEvent, LogView};
@@ -69,11 +79,12 @@ enum Section {
     Builds,
     Machines,
     Activity,
+    CleanUp,
     Settings,
 }
 
 /// The sections in the order of the sidebar, which is also the order of their keys, ⌘1 to ⌘9.
-const SECTIONS: [(Section, &str, &str); 8] = [
+const SECTIONS: [(Section, &str, &str); 9] = [
     (Section::Containers, "box", "Containers"),
     (Section::Images, "layers", "Images"),
     (Section::Volumes, "drive", "Volumes"),
@@ -81,6 +92,7 @@ const SECTIONS: [(Section, &str, &str); 8] = [
     (Section::Builds, "hammer", "Builds"),
     (Section::Machines, "monitor", "Machines"),
     (Section::Activity, "activity", "Activity"),
+    (Section::CleanUp, "clean", "Clean up"),
     (Section::Settings, "settings", "Settings"),
 ];
 
@@ -145,11 +157,6 @@ fn join_path(dir: &str, name: &str) -> String {
 
 #[derive(Clone)]
 enum Action {
-    DeleteContainer(String),
-    /// A Compose project's containers.
-    DeleteProject(Vec<String>),
-    DeleteImage(String),
-    DeleteVolume(String),
     DeleteMachine(String),
     DeleteNetwork(String),
     /// A network and the container that leaves it.
@@ -278,6 +285,8 @@ pub struct Root {
     logos: HashMap<String, Option<&'static str>>,
     setup: settings::State,
     welcome: Option<welcome::Welcome>,
+    /// Pulling, running, tidying: see `actions.rs`.
+    actions: actions::Actions,
 }
 
 /// Tells both each time something in the VM changed, or the engine came or went.
@@ -411,6 +420,7 @@ impl Root {
             container_mem: Vec::new(),
             setup: settings::State::new(cx),
             welcome: None,
+            actions: actions::Actions::new(cx),
         };
         cx.observe_window_activation(window, |t, window, cx| t.window_activated(window, cx)).detach();
         if crate::setup::first_time() {
@@ -530,6 +540,7 @@ impl Root {
                         r.images = i;
                         r.volumes = v;
                         r.load_logos(cx);
+                        r.lists_changed(cx);
                         cx.notify();
                     }
                 }
@@ -631,11 +642,15 @@ impl Root {
         self.busy.insert(id.to_string(), doing);
         cx.notify();
         let id = id.to_string();
+        if verb != "start" {
+            self.watch_stopping(&id, cx);
+        }
         cx.spawn(async move |this, cx| {
             let path = format!("/containers/{id}/{verb}");
             let r = cx.background_spawn(async move { data::docker("POST", &path).map(|_| ()) }).await;
             let _ = this.update(cx, |t, cx| {
                 t.busy.remove(&id);
+                t.actions.stopping.remove(&id);
                 if let Err(e) = r {
                     t.show_error(e, cx);
                 }
@@ -676,23 +691,6 @@ impl Root {
     fn run_confirmed(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.confirm.take() else { return };
         match c.action {
-            Action::DeleteContainer(id) => {
-                if self.selected.as_deref() == Some(&id) {
-                    self.selected = None;
-                }
-                self.docker_call("DELETE", format!("/containers/{id}?force=1"), cx);
-            }
-            Action::DeleteProject(ids) => {
-                if self.selected.as_ref().is_some_and(|s| ids.contains(s)) {
-                    self.selected = None;
-                }
-                self.selected_project = None;
-                for id in ids {
-                    self.docker_call("DELETE", format!("/containers/{id}?force=1"), cx);
-                }
-            }
-            Action::DeleteImage(id) => self.docker_call("DELETE", format!("/images/{id}"), cx),
-            Action::DeleteVolume(name) => self.docker_call("DELETE", format!("/volumes/{name}"), cx),
             Action::DeleteMachine(name) => {
                 if self.selected_machine.as_deref() == Some(&name) {
                     self.selected_machine = None;
@@ -750,8 +748,13 @@ impl Root {
         }
         let nothing = |icon: &'static str, title: &str, hint: &str| empty_state(icon, title, hint);
         match self.section {
-            Section::Containers if self.containers.is_empty() => nothing("box", "No containers yet", "Run one in a terminal, for example with").child(self.command_line("docker run -d -p 8080:80 nginx", cx)).into_any_element(),
-            Section::Images if self.images.is_empty() => nothing("layers", "No images yet", "Images appear here once you pull or build one.").into_any_element(),
+            Section::Containers if self.containers.is_empty() && self.projects_down().is_empty() => nothing("box", "No containers yet", "Run an image here, or in a terminal, for example with")
+                .child(self.command_line("docker run -d -p 8080:80 nginx", cx))
+                .child(div().mt_3().child(button("run-empty", "Run an image", true).on_click(cx.listener(|t, _, window, cx| t.open_run("", window, cx)))))
+                .into_any_element(),
+            Section::Images if self.images.is_empty() && self.pulls(cx).is_empty() => nothing("layers", "No images yet", "Images appear here once you pull or build one.")
+                .child(div().mt_3().child(button("pull-empty", "Pull an image", true).on_click(cx.listener(|t, _, window, cx| t.open_pull(window, cx)))))
+                .into_any_element(),
             Section::Volumes if self.volumes.is_empty() => nothing("drive", "No volumes yet", "Named volumes keep data when a container is deleted.").into_any_element(),
             Section::Machines if self.machines.is_empty() && self.creating.is_none() => nothing("monitor", "No machines yet", "A machine is a full Linux that shares your Mac folders.")
                 .child(div().mt_3().child(button("new-empty", "Create machine", true).on_click(cx.listener(|t, _, window, cx| t.open_sheet(window, cx)))))
@@ -822,19 +825,24 @@ impl Root {
         if self.engine != Engine::Running {
             return div().into_any_element();
         }
+        if let Some(page) = self.render_picked(cx) {
+            return page;
+        }
         let nothing = |icon: &'static str, hint: &str| empty_state(icon, "Nothing selected", hint).into_any_element();
         match self.section {
             Section::Containers => match (self.current_container().cloned(), self.selected_project.clone()) {
                 (Some(c), _) => self.render_container(c, window, cx),
-                (None, Some(p)) if self.containers.iter().any(|c| c.project.as_ref() == Some(&p)) => self.render_project(p, cx),
+                (None, Some(p)) if self.has_project(&p) => self.render_project(p, window, cx),
                 _ => nothing("box", "Select a container to see its logs and details."),
             },
+            Section::CleanUp => self.render_clean_up(window, cx),
             Section::Machines => match self.machines.iter().find(|m| Some(&m.name) == self.selected_machine.as_ref()).cloned() {
                 Some(m) => self.render_machine(m, window, cx),
                 None => nothing("monitor", "Select a machine to see its details."),
             },
             Section::Images => match self.images.iter().find(|i| Some(&i.id) == self.selected_image.as_ref()).cloned() {
                 Some(i) => self.render_image(i, cx),
+                None if self.current().is_some() => self.render_pulling(cx).unwrap_or_else(|| div().into_any_element()),
                 None => nothing("layers", "Select an image to see its size, its tags and what uses it."),
             },
             Section::Volumes => match self.volumes.iter().find(|v| Some(&v.name) == self.selected_volume.as_ref()).cloned() {
@@ -1072,7 +1080,8 @@ impl Root {
             .h_full()
             .border_r_1()
             .border_color(border())
-            .child(top_bar().child(pane_title(title.to_string())).when(self.section == Section::Machines && on, |d| {
+            .when(self.section == Section::CleanUp && on, |d| d.hidden())
+            .child(top_bar().child(pane_title(title.to_string())).children(self.new_button(cx).filter(|_| on)).when(self.section == Section::Machines && on, |d| {
                 d.child(icon_button("new", "plus", 14., "New machine").on_click(cx.listener(|t, _, window, cx| {
                     if t.creating.is_none() {
                         t.open_sheet(window, cx);
@@ -1148,8 +1157,8 @@ impl Render for Root {
         self.follow_dialogs(window, cx);
         let room = f32::from(window.viewport_size().width) - sidebar_width(window) - PAGE_WIDTH;
         let list_width = self.list_width.min(room.max(LIST_LEAST));
-        // Settings have no list, and take its place as well.
-        let with_list = self.section != Section::Settings;
+        // Settings and the clean-up have no list, and take its place as well.
+        let with_list = !matches!(self.section, Section::Settings | Section::CleanUp);
         self.page_width = room + PAGE_WIDTH - if with_list { list_width } else { 0. };
         let sidebar = self.render_sidebar(window, cx);
         self.leave_builds();
@@ -1175,6 +1184,7 @@ impl Render for Root {
         let toast = self.render_toast(cx);
         let update_card = self.render_update(cx);
         let pull = self.render_pull(cx);
+        let actions = self.render_actions(window, cx);
         let page = div()
             .key_context("Root")
             .track_focus(&self.focus)
@@ -1193,6 +1203,7 @@ impl Render for Root {
             .children(import)
             .children(welcome)
             .children(question)
+            .children(actions)
             .children(details)
             .children(palette)
             .children(pull)

@@ -59,7 +59,7 @@ pub async fn set(on: bool) {
 }
 
 fn is_ours() -> bool {
-    !crate::docker_settings().is_some_and(|s| s.proxies)
+    !crate::settings::current().proxies
 }
 
 /// What Docker is told of proxies when it starts.

@@ -3,8 +3,11 @@ use super::*;
 
 impl Root {
     pub(super) fn render_image(&mut self, i: Image, cx: &mut Context<Self>) -> AnyElement {
-        let row = Row::Image(i.id.clone());
-        let bar = top_bar().child(pane_title(i.name.clone())).child(icon_button("img-del", "delete", 14., tip_keys("Delete image", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_delete(&row, cx))));
+        let (id, run, root) = (i.id.clone(), i.name.clone(), cx.entity());
+        let bar = top_bar()
+            .child(pane_title(i.name.clone()))
+            .when(!i.untagged(), |d| d.child(button("img-run", "Run", true).h(px(26.)).text_xs().on_click(cx.listener(move |t, _, window, cx| t.open_run(&run, window, cx)))))
+            .child(menu::button(icon_button("img-more", "more", 14., "More"), move |_, cx| root.update(cx, |t, cx| t.image_items(&id, cx))));
         let users: Vec<(String, String, bool)> = self.containers.iter().filter(|c| c.image_id == i.id).map(|c| (c.id.clone(), c.label().to_string(), c.running())).collect();
         let logo = self.logos.get(&i.name).copied().flatten();
         let (repo, _) = i.repo_tag();
@@ -16,10 +19,11 @@ impl Root {
         );
         let mut tags = info_card();
         for (n, t) in i.tags.iter().enumerate() {
-            tags = tags.child(self.copy_row(format!("tag-{n}"), t.clone(), cx));
+            tags = tags.child(self.tag_row(n, &i.id, t, i.tags.len() > 1, cx));
         }
         let created = if i.created == 0 { "Unknown".to_string() } else { format!("{} · {}", data::fmt_date(i.created), data::fmt_ago(i.created)) };
         let used = self.used_by_card(users, "No container uses this image.", cx);
+        let insides = self.image_insides(&i, cx);
         let body = div()
             .id("image-info")
             .flex()
@@ -32,7 +36,8 @@ impl Root {
             .child(info_card().child(info_row("Size", data::fmt_bytes(i.size))).child(info_row("Created", created)).child(info_row("ID", i.id.trim_start_matches("sha256:").chars().take(12).collect())))
             .when(!i.untagged(), |d| d.child(section_label("Tags")).child(tags))
             .child(section_label("Used by"))
-            .child(used);
+            .child(used)
+            .children(insides);
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).into_any_element()
     }
 }

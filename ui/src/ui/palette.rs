@@ -162,6 +162,10 @@ impl Root {
         }
         if on {
             add(0, "New machine create linux", command("plus", "New machine…".into(), Box::new(NewMachine)));
+            add(0, "Run an image new container", hit("play", "Run an image…".into(), "", Rc::new(|t, window, cx| t.open_run("", window, cx))));
+            add(0, "Pull an image download", hit("download", "Pull an image…".into(), "", Rc::new(|t, window, cx| t.open_pull(window, cx))));
+            add(0, "Open a Compose file project", hit("folder", "Open a Compose file…".into(), "", Rc::new(|t, _, cx| t.choose_compose_file(cx))));
+            add(0, "New volume create", hit("drive", "New volume…".into(), "", Rc::new(|t, window, cx| t.open_empty_volume(window, cx))));
             add(0, "Import from OrbStack Docker Desktop", command("download", "Import from another app…".into(), Box::new(ImportWork)));
             add(0, "Refresh reload", command("refresh", "Refresh".into(), Box::new(Refresh)));
             add(0, "Show what uses the CPU top stats network disk", hit("activity", "Show what uses the CPU".into(), "", Rc::new(|t, _, cx| t.open_section(Section::Activity, cx))));
@@ -192,7 +196,7 @@ impl Root {
             }
         }
         self.pick(row, cx);
-        self.show_current();
+        self.show_current(cx);
         window.focus(&self.list_focus);
     }
 
