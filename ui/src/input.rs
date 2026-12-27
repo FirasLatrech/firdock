@@ -8,6 +8,8 @@ use gpui::*;
 use std::ops::{Deref, Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub mod lines;
+
 const CARET: f32 = 1.5;
 const UNDO_STEPS: usize = 200;
 

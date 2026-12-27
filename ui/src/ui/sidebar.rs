@@ -20,6 +20,9 @@ impl Root {
             .when(count > 0, |d| d.child(div().text_xs().text_color(faint()).child(count.to_string())))
             .on_click(cx.listener(move |t, _, _, cx| {
                 t.section = section;
+                if section == Section::Settings {
+                    t.open_settings(cx);
+                }
                 t.search_input.update(cx, |i, cx| i.clear(cx));
                 cx.notify();
             }))
@@ -78,6 +81,7 @@ impl Root {
                     .child(self.nav_row(Section::Volumes, "drive", "Volumes", self.volumes.len(), cx))
                     .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx)),
             )
+            .child(div().flex_none().px_2().pb(px(2.)).child(self.nav_row(Section::Settings, "settings", "Settings", 0, cx)))
             .when(on, |d| {
                 d.child(
                     div().flex_none().px_2().pb_2().child(

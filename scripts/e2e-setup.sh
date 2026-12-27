@@ -102,7 +102,9 @@ mkdir -p "$T/mine"; printf '#!/bin/sh\necho mine\n' > "$T/mine/docker"; chmod +x
 echo "export PATH=$T/mine:\$PATH" > "$H/.zshrc"; s path >/dev/null
 eq "a docker of one's own comes first" "mine" "$(fresh docker)"
 has "and it says so" "docker is the one in $T/mine" "$(state path .says)"
-has "a dead link where its parts belong is mentioned" "leads to an app that's gone" "$(state path .problem)"
+has "so is a helper for passwords that went with another app" "docker-credential-osxkeychain is gone" "$(state path .problem)"
+cp "$T/mine/docker" "$T/mine/docker-credential-osxkeychain"
+has "and a dead link where Compose belongs" "leads to an app that's gone" "$(state path .problem)"
 eq "someone who changes shells" "2" "$(SHELL=/bin/bash "$D" setup path </dev/null >/dev/null 2>&1; grep -l 'command line tools' "$H/.zprofile" "$H/.bash_profile" | wc -l | xargs)"
 s --undo path >/dev/null; rm "$H/.zshrc"
 eq "gets all of it undone" "$CLEAN" "$(tree)"

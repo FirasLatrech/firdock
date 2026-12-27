@@ -9,6 +9,7 @@ mod logos;
 mod logs;
 mod mac;
 mod menu;
+mod setup;
 mod status;
 mod terminal;
 mod theme;
@@ -16,6 +17,8 @@ mod ui;
 mod update;
 #[path = "../../common/channel.rs"]
 pub mod channel;
+#[path = "../../common/json_text.rs"]
+mod json_text;
 
 use gpui::*;
 use std::borrow::Cow;
@@ -69,9 +72,25 @@ pub fn open_window(cx: &mut App) {
     );
 }
 
+/// ⌘, and the menus: also when the window is closed.
+pub fn open_settings(cx: &mut App) {
+    open_window(cx);
+    if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<ui::Root>()) {
+        let _ = w.update(cx, |root, _, cx| root.open_settings(cx));
+    }
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--update") {
-        std::process::exit(update::command());
+    // A script that drives the app and has no throwaway Mac for it gets one that doesn't exist, where nothing works.
+    #[cfg(feature = "drive")]
+    if std::env::var_os("FIRDOCK_ROOT").is_none() {
+        unsafe { std::env::set_var("FIRDOCK_ROOT", format!("{}/no-mac", channel::home())) };
+    }
+    match std::env::args().nth(1).as_deref() {
+        Some("--update") => std::process::exit(update::command()),
+        // What `firdock setup login` can't do itself, because macOS starts the program that asks for it.
+        Some("--login-item") => std::process::exit(mac::login_command(std::env::args().nth(2).as_deref())),
+        _ => {}
     }
     let app = Application::new().with_assets(Assets);
     app.on_reopen(open_window);
@@ -82,7 +101,12 @@ fn main() {
         if !cfg!(feature = "drive") {
             status::install(cx);
         }
-        open_window(cx);
+        // Nobody asked for a window just by logging in. What they want is that docker answers.
+        if mac::opened_at_login() {
+            cx.background_spawn(async { setup::engine(&["start"]) }).detach();
+        } else {
+            open_window(cx);
+        }
         #[cfg(feature = "drive")]
         drive::install(cx);
     });

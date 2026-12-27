@@ -454,7 +454,7 @@ pub struct ImportItem {
 }
 
 pub fn import_sources() -> Vec<ImportSource> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::channel::user_home();
     [("OrbStack", "orbstack", format!("{home}/.orbstack/run/docker.sock")), ("Docker Desktop", "docker", format!("{home}/.docker/run/docker.sock"))]
         .into_iter()
         .filter(|(_, _, s)| UnixStream::connect(s).is_ok())
@@ -654,6 +654,22 @@ pub fn footprint(pid: i32) -> Option<u64> {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let ok = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast());
         (ok == 0).then_some(info.ri_phys_footprint)
+    }
+}
+
+/// How long a process has been computing, on all processors together.
+pub fn cpu_time(pid: i32) -> Option<Duration> {
+    extern "C" {
+        // libSystem: how long a tick of the Mac's clock is, as a fraction of nanoseconds.
+        fn mach_timebase_info(tick: *mut [u32; 2]) -> i32;
+    }
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let mut tick = [0; 2];
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) != 0 || mach_timebase_info(&mut tick) != 0 {
+            return None;
+        }
+        Some(Duration::from_nanos((info.ri_user_time + info.ri_system_time) * tick[0] as u64 / tick[1].max(1) as u64))
     }
 }
 

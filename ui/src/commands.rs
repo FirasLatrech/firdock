@@ -1,12 +1,13 @@
 //! What the app does from the keyboard and the Mac's menu bar.
 use gpui::*;
 
-actions!(firdock, [Quit, CloseWindow, Undo, Redo, Cut, Copy, Paste, SelectAll]);
+actions!(firdock, [Quit, CloseWindow, OpenSettings, Undo, Redo, Cut, Copy, Paste, SelectAll]);
 
 pub fn install(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("shift-cmd-z", Redo, None),
         KeyBinding::new("cmd-x", Cut, None),
@@ -15,6 +16,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-a", SelectAll, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &OpenSettings, cx| crate::open_settings(cx));
     cx.on_action(|_: &CloseWindow, cx| {
         if let Some(w) = cx.active_window() {
             let _ = w.update(cx, |_, window, _| window.remove_window());
@@ -26,7 +28,7 @@ pub fn install(cx: &mut App) {
 fn menus() -> Vec<Menu> {
     let app = crate::channel::name();
     vec![
-        Menu { name: app.into(), items: vec![MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {app}"), Quit)] },
+        Menu { name: app.into(), items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {app}"), Quit)] },
         Menu {
             name: "Edit".into(),
             items: vec![

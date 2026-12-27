@@ -1,6 +1,6 @@
 //! The window, styled after Firkit: dense, dark and monochrome, with a translucent sidebar.
 use crate::data::{self, Container, FileEntry, Image, ImportItem, ImportSource, Machine, Volume};
-use crate::input::TextInput;
+use crate::input::{lines::CodeField, TextInput};
 use crate::logs::{self, Level};
 use crate::menu;
 use crate::terminal::TermView;
@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 mod containers;
+mod controls;
 mod files;
 mod images;
 mod importing;
@@ -22,9 +23,11 @@ mod log_view;
 mod machines;
 mod parts;
 mod resources;
+mod settings;
 mod sidebar;
 mod updates;
 mod volumes;
+mod welcome;
 use parts::*;
 // Named, because gpui has its own things of these names.
 use parts::{green, red, surface, white};
@@ -46,6 +49,7 @@ enum Section {
     Images,
     Volumes,
     Machines,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -192,6 +196,8 @@ pub struct Root {
     container_mem: Vec<(String, u64)>,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
+    setup: settings::State,
+    welcome: Option<welcome::Welcome>,
 }
 
 fn watch_events() -> UnboundedReceiver<()> {
@@ -235,7 +241,7 @@ impl Root {
         let focus = cx.focus_handle();
         window.focus(&focus);
         cx.on_focus_lost(window, |t, window, _| window.focus(&t.focus)).detach();
-        let this = Root {
+        let mut this = Root {
             focus,
             section: Section::Containers,
             engine: Engine::Checking,
@@ -280,7 +286,12 @@ impl Root {
             resources: false,
             resources_gen: 0,
             container_mem: Vec::new(),
+            setup: settings::State::new(cx),
+            welcome: None,
         };
+        if crate::setup::first_time() {
+            this.open_welcome(cx);
+        }
         this.watch_status(cx);
         this.watch_updates(cx);
         this.watch_docker(cx);
@@ -537,6 +548,7 @@ impl Root {
             Section::Images => self.render_images(cx),
             Section::Volumes => self.render_volumes(cx),
             Section::Machines => self.render_machines(cx),
+            Section::Settings => div().into_any_element(),
         }
     }
 
@@ -590,6 +602,7 @@ impl Root {
                 Some(v) => self.render_volume(v, cx),
                 None => empty_state("drive", "Nothing selected", "Select a volume to browse its files and see what uses it.").into_any_element(),
             },
+            Section::Settings => self.render_settings(window, cx),
         }
     }
 
@@ -703,7 +716,10 @@ impl Render for Root {
             Section::Images => "Images",
             Section::Volumes => "Volumes",
             Section::Machines => "Machines",
+            Section::Settings => "",
         };
+        // Settings take the place of the list too.
+        let with_list = self.section != Section::Settings;
         let on = self.engine == Engine::Running;
         let sidebar = self.render_sidebar(cx);
         let list = self.render_list(cx);
@@ -711,6 +727,7 @@ impl Render for Root {
         let confirm = self.render_confirm(cx);
         let sheet = self.render_sheet(window, cx);
         let import = self.render_import(cx);
+        let welcome = self.render_welcome(window, cx);
         let resources = self.render_resources(cx);
         let toast = self.toast.clone();
         let toast_info = self.toast_info;
@@ -732,7 +749,7 @@ impl Render for Root {
                     .min_w_0()
                     .h_full()
                     .bg(bg())
-                    .child(
+                    .when(with_list, |d| d.child(
                         div()
                             .flex()
                             .flex_col()
@@ -754,12 +771,13 @@ impl Render for Root {
                             )
                             .child(div().h(px(8.)).flex_none())
                             .child(list),
-                    )
+                    ))
                     .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(detail)),
             )
             .children(confirm)
             .children(sheet)
             .children(import)
+            .children(welcome)
             .children(resources)
             .child(div().absolute().bottom_4().right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast.map(|m| {
                 div().child(

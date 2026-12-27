@@ -246,6 +246,7 @@ unsafe fn build(status: Id, target: Id, s: &State) {
         b.item(m, &format!("Start {}", crate::channel::name()), Some("play.fill"), Some("start"), "");
     }
     b.separator(m);
+    b.item(m, "Settings…", Some("gearshape"), Some("settings"), ",");
     b.item(m, "Quit", Some("xmark"), Some("quit"), "q");
     let _: () = msg_send![status, setMenu: m];
     let _: () = msg_send![pool, drain];
@@ -303,6 +304,12 @@ pub fn install(cx: &mut App) {
                 "open" => {
                     let _ = cx.update(|cx| {
                         open_window(cx);
+                        cx.activate(true);
+                    });
+                }
+                "settings" => {
+                    let _ = cx.update(|cx| {
+                        crate::open_settings(cx);
                         cx.activate(true);
                     });
                 }
