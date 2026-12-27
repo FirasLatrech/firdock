@@ -168,7 +168,9 @@ fn host_and_port(s: &str, default: u16) -> Option<(&str, u16)> {
         _ => (s, default),
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    (!host.is_empty()).then_some((host, port))
+    // It goes on to a proxy as part of a request, so it mustn't be anything but a name.
+    let plain = host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:".contains(&b));
+    (plain && !host.is_empty()).then_some((host, port))
 }
 
 /// Opens a connection the way macOS would. `to` is the server's address if it's known. With `through`, a proxy has
@@ -381,7 +383,8 @@ async fn led(mut c: TcpStream) -> Result<()> {
         name = found;
     }
     // A proxy can only be sent a plain request. Anything else it has to let through.
-    let head = head.filter(|h| name.is_some() && header(h, "upgrade").is_none());
+    let plain = |h: &String| h.split(' ').nth(1).is_some_and(|t| t.starts_with('/')) && header(h, "upgrade").is_none();
+    let head = head.filter(|h| name.is_some() && plain(h));
     let host = name.unwrap_or_else(|| to.ip().to_string());
     let url = format!("{}://{}", if port == 80 { "http" } else { "https" }, with_port(&host, port));
     match (open_in_time(&url, &host, port, Some(to), head.is_none()).await, head) {
@@ -393,7 +396,13 @@ async fn led(mut c: TcpStream) -> Result<()> {
         (Ok(Way::Server(s) | Way::Proxy(s)), _) => join(c, s, &said).await,
         (Err(e), Some(_)) => c.write_all(&refusal(&e)).await,
         (Err(e), None) => {
-            eprintln!("agent: {host}: {e}");
+            // The client only sees its connection end. It may well try again all the time.
+            static LAST: Mutex<String> = Mutex::const_new(String::new());
+            let mut last = LAST.lock().await;
+            if *last != e {
+                eprintln!("agent: a connection to {host} failed: {e}");
+                *last = e;
+            }
             Ok(())
         }
     }
@@ -412,6 +421,7 @@ mod tests {
         assert_eq!(host_and_port("[fd00::1]", 80), Some(("fd00::1", 80)));
         assert_eq!(host_and_port("fd00::1", 80), Some(("fd00::1", 80)));
         assert_eq!(host_and_port("a.com:x", 80), None);
+        assert_eq!(host_and_port("a.com HTTP/1.1\rX: y", 80), None);
         assert_eq!(host_and_port(":80", 80), None);
         assert_eq!((with_port("fd00::1", 1), with_port("a.com", 2)), ("[fd00::1]:1".into(), "a.com:2".into()));
     }
