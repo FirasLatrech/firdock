@@ -1,0 +1,106 @@
+// Lets the Mac reach published ports on the VM's own network address, straight to the container. The
+// kernel moves that traffic itself, about ten times faster than a relay over vsock.
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::net::Ipv4Addr;
+use std::process::Stdio;
+use std::sync::Mutex;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const CHAIN: &str = "FIRDOCK-PORTS";
+// On the VM's address these belong to the domains proxy, so such a port gets another number here.
+const RESERVED: [u16; 4] = [80, 443, crate::edge::HTTP_PORT, crate::edge::HTTPS_PORT];
+const SPARE: std::ops::Range<u16> = 61000..65000;
+
+/// Published port, and the port that reaches the same container on the VM's address.
+pub type Direct = BTreeMap<u16, u16>;
+
+static CURRENT: Mutex<(String, Direct)> = Mutex::new((String::new(), Direct::new()));
+
+fn plan(containers: &[&Value]) -> (String, Direct) {
+    let mut targets = BTreeMap::new();
+    for c in containers {
+        let ip = c["NetworkSettings"]["Networks"]
+            .as_object()
+            .and_then(|n| n.values().find_map(|n| n["IPAddress"].as_str()?.parse::<Ipv4Addr>().ok()));
+        let Some(ip) = ip else { continue };
+        for p in c["Ports"].as_array().into_iter().flatten().filter(|p| p["Type"] == "tcp") {
+            if let (Some(public), Some(private)) = (p["PublicPort"].as_u64(), p["PrivatePort"].as_u64()) {
+                targets.insert(public as u16, (ip, private as u16));
+            }
+        }
+    }
+    let used: HashSet<u16> = targets.keys().copied().collect();
+    let mut spare = SPARE.filter(|p| !used.contains(p));
+    let mut rules = format!("*nat\n:{CHAIN} - [0:0]\n");
+    let mut direct = Direct::new();
+    for (public, (ip, private)) in targets {
+        let Some(port) = (if RESERVED.contains(&public) { spare.next() } else { Some(public) }) else { continue };
+        rules += &format!("-A {CHAIN} -p tcp --dport {port} -j DNAT --to-destination {ip}:{private}\n");
+        direct.insert(public, port);
+    }
+    (rules + "COMMIT\n", direct)
+}
+
+async fn iptables(args: &[&str]) -> bool {
+    Command::new("iptables").arg("-w").args(args).stdin(Stdio::null()).stderr(Stdio::null()).status().await.is_ok_and(|s| s.success())
+}
+
+/// Sends the chain what comes from the Mac, and only that: other VMs share its virtual network.
+pub async fn setup(vm: Ipv4Addr) -> bool {
+    let o = vm.octets();
+    let (vm, mac) = (vm.to_string(), Ipv4Addr::new(o[0], o[1], o[2], 1).to_string());
+    iptables(&["-t", "nat", "-N", CHAIN]).await
+        && iptables(&["-t", "nat", "-I", "PREROUTING", "-s", &mac, "-d", &vm, "-p", "tcp", "-j", CHAIN]).await
+        && iptables(&["-I", "FORWARD", "-s", &mac, "-m", "conntrack", "--ctstate", "DNAT", "-j", "ACCEPT"]).await
+        // The container answers on the network it was reached through, whatever its default route is.
+        && iptables(&["-t", "nat", "-A", "POSTROUTING", "-s", &mac, "-m", "conntrack", "--ctstate", "DNAT", "-j", "MASQUERADE"]).await
+}
+
+/// Points the chain at these containers. Says which ports the Mac may use this way: none if it failed.
+pub async fn publish(containers: &[Value]) -> Direct {
+    let (rules, direct) = plan(&containers.iter().collect::<Vec<_>>());
+    if CURRENT.lock().unwrap().0 == rules {
+        return direct;
+    }
+    let load = async {
+        let mut c = Command::new("iptables-restore").args(["-w", "--noflush"]).stdin(Stdio::piped()).spawn().ok()?;
+        c.stdin.take()?.write_all(rules.as_bytes()).await.ok()?;
+        c.wait().await.ok().filter(|s| s.success())
+    };
+    let ok = load.await.is_some();
+    if !ok {
+        eprintln!("agent: direct ports unavailable, using vsock");
+    }
+    let now = if ok { (rules, direct) } else { Default::default() };
+    *CURRENT.lock().unwrap() = now.clone();
+    now.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ports_lead_to_their_container() {
+        let web = json!({
+            "NetworkSettings": {"Networks": {"a": {"IPAddress": ""}, "b": {"IPAddress": "172.17.0.2"}}},
+            "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}, {"PrivatePort": 80, "PublicPort": 80, "Type": "tcp"},
+                      {"PrivatePort": 53, "PublicPort": 5353, "Type": "udp"}, {"PrivatePort": 9000, "Type": "tcp"}]
+        });
+        // Its port is the first spare one, so the web server's port 80 must get another.
+        let other = json!({
+            "NetworkSettings": {"Networks": {"a": {"IPAddress": "172.17.0.3"}}},
+            "Ports": [{"PrivatePort": 1, "PublicPort": 61000, "Type": "tcp"}]
+        });
+        let host_network = json!({"NetworkSettings": {"Networks": {"host": {"IPAddress": ""}}}, "Ports": []});
+        let (rules, direct) = plan(&[&web, &other, &host_network]);
+        assert_eq!(direct, Direct::from([(80, 61001), (8080, 8080), (61000, 61000)]));
+        assert!(rules.contains("--dport 61001 -j DNAT --to-destination 172.17.0.2:80\n"));
+        assert!(rules.contains("--dport 8080 -j DNAT --to-destination 172.17.0.2:80\n"));
+        assert!(rules.contains("--dport 61000 -j DNAT --to-destination 172.17.0.3:1\n"));
+        assert_eq!(rules.matches("-A ").count(), 3);
+    }
+}

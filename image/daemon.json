@@ -1,0 +1,11 @@
+{
+  "log-level": "warn",
+  "hosts": ["unix:///var/run/docker.sock"],
+  "ip": "127.0.0.1",
+  "dns": ["198.19.249.1"],
+  "userland-proxy": false,
+  "default-runtime": "crun",
+  "runtimes": { "crun": { "path": "/usr/bin/crun" } },
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "20m", "max-file": "3" }
+}

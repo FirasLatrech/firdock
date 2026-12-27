@@ -1,0 +1,18 @@
+--- a/src/libcrun/ebpf.c
++++ b/src/libcrun/ebpf.c
+@@ -1269,7 +1269,14 @@
+   attr.map_fd = map_fd;
+   attr.key = ptr_to_u64 (&key);
+   attr.value = ptr_to_u64 (table);
+-  ret = bpf (BPF_MAP_UPDATE_ELEM, &attr, sizeof (attr));
++  /* The kernel doesn't wait for memory here, and can have none to give at the moment.  */
++  for (int i = 0; i < 200; i++)
++    {
++      ret = bpf (BPF_MAP_UPDATE_ELEM, &attr, sizeof (attr));
++      if (ret == 0 || errno != ENOMEM)
++        break;
++      usleep (1000);
++    }
+   if (UNLIKELY (ret < 0))
+     return crun_make_error (err, errno, "bpf set device rules");
+   return 0;

@@ -1,0 +1,6 @@
+target/
+image/out/
+image/kernel/out/
+ui/target/
+dist/
+Firdock Dev.app/

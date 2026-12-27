@@ -1,0 +1,368 @@
+Origin: Firdock. GPL-2.0-only.
+
+At boot Linux sets up about 72 bytes for every 4 KB it may ever use: 145 MB for a VM of 8 GB, which macOS
+counts as the VM's from then on and never gets back. With mem= on the command line it starts with less, and
+mm/late_memory.c adds the rest in blocks of 128 MB, which takes about a millisecond each: when a program
+would have to wait for memory while there's little left to give up, and when the VM's agent asks for it
+(/proc/late-memory). Nor is a request refused while there's memory left to add, say because it's for a larger
+piece than what's free.
+
+Programs that size themselves by the machine's memory (Java, databases) are told about all of it: what isn't
+added yet is part of MemTotal, MemFree and MemAvailable. "NotAdded" in /proc/meminfo says how much that is.
+
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -242,8 +242,11 @@ void __init arm64_memblock_init(void)
+ 	 * via the linear mapping.
+ 	 */
+ 	if (memory_limit != PHYS_ADDR_MAX) {
++		phys_addr_t end = memblock_end_of_DRAM();
++
+ 		memblock_mem_limit_remove_map(memory_limit);
+ 		memblock_add(__pa_symbol(_text), (resource_size_t)(_end - _text));
++		late_memory_init(memblock_end_of_DRAM(), end);
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -162,6 +162,7 @@ static int meminfo_proc_show(struct seq_file *m, void 
+ #endif
+ 	show_val_kb(m, "Balloon:        ",
+ 		    global_node_page_state(NR_BALLOON_PAGES));
++	show_val_kb(m, "NotAdded:       ", late_memory_pages());
+ 
+ 	hugetlb_report_meminfo(m);
+ 
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -49,9 +49,25 @@ extern atomic_long_t _totalram_pages;
+ void init_mm_internals(void);
+ 
+ extern atomic_long_t _totalram_pages;
++/* Memory that is there but hasn't been added yet, see mm/late_memory.c. */
++#ifdef CONFIG_MEMORY_HOTPLUG
++extern atomic_long_t late_memory;
++void late_memory_init(phys_addr_t start, phys_addr_t end);
++bool late_memory_needed(void);
++static inline unsigned long late_memory_pages(void)
++{
++	return (unsigned long)atomic_long_read(&late_memory);
++}
++#else
++static inline void late_memory_init(phys_addr_t start, phys_addr_t end) { }
++static inline bool late_memory_needed(void) { return false; }
++static inline unsigned long late_memory_pages(void) { return 0; }
++#endif
++
+ static inline unsigned long totalram_pages(void)
+ {
+-	return (unsigned long)atomic_long_read(&_totalram_pages);
++	return (unsigned long)atomic_long_read(&_totalram_pages) +
++	       late_memory_pages();
+ }
+ 
+ static inline void totalram_pages_inc(void)
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -62,7 +62,7 @@ page-alloc-$(CONFIG_SHUFFLE_PAGE_ALLOCATOR) += shuffle
+ page-alloc-$(CONFIG_SHUFFLE_PAGE_ALLOCATOR) += shuffle.o
+ 
+ # Give 'memory_hotplug' its own module-parameter namespace
+-memory-hotplug-$(CONFIG_MEMORY_HOTPLUG) += memory_hotplug.o
++memory-hotplug-$(CONFIG_MEMORY_HOTPLUG) += memory_hotplug.o late_memory.o
+ 
+ obj-y += page-alloc.o
+ obj-y += page_frag_cache.o
+diff --git a/mm/late_memory.c b/mm/late_memory.c
+new file mode 100644
+--- /dev/null
++++ b/mm/late_memory.c
+@@ -0,0 +1,198 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Memory that is there, but not used until it's needed.
++ *
++ * At boot Linux sets up about 72 bytes for every 4 KB it may ever use. For a VM
++ * of 8 GB that is 145 MB, which macOS counts as the VM's from then on and never
++ * gets back. With mem= on the command line Linux starts with less, and what was
++ * left out is added here in memory blocks of 128 MB, each of which holds its
++ * own struct pages:
++ *
++ *  - when a program would have to wait for memory, and there is next to nothing
++ *    left that others could easily give up, or would be refused it,
++ *  - when the VM's agent, who watches how programs are doing, writes a number of
++ *    MiB to /proc/late-memory.
++ *
++ * Programs that ask how much memory there is are told about all of it, and what
++ * hasn't been added yet counts as free.
++ */
++#include <linux/capability.h>
++#include <linux/irq_work.h>
++#include <linux/memblock.h>
++#include <linux/memory.h>
++#include <linux/memory_hotplug.h>
++#include <linux/mm.h>
++#include <linux/oom.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/seq_file.h>
++#include <linux/workqueue.h>
++#include "internal.h"
++
++/* Added at a time, because Linux sooner or later touches all it has. Twice as
++ * much, up to four times, for a program that uses it up in no time. */
++#define LATE_STEP	(128UL << (20 - PAGE_SHIFT))
++#define LATE_AGAIN	(HZ / 20)
++/* With more than this available, that is used first. */
++#define LATE_LOW	(64UL << (20 - PAGE_SHIFT))
++
++atomic_long_t late_memory __read_mostly;
++EXPORT_SYMBOL(late_memory);
++
++static phys_addr_t late_next, late_end;
++static DEFINE_MUTEX(late_lock);
++
++/* The architecture leaves out [start, end) at boot. */
++void __init late_memory_init(phys_addr_t start, phys_addr_t end)
++{
++	late_next = ALIGN(start, MIN_MEMORY_BLOCK_SIZE);
++	late_end = ALIGN_DOWN(end, MIN_MEMORY_BLOCK_SIZE);
++	if (late_next < late_end)
++		atomic_long_set(&late_memory, PHYS_PFN(late_end - late_next));
++}
++
++/* Adds at least this many pages, if there are as many. Returns how many. */
++static unsigned long late_memory_add(unsigned long want)
++{
++	const u64 size = memory_block_size_bytes();
++	unsigned long added = 0;
++	/* There may be next to nothing left to do it with. */
++	unsigned int flags = memalloc_noreclaim_save();
++
++	mutex_lock(&late_lock);
++	while (added < want && late_next + size <= late_end) {
++		phys_addr_t start = late_next;
++		int err;
++
++		late_next += size;
++		atomic_long_sub(PHYS_PFN(size), &late_memory);
++		/* The device tree stays where the host put it. */
++		if (memblock_is_region_reserved(start, size))
++			continue;
++		err = add_memory_driver_managed(0, start, size,
++						"System RAM (late)",
++						MHP_MERGE_RESOURCE |
++						MHP_MEMMAP_ON_MEMORY);
++		if (err)
++			pr_warn("late memory: adding %pa failed: %d\n", &start, err);
++		else
++			added += PHYS_PFN(size);
++	}
++	mutex_unlock(&late_lock);
++	memalloc_noreclaim_restore(flags);
++	return added;
++}
++
++static bool late_added;
++static unsigned int late_done;
++static DECLARE_WAIT_QUEUE_HEAD(late_wait);
++static struct workqueue_struct *late_wq;
++
++static void late_memory_work(struct work_struct *work)
++{
++	static unsigned long last, step = LATE_STEP;
++
++	step = time_before(jiffies, last + LATE_AGAIN) ?
++		min(step * 2, LATE_STEP * 4) : LATE_STEP;
++	WRITE_ONCE(late_added, late_memory_add(step) > 0);
++	last = jiffies;
++	smp_store_release(&late_done, late_done + 1);
++	wake_up_all(&late_wait);
++}
++static DECLARE_WORK(late_work, late_memory_work);
++
++/*
++ * Whoever ran out of memory may hold a lock that adding some needs. So that
++ * happens elsewhere, takes a few milliseconds, and isn't waited for forever.
++ */
++static bool late_memory_get(long timeout)
++{
++	unsigned int done = smp_load_acquire(&late_done);
++
++	queue_work(late_wq, &late_work);
++	return wait_event_timeout(late_wait, smp_load_acquire(&late_done) != done,
++				  timeout) && READ_ONCE(late_added);
++}
++
++static bool late_memory_low(void)
++{
++	return si_mem_available() - (long)late_memory_pages() <= (long)LATE_LOW;
++}
++
++/* Someone is about to wait for memory. Returns whether there is more now. */
++bool late_memory_needed(void)
++{
++	return late_wq && late_memory_pages() && late_memory_low() &&
++	       late_memory_get(msecs_to_jiffies(50));
++}
++
++/* Someone is about to be refused memory, also if only no piece is big enough. */
++bool late_memory_more(void)
++{
++	return late_wq && !fatal_signal_pending(current) &&
++	       late_memory_get(msecs_to_jiffies(50));
++}
++
++static void late_memory_soon_work(struct work_struct *work)
++{
++	if (late_memory_pages() && late_memory_low())
++		late_memory_work(work);
++}
++static DECLARE_WORK(late_soon_work, late_memory_soon_work);
++
++static void late_memory_irq(struct irq_work *work)
++{
++	queue_work(late_wq, &late_soon_work);
++}
++static DEFINE_IRQ_WORK(late_irq, late_memory_irq);
++
++/* Someone who can't wait got none. They may hold any lock. */
++void late_memory_soon(void)
++{
++	if (late_wq && late_memory_low())
++		irq_work_queue(&late_irq);
++}
++
++/* The last thing to try before a program is killed. */
++static int late_memory_oom(struct notifier_block *nb, unsigned long unused, void *freed)
++{
++	if (late_memory_pages() && late_memory_get(HZ))
++		*(unsigned long *)freed += LATE_STEP;
++	return NOTIFY_OK;
++}
++static struct notifier_block late_oom_nb = { .notifier_call = late_memory_oom };
++
++static ssize_t late_memory_write(struct file *file, const char __user *buf,
++				 size_t count, loff_t *ppos)
++{
++	unsigned int mib;
++	int err;
++
++	/* Root in a container isn't enough. */
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	err = kstrtouint_from_user(buf, count, 0, &mib);
++	if (err)
++		return err;
++	return late_memory_add((unsigned long)mib << (20 - PAGE_SHIFT)) ?
++		count : -ENOSPC;
++}
++
++static const struct proc_ops late_memory_ops = {
++	.proc_write	= late_memory_write,
++	.proc_lseek	= noop_llseek,
++};
++
++static int __init late_memory_setup(void)
++{
++	if (!late_memory_pages())
++		return 0;
++	late_wq = alloc_workqueue("late_memory", WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 1);
++	if (!late_wq)
++		return -ENOMEM;
++	register_oom_notifier(&late_oom_nb);
++	proc_create("late-memory", 0200, NULL, &late_memory_ops);
++	return 0;
++}
++subsys_initcall(late_memory_setup);
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -4790,6 +4790,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int or
+ 						struct alloc_context *ac)
+ {
+ 	const bool costly_order = order > PAGE_ALLOC_COSTLY_ORDER;
++	bool late_tried = false;
+ 	bool can_direct_reclaim;
+ 	bool can_compact;
+ 	bool nofail;
+@@ -4884,6 +4885,14 @@ restart:
+ 	page = get_page_from_freelist(gfp_mask, order, alloc_flags, ac);
+ 	if (page)
+ 		goto got_pg;
++
++	/* Before anyone has to give up memory for this, add some. */
++	if (can_direct_reclaim && !(current->flags & PF_MEMALLOC) &&
++	    late_memory_pages() && late_memory_needed())
++		goto restart;
++	/* Who can't wait for that gets it started for the next time. */
++	if (!can_direct_reclaim && late_memory_pages())
++		late_memory_soon();
+ 
+ 	/*
+ 	 * For costly allocations, try direct compaction first, as it's likely
+@@ -5103,6 +5112,18 @@ nopage:
+ 		goto restart;
+ 
+ 	/*
++	 * Nothing is refused while there is memory that was never used, except
++	 * to those who said that they have another way.
++	 */
++	if (can_direct_reclaim && !(gfp_mask & __GFP_NORETRY) &&
++	    !(current->flags & PF_MEMALLOC) && late_memory_pages() &&
++	    !late_tried) {
++		late_tried = true;
++		if (late_memory_more())
++			goto restart;
++	}
++
++	/*
+ 	 * Make sure that __GFP_NOFAIL request doesn't leak out and make sure
+ 	 * we always retry
+ 	 */
+diff --git a/mm/show_mem.c b/mm/show_mem.c
+--- a/mm/show_mem.c
++++ b/mm/show_mem.c
+@@ -68,7 +68,7 @@ long si_mem_available(void)
+ 
+ 	if (available < 0)
+ 		available = 0;
+-	return available;
++	return available + late_memory_pages();
+ }
+ EXPORT_SYMBOL_GPL(si_mem_available);
+ 
+@@ -76,7 +76,7 @@ void si_meminfo(struct sysinfo *val)
+ {
+ 	val->totalram = totalram_pages();
+ 	val->sharedram = global_node_page_state(NR_SHMEM);
+-	val->freeram = global_zone_page_state(NR_FREE_PAGES);
++	val->freeram = global_zone_page_state(NR_FREE_PAGES) + late_memory_pages();
+ 	val->bufferram = nr_blockdev_pages();
+ 	val->totalhigh = totalhigh_pages();
+ 	val->freehigh = nr_free_highpages();
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -25,6 +25,15 @@ struct folio_batch;
+ 
+ struct folio_batch;
+ 
++/* See mm/late_memory.c. */
++#ifdef CONFIG_MEMORY_HOTPLUG
++bool late_memory_more(void);
++void late_memory_soon(void);
++#else
++static inline bool late_memory_more(void) { return false; }
++static inline void late_memory_soon(void) { }
++#endif
++
+ /*
+  * Maintains state across a page table move. The operation assumes both source
+  * and destination VMAs already exist and are specified by the user.

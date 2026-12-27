@@ -1,0 +1,24 @@
+Origin: Kiri, https://github.com/libracoder/kiri, guest/kernel/patches/0007-arm64-vdso-both-hash-tables.patch
+        at commit a9ec4e64266b68411c19ae35d08e7ec2e768172b. GPL-2.0-only. Rebased on Linux 6.18.71 for Firdock, code unchanged.
+
+Header: Linux 6.12 and later dropped --hash-style=sysv from the arm64 vDSO
+link flags, leaving the choice of symbol hash table to the linker. Debian's
+linker emits only DT_GNU_HASH, and Apple's Rosetta for Linux on macOS 14
+looks up vDSO symbols through DT_HASH ("assertion failed [hash_table !=
+nullptr]: Failed to find vdso DT_HASH"), so no linux/amd64 container could
+start there. Link the arm64 vDSO with --hash-style=both, as x86 already
+does, so it carries both DT_HASH and DT_GNU_HASH.
+
+diff --git a/arch/arm64/kernel/vdso/Makefile b/arch/arm64/kernel/vdso/Makefile
+index f6619e1..751a720 100644
+--- a/arch/arm64/kernel/vdso/Makefile
++++ b/arch/arm64/kernel/vdso/Makefile
+@@ -21,7 +21,7 @@ btildflags-$(CONFIG_ARM64_BTI_KERNEL) += -z force-bti
+ # potential future proofing if we end up with internal calls to the exported
+ # routines, as x86 does (see 6f121e548f83 ("x86, vdso: Reimplement vdso.so
+ # preparation in build-time C")).
+-ldflags-y := -shared -soname=linux-vdso.so.1 \
++ldflags-y := -shared -soname=linux-vdso.so.1 --hash-style=both \
+ 	     -Bsymbolic --build-id=sha1 -n $(btildflags-y)
+ 
+ ifdef CONFIG_LD_ORPHAN_WARN

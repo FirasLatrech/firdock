@@ -1,0 +1,534 @@
+Origin: Firdock. GPL-2.0-only.
+
+One "docker run" makes dockerd and containerd sync 69 times, and unmount an overlay 6 times, which syncs the
+whole disk: some 90 flushes of 4 to 5 ms each on a Mac, three quarters of the time it takes. They need the order
+of what they write, and that what they've confirmed is on disk. The first is what the journal is for, the second
+takes one commit before the answer.
+
+With /sys/fs/ext4/<disk>/sync_late set, a sync by one of the VM's own programs returns at once for a file that
+journals its data (chattr +j), and as soon as the data is written for a file that isn't committed itself yet or
+an overlay that is unmounted. Writing to commit_late has all of that committed; reading it says whether there is
+any. What these programs change in folders counts as synced as well: Docker renames files into place without
+syncing the folder, so with a flush at every step it still lost containers it had confirmed.
+
+Syncs in containers and in machines aren't touched, and take everything before them along, because there's only
+one journal.
+
+For this chattr +j also works on a disk with delayed allocation, where it was ignored.
+
+That mode had two gaps, which are also in Linux 7.4. A page could be changed while its last committed version was
+on the way to its place in the file, and arrived with changes the journal didn't have yet. And the journal freed
+that version while the write was still going on, because it only looked at the buffer's lock, which isn't used
+there. After a power cut in the wrong moment the page was lost. Now a page stays as it is until it has arrived,
+and so does its copy in the journal.
+
+diff --git a/fs/ext4/ext4.h b/fs/ext4/ext4.h
+--- a/fs/ext4/ext4.h
++++ b/fs/ext4/ext4.h
+@@ -1173,6 +1173,9 @@ struct ext4_inode_info {
+ 	 */
+ 	tid_t i_sync_tid;
+ 	tid_t i_datasync_tid;
++
++	/* The transaction that creates the inode, or an older one. */
++	tid_t i_create_tid;
+ 
+ #ifdef CONFIG_QUOTA
+ 	struct dquot __rcu *i_dquot[MAXQUOTAS];
+@@ -1752,6 +1755,11 @@ struct ext4_sb_info {
+ 	 */
+ 	struct work_struct s_sb_upd_work;
+ 
++	/* See ext4_may_sync_late(). */
++	bool s_sync_late;
++	tid_t s_late_tid;
++	atomic_t s_late_overlays;	/* in ext4_sync_overlay_late() */
++
+ 	/* Atomic write unit values in bytes */
+ 	unsigned int s_awu_min;
+ 	unsigned int s_awu_max;
+@@ -2954,6 +2962,11 @@ extern int ext4_sync_file(struct file *, loff_t, loff_
+ 
+ /* fsync.c */
+ extern int ext4_sync_file(struct file *, loff_t, loff_t, int);
++extern bool ext4_may_sync_late(struct ext4_sb_info *sbi);
++extern void ext4_note_late_sync(struct ext4_sb_info *sbi, tid_t tid);
++extern bool ext4_late_sync_pending(struct ext4_sb_info *sbi);
++extern int ext4_commit_late(struct ext4_sb_info *sbi);
++extern int ext4_order_overwrite(struct kiocb *iocb);
+ 
+ /* hash.c */
+ extern int ext4fs_dirhash(const struct inode *dir, const char *name, int len,
+diff --git a/fs/ext4/ext4_jbd2.c b/fs/ext4/ext4_jbd2.c
+--- a/fs/ext4/ext4_jbd2.c
++++ b/fs/ext4/ext4_jbd2.c
+@@ -11,12 +11,14 @@ int ext4_inode_journal_mode(struct inode *inode)
+ {
+ 	if (EXT4_JOURNAL(inode) == NULL)
+ 		return EXT4_INODE_WRITEBACK_DATA_MODE;	/* writeback */
+-	/* We do not support data journalling with delayed allocation */
++	/*
++	 * A file that journals its data has no delayed allocation, also where
++	 * the others do: ext4_set_aops() looks here first.
++	 */
+ 	if (!S_ISREG(inode->i_mode) ||
+ 	    ext4_test_inode_flag(inode, EXT4_INODE_EA_INODE) ||
+ 	    test_opt(inode->i_sb, DATA_FLAGS) == EXT4_MOUNT_JOURNAL_DATA ||
+ 	    (ext4_test_inode_flag(inode, EXT4_INODE_JOURNAL_DATA) &&
+-	    !test_opt(inode->i_sb, DELALLOC) &&
+ 	    !mapping_large_folio_support(inode->i_mapping))) {
+ 		/* We do not support data journalling for encrypted data */
+ 		if (S_ISREG(inode->i_mode) && IS_ENCRYPTED(inode))
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -716,6 +716,10 @@ ext4_file_write_iter(struct kiocb *iocb, struct iov_it
+ 
+ 	ret = ext4_emergency_state(inode->i_sb);
+ 	if (unlikely(ret))
++		return ret;
++
++	ret = ext4_order_overwrite(iocb);
++	if (ret)
+ 		return ret;
+ 
+ #ifdef CONFIG_FS_DAX
+diff --git a/fs/ext4/fsync.c b/fs/ext4/fsync.c
+--- a/fs/ext4/fsync.c
++++ b/fs/ext4/fsync.c
+@@ -26,6 +26,9 @@
+ #include <linux/time.h>
+ #include <linux/fs.h>
+ #include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/fs_struct.h>
++#include <linux/cgroup.h>
+ #include <linux/writeback.h>
+ #include <linux/blkdev.h>
+ #include <linux/buffer_head.h>
+@@ -128,6 +131,121 @@ static int ext4_fsync_journal(struct inode *inode, boo
+ }
+ 
+ /*
++ * The VM's own programs, dockerd and containerd above all, sync after every
++ * step of their bookkeeping: some 90 flushes for one "docker run". With
++ * sync_late set they needn't wait where the journal keeps what they wrote in
++ * order anyway:
++ *
++ * - in a file that journals its data (chattr +j), as Docker's databases do;
++ * - in a file that isn't committed itself yet. What was written to it is
++ *   flushed ahead of the commit that makes the file exist.
++ *
++ * After a power cut the disk is then as it was at one moment, never a mix. The
++ * VM's agent sees to it that nothing Docker has confirmed comes after that
++ * moment: no answer leaves before it was committed (commit_late).
++ *
++ * What runs in a container has a root directory of its own, and always waits.
++ * If it has made its way to the VM's root, it's still in a container's control
++ * group, which is below another one. The kernel always waits too, because it
++ * may be writing for a container.
++ */
++bool ext4_may_sync_late(struct ext4_sb_info *sbi)
++{
++	bool own;
++
++	if (!READ_ONCE(sbi->s_sync_late) || current->flags & PF_KTHREAD ||
++	    !current->fs || READ_ONCE(current->fs->root.dentry) !=
++			    READ_ONCE(init_task.fs->root.dentry))
++		return false;
++	rcu_read_lock();
++	own = task_dfl_cgroup(current)->level <= 1;
++	rcu_read_unlock();
++	return own;
++}
++
++/*
++ * What is written over old data has no place in the journal's order, and can
++ * reach the disk at any time. Whatever these programs synced before must be
++ * there first.
++ */
++int ext4_order_overwrite(struct kiocb *iocb)
++{
++	struct inode *inode = file_inode(iocb->ki_filp);
++	struct ext4_sb_info *sbi = EXT4_SB(inode->i_sb);
++
++	if (iocb->ki_flags & IOCB_APPEND ||
++	    iocb->ki_pos >= i_size_read(inode) || !ext4_may_sync_late(sbi) ||
++	    !ext4_late_sync_pending(sbi) || ext4_should_journal_data(inode))
++		return 0;
++	return ext4_commit_late(sbi);
++}
++
++void ext4_note_late_sync(struct ext4_sb_info *sbi, tid_t tid)
++{
++	tid_t old = READ_ONCE(sbi->s_late_tid);
++
++	while (tid_gt(tid, old) && !try_cmpxchg(&sbi->s_late_tid, &old, tid))
++		;
++}
++
++/* The data is part of the journal since it was written. */
++static bool ext4_sync_journalled_late(struct inode *inode)
++{
++	struct ext4_inode_info *ei = EXT4_I(inode);
++	tid_t meta = READ_ONCE(ei->i_sync_tid);
++	tid_t data = READ_ONCE(ei->i_datasync_tid);
++
++	if (!ext4_should_journal_data(inode))
++		return false;
++	ext4_note_late_sync(EXT4_SB(inode->i_sb), tid_gt(data, meta) ? data : meta);
++	return true;
++}
++
++/*
++ * The data has been written, but not flushed. While the transaction that
++ * creates the file hasn't begun to commit, its flush is still to come.
++ */
++static bool ext4_sync_new_late(struct inode *inode)
++{
++	struct ext4_sb_info *sbi = EXT4_SB(inode->i_sb);
++	journal_t *journal = sbi->s_journal;
++	tid_t tid = EXT4_I(inode)->i_create_tid;
++	bool new;
++
++	read_lock(&journal->j_state_lock);
++	new = journal->j_running_transaction &&
++	      journal->j_running_transaction->t_tid == tid;
++	read_unlock(&journal->j_state_lock);
++	if (!new || !jbd2_trans_will_send_data_barrier(journal, tid))
++		return false;
++	ext4_note_late_sync(sbi, tid);
++	return true;
++}
++
++/*
++ * Is there anything that was synced late and isn't committed yet? A commit that
++ * failed counts as one for the journal, so that's asked separately.
++ */
++bool ext4_late_sync_pending(struct ext4_sb_info *sbi)
++{
++	return tid_gt(READ_ONCE(sbi->s_late_tid),
++		      READ_ONCE(sbi->s_journal->j_commit_sequence)) ||
++	       is_journal_aborted(sbi->s_journal);
++}
++
++int ext4_commit_late(struct ext4_sb_info *sbi)
++{
++	int ret = 0;
++
++	if (ext4_late_sync_pending(sbi))
++		ret = jbd2_complete_transaction(sbi->s_journal,
++						READ_ONCE(sbi->s_late_tid));
++	if (!ret && is_journal_aborted(sbi->s_journal))
++		ret = -EIO;
++	return ret;
++}
++
++/*
+  * akpm: A new design for ext4_sync_file().
+  *
+  * This is only called from sys_fsync(), sys_fdatasync() and sys_msync().
+@@ -143,6 +261,8 @@ int ext4_sync_file(struct file *file, loff_t start, lo
+ 	int ret = 0, err;
+ 	bool needs_barrier = false;
+ 	struct inode *inode = file->f_mapping->host;
++	bool late = S_ISREG(inode->i_mode) &&
++		    ext4_may_sync_late(EXT4_SB(inode->i_sb));
+ 
+ 	ret = ext4_emergency_state(inode->i_sb);
+ 	if (unlikely(ret))
+@@ -163,10 +283,16 @@ int ext4_sync_file(struct file *file, loff_t start, lo
+ 		goto out;
+ 	}
+ 
++	if (late && ext4_sync_journalled_late(inode))
++		goto out;
++
+ 	ret = file_write_and_wait_range(file, start, end);
+ 	if (ret)
+ 		goto out;
+ 
++	if (late && ext4_sync_new_late(inode))
++		goto out;
++
+ 	/*
+ 	 *  The caller's filemap_fdatawrite()/wait will sync the data.
+ 	 *  Metadata is in the journal, we wait for proper transaction to
+diff --git a/fs/ext4/ialloc.c b/fs/ext4/ialloc.c
+--- a/fs/ext4/ialloc.c
++++ b/fs/ext4/ialloc.c
+@@ -1347,6 +1347,7 @@ got:
+ 	ext4_set_inode_mapping_order(inode);
+ 
+ 	ext4_update_inode_fsync_trans(handle, inode, 1);
++	ei->i_create_tid = ei->i_sync_tid;
+ 
+ 	err = ext4_mark_inode_dirty(handle, inode);
+ 	if (err) {
+diff --git a/fs/ext4/inode.c b/fs/ext4/inode.c
+--- a/fs/ext4/inode.c
++++ b/fs/ext4/inode.c
+@@ -3075,6 +3075,14 @@ static int ext4_writepages(struct address_space *mappi
+ 	if (unlikely(ret))
+ 		return ret;
+ 
++	/*
++	 * This would commit the journal first, and ext4_sync_overlay_late()
++	 * leaves that for later. The data stays dirty, and is in the journal.
++	 */
++	if (wbc->for_sync && atomic_read(&EXT4_SB(sb)->s_late_overlays) &&
++	    ext4_should_journal_data(mapping->host))
++		return 0;
++
+ 	alloc_ctx = ext4_writepages_down_read(sb);
+ 	ret = ext4_do_writepages(&mpd);
+ 	/*
+@@ -4103,9 +4111,17 @@ void ext4_set_aops(struct inode *inode)
+ 	switch (ext4_inode_journal_mode(inode)) {
+ 	case EXT4_INODE_ORDERED_DATA_MODE:
+ 	case EXT4_INODE_WRITEBACK_DATA_MODE:
++		if (!(inode->i_sb->s_iflags & SB_I_STABLE_WRITES))
++			mapping_clear_stable_writes(inode->i_mapping);
+ 		break;
+ 	case EXT4_INODE_JOURNAL_DATA_MODE:
+ 		inode->i_mapping->a_ops = &ext4_journalled_aops;
++		/*
++		 * A page on its way to its place in the file must arrive as it
++		 * was committed, and not with changes the journal doesn't have
++		 * yet: folio_wait_stable() waits before it's changed again.
++		 */
++		mapping_set_stable_writes(inode->i_mapping);
+ 		return;
+ 	default:
+ 		BUG();
+@@ -5498,6 +5514,8 @@ struct inode *__ext4_iget(struct super_block *sb, unsi
+ 			tid = transaction->t_tid;
+ 		else
+ 			tid = journal->j_commit_sequence;
++		/* It may be new, but nobody can tell any more. */
++		ei->i_create_tid = journal->j_commit_sequence;
+ 		read_unlock(&journal->j_state_lock);
+ 		ei->i_sync_tid = tid;
+ 		ei->i_datasync_tid = tid;
+diff --git a/fs/ext4/namei.c b/fs/ext4/namei.c
+--- a/fs/ext4/namei.c
++++ b/fs/ext4/namei.c
+@@ -405,6 +405,11 @@ int ext4_handle_dirty_dirblock(handle_t *handle,
+ 			       struct inode *inode,
+ 			       struct buffer_head *bh)
+ {
++	/* Docker renames files into place, and doesn't sync the folder. */
++	if (ext4_handle_valid(handle) &&
++	    ext4_may_sync_late(EXT4_SB(inode->i_sb)))
++		ext4_note_late_sync(EXT4_SB(inode->i_sb),
++				    handle->h_transaction->t_tid);
+ 	ext4_dirblock_csum_set(inode, bh);
+ 	return ext4_handle_dirty_metadata(handle, inode, bh);
+ }
+diff --git a/fs/ext4/super.c b/fs/ext4/super.c
+--- a/fs/ext4/super.c
++++ b/fs/ext4/super.c
+@@ -49,6 +49,7 @@
+ #include <linux/fs_context.h>
+ #include <linux/fs_parser.h>
+ 
++#include <linux/ext4_late.h>
+ #include "ext4.h"
+ #include "ext4_extents.h"	/* Needed for trace points definition */
+ #include "ext4_jbd2.h"
+@@ -1423,6 +1424,7 @@ static struct inode *ext4_alloc_inode(struct super_blo
+ 	spin_lock_init(&ei->i_completed_io_lock);
+ 	ei->i_sync_tid = 0;
+ 	ei->i_datasync_tid = 0;
++	ei->i_create_tid = 0;
+ 	INIT_WORK(&ei->i_rsv_conversion_work, ext4_end_io_rsv_work);
+ 	ext4_fc_init_inode(&ei->vfs_inode);
+ 	spin_lock_init(&ei->i_fc_lock);
+@@ -6434,6 +6436,31 @@ static int ext4_sync_fs(struct super_block *sb, int wa
+ }
+ 
+ /*
++ * An overlay with its upper layer on this disk is unmounted, which syncs all of
++ * the disk: six times for one "docker run". For the VM's own programs the data
++ * is written now, and flushed and committed with what else they sync late. False
++ * if that isn't possible, and nothing is promised then.
++ */
++bool ext4_sync_overlay_late(struct super_block *sb)
++{
++	struct ext4_sb_info *sbi = EXT4_SB(sb);
++	tid_t tid;
++
++	if (sb->s_op != &ext4_sops || !ext4_may_sync_late(sbi) ||
++	    ext4_emergency_state(sb))
++		return false;
++	atomic_inc(&sbi->s_late_overlays);
++	sync_inodes_sb(sb);
++	atomic_dec(&sbi->s_late_overlays);
++	flush_workqueue(sbi->rsv_conversion_wq);
++	tid = jbd2_get_latest_transaction(sbi->s_journal);
++	if (!jbd2_trans_will_send_data_barrier(sbi->s_journal, tid))
++		return false;
++	ext4_note_late_sync(sbi, tid);
++	return true;
++}
++
++/*
+  * LVM calls this function before a (read-only) snapshot is created.  This
+  * gives us a chance to flush the journal completely and mark the fs clean.
+  *
+diff --git a/fs/ext4/sysfs.c b/fs/ext4/sysfs.c
+--- a/fs/ext4/sysfs.c
++++ b/fs/ext4/sysfs.c
+@@ -40,6 +40,8 @@ typedef enum {
+ 	attr_pointer_string,
+ 	attr_pointer_atomic,
+ 	attr_journal_task,
++	attr_sync_late,
++	attr_commit_late,
+ } attr_id_t;
+ 
+ typedef enum {
+@@ -251,6 +253,8 @@ EXT4_ATTR(journal_task, 0444, journal_task);
+ EXT4_ATTR(first_error_time, 0444, first_error_time);
+ EXT4_ATTR(last_error_time, 0444, last_error_time);
+ EXT4_ATTR(journal_task, 0444, journal_task);
++EXT4_ATTR_FUNC(sync_late, 0644);
++EXT4_ATTR_FUNC(commit_late, 0644);
+ EXT4_RW_ATTR_SBI_UI(mb_prefetch, s_mb_prefetch);
+ EXT4_RW_ATTR_SBI_UI(mb_prefetch_limit, s_mb_prefetch_limit);
+ EXT4_RW_ATTR_SBI_UL(last_trim_minblks, s_last_trim_minblks);
+@@ -301,6 +305,8 @@ static struct attribute *ext4_attrs[] = {
+ 	ATTR_LIST(first_error_time),
+ 	ATTR_LIST(last_error_time),
+ 	ATTR_LIST(journal_task),
++	ATTR_LIST(sync_late),
++	ATTR_LIST(commit_late),
+ #ifdef CONFIG_EXT4_DEBUG
+ 	ATTR_LIST(simulate_fail),
+ #endif
+@@ -443,6 +449,11 @@ static ssize_t ext4_attr_show(struct kobject *kobj,
+ 		return print_tstamp(buf, sbi->s_es, s_last_error_time);
+ 	case attr_journal_task:
+ 		return journal_task_show(sbi, buf);
++	case attr_sync_late:
++		return sysfs_emit(buf, "%d\n", READ_ONCE(sbi->s_sync_late));
++	case attr_commit_late:
++		return sysfs_emit(buf, "%d\n", sbi->s_journal &&
++				  ext4_late_sync_pending(sbi));
+ 	default:
+ 		return ext4_generic_attr_show(a, sbi, buf);
+ 	}
+@@ -502,6 +513,29 @@ static ssize_t ext4_generic_attr_store(struct ext4_att
+ 		return len;
+ 	}
+ 	return 0;
++}
++
++static ssize_t commit_late_store(struct ext4_sb_info *sbi, size_t len)
++{
++	return (sbi->s_journal ? ext4_commit_late(sbi) : 0) ?: len;
++}
++
++/* Whether the VM's own programs may sync late: see ext4_may_sync_late(). */
++static ssize_t sync_late_store(struct ext4_sb_info *sbi, const char *buf,
++			       size_t len)
++{
++	bool on;
++	int ret = kstrtobool(skip_spaces(buf), &on);
++
++	if (ret)
++		return ret;
++	if (!sbi->s_journal)
++		return -EOPNOTSUPP;
++	if (on && !sbi->s_sync_late)
++		WRITE_ONCE(sbi->s_late_tid,
++			   READ_ONCE(sbi->s_journal->j_commit_sequence));
++	WRITE_ONCE(sbi->s_sync_late, on);
++	return commit_late_store(sbi, len);
+ }
+ 
+ static ssize_t ext4_attr_store(struct kobject *kobj,
+@@ -519,6 +553,10 @@ static ssize_t ext4_attr_store(struct kobject *kobj,
+ 		return inode_readahead_blks_store(sbi, buf, len);
+ 	case attr_trigger_test_error:
+ 		return trigger_test_error(sbi, buf, len);
++	case attr_sync_late:
++		return sync_late_store(sbi, buf, len);
++	case attr_commit_late:
++		return commit_late_store(sbi, len);
+ 	default:
+ 		return ext4_generic_attr_store(a, sbi, buf, len);
+ 	}
+diff --git a/fs/jbd2/checkpoint.c b/fs/jbd2/checkpoint.c
+--- a/fs/jbd2/checkpoint.c
++++ b/fs/jbd2/checkpoint.c
+@@ -244,6 +244,17 @@ restart:
+ 			wait_on_buffer(bh);
+ 			/* the journal_head may have gone by now */
+ 			BUFFER_TRACE(bh, "brelse");
++			__brelse(bh);
++			goto retry;
++		} else if (buffer_async_write(bh)) {
++			/*
++			 * Data of a file that journals it, which is written as
++			 * a page: the buffer is neither locked nor dirty then.
++			 */
++			unlock_buffer(bh);
++			get_bh(bh);
++			spin_unlock(&journal->j_list_lock);
++			folio_wait_writeback(bh->b_folio);
+ 			__brelse(bh);
+ 			goto retry;
+ 		} else if (!buffer_dirty(bh)) {
+@@ -651,7 +662,12 @@ int jbd2_journal_try_remove_checkpoint(struct journal_
+ 		return -EBUSY;
+ 	if (!trylock_buffer(bh))
+ 		return -EBUSY;
+-	if (buffer_dirty(bh)) {
++	/*
++	 * Journaled data is written as a page, without the buffer's lock. While
++	 * it's on its way, the journal has the only copy that is safe. This has
++	 * to be asked second: what's written is no longer dirty.
++	 */
++	if (buffer_dirty(bh) || buffer_async_write(bh)) {
+ 		unlock_buffer(bh);
+ 		return -EBUSY;
+ 	}
+diff --git a/fs/overlayfs/super.c b/fs/overlayfs/super.c
+--- a/fs/overlayfs/super.c
++++ b/fs/overlayfs/super.c
+@@ -18,6 +18,7 @@
+ #include <linux/file.h>
+ #include <linux/fs_context.h>
+ #include <linux/fs_parser.h>
++#include <linux/ext4_late.h>
+ #include "overlayfs.h"
+ #include "params.h"
+ 
+@@ -255,7 +256,11 @@ static int ovl_sync_fs(struct super_block *sb, int wai
+ 	upper_sb = ovl_upper_mnt(ofs)->mnt_sb;
+ 
+ 	down_read(&upper_sb->s_umount);
+-	ret = sync_filesystem(upper_sb);
++	/* Without a root it's being unmounted. */
++	if (sb->s_root || !ext4_sync_overlay_late(upper_sb))
++		ret = sync_filesystem(upper_sb);
++	else
++		ret = 0;
+ 	up_read(&upper_sb->s_umount);
+ 
+ 	return ret;
+diff --git a/include/linux/ext4_late.h b/include/linux/ext4_late.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/ext4_late.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_EXT4_LATE_H
++#define _LINUX_EXT4_LATE_H
++
++struct super_block;
++
++bool ext4_sync_overlay_late(struct super_block *sb);
++
++#endif

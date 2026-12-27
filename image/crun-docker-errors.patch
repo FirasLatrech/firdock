@@ -1,0 +1,82 @@
+--- a/src/libcrun/error.c	2026-12-26 19:44:01
++++ b/src/libcrun/error.c	2026-12-26 19:44:01
+@@ -29,6 +29,19 @@
+ #include <json-c/json.h>
+ #include <ocispec/json_common.h>
+ 
++/* Like Go, which writes system errors in lower case.  Docker looks for these texts: "no such file or
++   directory" ends "docker run" with 127, and "permission denied" with 126.  */
++static const char *
++error_text (int errno_)
++{
++  static __thread char text[128];
++
++  snprintf (text, sizeof (text), "%s", strerror (errno_));
++  if (text[0] >= 'A' && text[0] <= 'Z' && text[1] >= 'a' && text[1] <= 'z')
++    text[0] += 'a' - 'A';
++  return text;
++}
++
+ #ifdef HAVE_SYSTEMD
+ #  include <systemd/sd-journal.h>
+ #endif
+@@ -153,7 +166,7 @@
+ 
+   ref = **err;
+   if (ref->status)
+-    fprintf (out, "%s: %s\n", ref->msg, strerror (ref->status));
++    fprintf (out, "%s: %s\n", ref->msg, error_text (ref->status));
+   else
+     fprintf (out, "%s\n", ref->msg);
+ 
+@@ -337,7 +350,7 @@
+     }
+ 
+   if (errno_)
+-    fprintf (stream, "%s%s%s: %s%s\n", color_begin, timestamp, msg, strerror (errno_), color_end);
++    fprintf (stream, "%s%s%s: %s%s\n", color_begin, timestamp, msg, error_text (errno_), color_end);
+   else
+     fprintf (stream, "%s%s%s%s\n", color_begin, timestamp, msg, color_end);
+ }
+@@ -367,7 +380,7 @@
+   if (errno_ == 0)
+     syslog (priority, "%s", msg);
+   else
+-    syslog (priority, "%s: %s", msg, strerror (errno_));
++    syslog (priority, "%s: %s", msg, error_text (errno_));
+ }
+ 
+ void
+@@ -393,7 +406,7 @@
+   if (errno_ == 0)
+     sd_journal_send ("PRIORITY=%d", priority, "MESSAGE=%s", msg, "ID=%s", arg, NULL);
+   else
+-    sd_journal_send ("PRIORITY=%d", priority, "MESSAGE=%s: %s", msg, strerror (errno_), "ID=%s",
++    sd_journal_send ("PRIORITY=%d", priority, "MESSAGE=%s: %s", msg, error_text (errno_), "ID=%s",
+                      arg, NULL);
+ #endif
+ }
+@@ -458,7 +471,7 @@
+     {
+       cleanup_free char *tmp = NULL;
+ 
+-      xasprintf (&tmp, "%s: %s", msg, strerror (errno_));
++      xasprintf (&tmp, "%s: %s", msg, error_text (errno_));
+       json_gen_string (gen, tmp, strlen (tmp));
+     }
+ 
+--- a/src/libcrun/utils.c	2026-12-26 19:44:01
++++ b/src/libcrun/utils.c	2026-12-26 19:44:01
+@@ -2381,10 +2381,10 @@
+   switch (last_error)
+     {
+     case CHECK_ACCESS_NOT_EXECUTABLE:
+-      return crun_make_error (err, EPERM, "the path `%s` exists but it is not executable", executable_path);
++      return crun_make_error (err, EACCES, "the path `%s` exists but it is not executable", executable_path);
+ 
+     case CHECK_ACCESS_NOT_REGULAR:
+-      return crun_make_error (err, EPERM, "the path `%s` is not a regular file", executable_path);
++      return crun_make_error (err, EACCES, "the path `%s` is not a regular file", executable_path);
+ 
+     default:
+       errno = -last_error;

@@ -1,0 +1,4 @@
+# The long-term kernel Alpine 3.23 ships too. To update: take the new version and its sum from
+# https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc, build, and run all tests.
+KERNEL_VERSION=6.18.71
+KERNEL_SHA256=d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536

@@ -1,0 +1,311 @@
+Origin: Firdock. GPL-2.0-only.
+
+When a container ends, Docker moves its network device back to the VM's own namespace and deletes it there. Linux
+waited in both steps until everything it had left to RCU was done, 5 to 30 ms each and the first one with the
+lock that every other network change needs.
+
+A device that was moved now waits when it's switched on, instead of during the move: what has to be over by then
+are packets from sockets of its old namespace, which must not leave through it. Simply dropping that wait was
+tried upstream in November 2026 and leaked such packets. Docker never switches the device on again.
+
+Deleting one through netlink leaves the last part, freeing its memory, to a worker. The device is gone for
+everybody by then, and whatever has to wait for it still does (namespaces, modules).
+
+A new veth pair is registered with the one queue it keeps, instead of one per processor that is taken away again.
+
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -1889,6 +1889,13 @@ static int veth_newlink(struct net_device *dev,
+ 
+ 	netif_inherit_tso_max(peer, dev);
+ 
++	/* Before they are registered, or the queues for the other processors
++	 * would be set up, and taken down again with a grace period for each.
++	 */
++	err = veth_init_queues(peer, tb);
++	if (err)
++		goto err_register_peer;
++
+ 	err = register_netdevice(peer);
+ 	if (err < 0)
+ 		goto err_register_peer;
+@@ -1918,6 +1925,10 @@ static int veth_newlink(struct net_device *dev,
+ 	else
+ 		snprintf(dev->name, IFNAMSIZ, DRV_NAME "%%d");
+ 
++	err = veth_init_queues(dev, tb);
++	if (err)
++		goto err_register_dev;
++
+ 	err = register_netdevice(dev);
+ 	if (err < 0)
+ 		goto err_register_dev;
+@@ -1930,15 +1941,9 @@ static int veth_newlink(struct net_device *dev,
+ 
+ 	priv = netdev_priv(dev);
+ 	rcu_assign_pointer(priv->peer, peer);
+-	err = veth_init_queues(dev, tb);
+-	if (err)
+-		goto err_queues;
+ 
+ 	priv = netdev_priv(peer);
+ 	rcu_assign_pointer(priv->peer, dev);
+-	err = veth_init_queues(peer, tb);
+-	if (err)
+-		goto err_queues;
+ 
+ 	veth_disable_gro(dev);
+ 	/* update XDP supported features */
+@@ -1947,8 +1952,6 @@ static int veth_newlink(struct net_device *dev,
+ 
+ 	return 0;
+ 
+-err_queues:
+-	unregister_netdevice(dev);
+ err_register_dev:
+ 	/* nothing to do */
+ err_configure_peer:
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -2409,6 +2409,8 @@ struct net_device {
+ 	bool moving_ns;
+ 	/** @rtnl_link_initializing: Device being created, suppress events */
+ 	bool rtnl_link_initializing;
++	/** @unsettled: moved to this netns and not up since, protected by RTNL */
++	bool unsettled;
+ 
+ 	bool needs_free_netdev;
+ 	void (*priv_destructor)(struct net_device *dev);
+diff --git a/net/core/dev.c b/net/core/dev.c
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -1672,6 +1672,16 @@ static int __dev_open(struct net_device *dev, struct n
+ 	ASSERT_RTNL();
+ 	dev_addr_check(dev);
+ 
++	/* Until RCU is done with them, routes cached by sockets in the
++	 * namespace this device was moved from still lead to it, and would send
++	 * their packets out here. Docker moves the device of a container that
++	 * has ended only to delete it, so it needn't wait for that.
++	 */
++	if (dev->unsettled) {
++		rcu_barrier();
++		dev->unsettled = false;
++	}
++
+ 	if (!netif_device_present(dev)) {
+ 		/* may be detached because parent is runtime-suspended */
+ 		if (dev->dev.parent)
+@@ -11702,58 +11712,15 @@ static struct net_device *netdev_wait_allrefs_any(stru
+ 	}
+ }
+ 
+-/* The sequence is:
+- *
+- *	rtnl_lock();
+- *	...
+- *	register_netdevice(x1);
+- *	register_netdevice(x2);
+- *	...
+- *	unregister_netdevice(y1);
+- *	unregister_netdevice(y2);
+- *      ...
+- *	rtnl_unlock();
+- *	free_netdev(y1);
+- *	free_netdev(y2);
+- *
+- * We are invoked by rtnl_unlock().
+- * This allows us to deal with problems:
+- * 1) We can delete sysfs objects which invoke hotplug
+- *    without deadlocking with linkwatch via keventd.
+- * 2) Since we run with the RTNL semaphore not held, we can sleep
+- *    safely in order to wait for the netdev refcnt to drop to zero.
+- *
+- * We must not return until all unregister events added during
+- * the interval the lock was held have been completed.
+- */
+-void netdev_run_todo(void)
++static void netdev_finish_todo(struct list_head *list)
+ {
+ 	struct net_device *dev, *tmp;
+-	struct list_head list;
+ 	int cnt;
+-#ifdef CONFIG_LOCKDEP
+-	struct list_head unlink_list;
+ 
+-	list_replace_init(&net_unlink_list, &unlink_list);
++	/* Wait for rcu callbacks to finish before next phase */
++	rcu_barrier();
+ 
+-	while (!list_empty(&unlink_list)) {
+-		dev = list_first_entry(&unlink_list, struct net_device,
+-				       unlink_list);
+-		list_del_init(&dev->unlink_list);
+-		dev->nested_level = dev->lower_level - 1;
+-	}
+-#endif
+-
+-	/* Snapshot list, allow later requests */
+-	list_replace_init(&net_todo_list, &list);
+-
+-	__rtnl_unlock();
+-
+-	/* Wait for rcu callbacks to finish before next phase */
+-	if (!list_empty(&list))
+-		rcu_barrier();
+-
+-	list_for_each_entry_safe(dev, tmp, &list, todo_list) {
++	list_for_each_entry_safe(dev, tmp, list, todo_list) {
+ 		if (unlikely(dev->reg_state != NETREG_UNREGISTERING)) {
+ 			netdev_WARN(dev, "run_todo but not unregistering\n");
+ 			list_del(&dev->todo_list);
+@@ -11768,10 +11735,10 @@ void netdev_run_todo(void)
+ 	}
+ 
+ 	cnt = 0;
+-	while (!list_empty(&list)) {
++	while (!list_empty(list)) {
+ 		struct net *net;
+ 
+-		dev = netdev_wait_allrefs_any(&list);
++		dev = netdev_wait_allrefs_any(list);
+ 		list_del(&dev->todo_list);
+ 		net = dev_net(dev);
+ 
+@@ -11797,6 +11764,102 @@ void netdev_run_todo(void)
+ 	}
+ 	if (cnt && atomic_sub_and_test(cnt, &dev_unreg_count))
+ 		wake_up(&netdev_unregistering_wq);
++}
++
++/*
++ * Devices deleted through netlink, which Docker does for every container that
++ * ends. They are gone for everybody by now, and it takes 5 to 30 ms until their
++ * memory can be freed. A worker does that, so whoever deleted them needn't wait.
++ * What has to wait for the last of a namespace or a module still does: this is
++ * one more context that unregisters devices, see default_device_exit_batch().
++ */
++static LIST_HEAD(net_todo_late_list);
++static DEFINE_SPINLOCK(net_todo_late_lock);
++static bool net_todo_late;	/* protected by RTNL */
++
++static void netdev_late_todo(struct work_struct *work)
++{
++	LIST_HEAD(list);
++
++	spin_lock(&net_todo_late_lock);
++	list_splice_init(&net_todo_late_list, &list);
++	spin_unlock(&net_todo_late_lock);
++	if (!list_empty(&list))
++		netdev_finish_todo(&list);
++}
++static DECLARE_WORK(net_todo_late_work, netdev_late_todo);
++
++/* What is unregistered before RTNL is released isn't waited for. */
++void netdev_todo_late(void)
++{
++	ASSERT_RTNL();
++	net_todo_late = true;
++}
++
++static bool netdev_leave_todo(struct list_head *list)
++{
++	struct net_device *dev;
++
++	list_for_each_entry(dev, list, todo_list)
++		if (!dev->needs_free_netdev)
++			return false;
++	spin_lock(&net_todo_late_lock);
++	list_splice_tail(list, &net_todo_late_list);
++	spin_unlock(&net_todo_late_lock);
++	queue_work(system_unbound_wq, &net_todo_late_work);
++	return true;
++}
++
++/* The sequence is:
++ *
++ *	rtnl_lock();
++ *	...
++ *	register_netdevice(x1);
++ *	register_netdevice(x2);
++ *	...
++ *	unregister_netdevice(y1);
++ *	unregister_netdevice(y2);
++ *      ...
++ *	rtnl_unlock();
++ *	free_netdev(y1);
++ *	free_netdev(y2);
++ *
++ * We are invoked by rtnl_unlock().
++ * This allows us to deal with problems:
++ * 1) We can delete sysfs objects which invoke hotplug
++ *    without deadlocking with linkwatch via keventd.
++ * 2) Since we run with the RTNL semaphore not held, we can sleep
++ *    safely in order to wait for the netdev refcnt to drop to zero.
++ *
++ * We must not return until all unregister events added during
++ * the interval the lock was held have been completed.
++ */
++void netdev_run_todo(void)
++{
++	struct list_head list;
++	bool late = net_todo_late;
++#ifdef CONFIG_LOCKDEP
++	struct list_head unlink_list;
++	struct net_device *dev;
++
++	list_replace_init(&net_unlink_list, &unlink_list);
++
++	while (!list_empty(&unlink_list)) {
++		dev = list_first_entry(&unlink_list, struct net_device,
++				       unlink_list);
++		list_del_init(&dev->unlink_list);
++		dev->nested_level = dev->lower_level - 1;
++	}
++#endif
++
++	/* Snapshot list, allow later requests */
++	net_todo_late = false;
++	list_replace_init(&net_todo_list, &list);
++
++	__rtnl_unlock();
++
++	if (!list_empty(&list) && !(late && netdev_leave_todo(&list)))
++		netdev_finish_todo(&list);
+ }
+ 
+ /* Collate per-cpu network dstats statistics
+@@ -12681,7 +12744,8 @@ int __dev_change_net_namespace(struct net_device *dev,
+ 	 * the device is just moving and can keep their slaves up.
+ 	 */
+ 	call_netdevice_notifiers(NETDEV_UNREGISTER, dev);
+-	rcu_barrier();
++	/* An rcu_barrier() stood here. __dev_open() has it now. */
++	dev->unsettled = true;
+ 
+ 	new_nsid = peernet2id_alloc(dev_net(dev), net, GFP_KERNEL);
+ 
+diff --git a/net/core/dev.h b/net/core/dev.h
+--- a/net/core/dev.h
++++ b/net/core/dev.h
+@@ -91,6 +91,7 @@ void netdev_run_todo(void);
+ /* rtnl helpers */
+ extern struct list_head net_todo_list;
+ void netdev_run_todo(void);
++void netdev_todo_late(void);
+ 
+ /* netdev management, shared between various uAPI entry points */
+ struct netdev_name_node {
+diff --git a/net/core/rtnetlink.c b/net/core/rtnetlink.c
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -3594,6 +3594,7 @@ static int rtnl_dellink(struct sk_buff *skb, struct nl
+ 	}
+ 
+ 	rtnl_net_lock(tgt_net);
++	netdev_todo_late();
+ 
+ 	if (ifm->ifi_index > 0)
+ 		dev = __dev_get_by_index(tgt_net, ifm->ifi_index);

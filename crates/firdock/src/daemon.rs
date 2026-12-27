@@ -1,0 +1,1109 @@
+// Background daemon: boots the VM, then serves docker.sock, port forwards, DNS and control.
+use crate::lists::Lists;
+use crate::{dns, relay};
+use crate::vm::{self, Config, Vm};
+use crate::watch::{Batch, Watches};
+use crate::Paths;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+const PORT_DOCKER: u32 = 1024;
+const PORT_DIAL: u32 = 1025;
+const PORT_CONTROL: u32 = 1026;
+const PORT_API: u32 = 1027;
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const UDP_BUF: usize = 2048;
+const MAX_UDP_FLOWS: usize = 1024;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const POLL_BOOT: Duration = Duration::from_millis(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const WATCH_VM: Duration = Duration::from_secs(30);
+const MAX_OPEN_FILES: u64 = 65536;
+const DEFAULT_MAX_MEMORY_GIB: u64 = 8;
+// Memory the VM has touched only goes back to macOS when it stops, so an engine that has sat empty
+// this long does. The next request starts it again.
+const IDLE_SECS: u64 = 90;
+const IDLE_CHECK: Duration = Duration::from_secs(15);
+
+fn env_num(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+// Returns whether the disk is new and has never been written, so the guest may format it.
+fn ensure_data_disk(path: &str, size_gib: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+        Ok(f) => f.set_len(size_gib * 1024 * 1024 * 1024)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(std::fs::metadata(path)?.blocks() == 0)
+}
+
+fn load_mac(path: &str) -> std::io::Result<String> {
+    if let Ok(m) = std::fs::read_to_string(path) {
+        return Ok(m.trim().to_string());
+    }
+    let m = vm::new_mac();
+    std::fs::write(path, &m)?;
+    Ok(m)
+}
+
+async fn control_call(vm: &Vm, line: &str) -> Result<String, String> {
+    let call = async {
+        let mut s = vm.connect(PORT_CONTROL).await?;
+        s.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut r = BufReader::new(s);
+        let mut out = String::new();
+        r.read_line(&mut out).await.map_err(|e| e.to_string())?;
+        Ok(out.trim_end().to_string())
+    };
+    tokio::time::timeout(CONTROL_TIMEOUT, call).await.map_err(|_| "the VM did not respond".to_string())?
+}
+
+/// What the guest last said about itself: Docker, its running containers, machines and their ports.
+type Guest = watch::Receiver<Arc<Value>>;
+
+// The guest pushes its state whenever it changes, so an idle VM is never woken just to be asked.
+async fn follow_guest(vm: Arc<Vm>, state: watch::Sender<Arc<Value>>) {
+    let mut warned = false;
+    let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    loop {
+        if let Ok(mut s) = vm.connect(PORT_CONTROL).await {
+            if s.write_all(b"watch\n").await.is_ok() {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    match serde_json::from_str::<Value>(&line) {
+                        Ok(mut v) if v.is_object() => {
+                            v["boot"] = boot.into();
+                            state.send_replace(Arc::new(v));
+                        }
+                        _ if !warned => {
+                            warned = true;
+                            eprintln!("the VM image is older than this build, so ports won't be forwarded. Run scripts/build-image.sh");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn is_empty(list: &Value) -> bool {
+    list.as_array().is_some_and(Vec::is_empty)
+}
+
+/// The VM, which may be asleep. Whoever asks for it waits while it starts.
+struct Engine {
+    vm: watch::Sender<Option<Arc<Vm>>>,
+    /// Known a moment after the VM is up. Most requests don't need it.
+    ip: std::sync::OnceLock<Ipv4Addr>,
+    wanted: tokio::sync::Notify,
+    docker_wanted: AtomicBool,
+    asleep: AtomicBool,
+    vm_pid: std::sync::OnceLock<i32>,
+    watches: Arc<Watches>,
+}
+
+impl Engine {
+    async fn vm(&self) -> Option<Arc<Vm>> {
+        self.wanted.notify_one();
+        self.vm.subscribe().wait_for(Option::is_some).await.ok().and_then(|v| v.clone())
+    }
+
+    fn running(&self) -> Option<Arc<Vm>> {
+        self.vm.borrow().clone()
+    }
+
+    /// Waits until the VM is completely up.
+    async fn ready(&self) {
+        self.wanted.notify_one();
+        while self.ip.get().is_none() {
+            tokio::time::sleep(POLL_BOOT).await;
+        }
+    }
+
+    fn status(&self) -> String {
+        match self.ip.get() {
+            Some(ip) => format!("running {ip}"),
+            None if self.asleep.load(Ordering::SeqCst) => "asleep".into(),
+            None => "starting".into(),
+        }
+    }
+}
+
+/// Who is using the engine, which decides when the VM may rest.
+struct Activity {
+    open: AtomicUsize,
+    working: AtomicUsize,
+    worked: AtomicBool,
+    last: Mutex<Instant>,
+}
+
+/// One connection. Reads, like an app's polling and event stream, aren't work. Anything else is.
+struct Client {
+    activity: Arc<Activity>,
+    working: bool,
+    passive: bool,
+}
+
+impl Client {
+    fn new(activity: &Arc<Activity>) -> Client {
+        activity.open.fetch_add(1, Ordering::SeqCst);
+        Client { activity: activity.clone(), working: false, passive: false }
+    }
+
+    /// Only listening for events. That needn't keep a VM awake in which nothing can happen.
+    fn listen(&mut self) {
+        if !std::mem::replace(&mut self.passive, true) {
+            self.activity.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn work(&mut self) {
+        if !std::mem::replace(&mut self.working, true) {
+            self.activity.working.fetch_add(1, Ordering::SeqCst);
+            self.activity.worked.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        *self.activity.last.lock().unwrap() = Instant::now();
+        self.activity.working.fetch_sub(usize::from(self.working), Ordering::SeqCst);
+        self.activity.open.fetch_sub(usize::from(!self.passive), Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    /// Nobody is connected: stop the VM until someone is.
+    Sleep,
+    /// Something is still listening, so only give back the memory that past work left behind.
+    Restart,
+}
+
+// Returns when nothing has run or been asked for during `FIRDOCK_IDLE_SECS`. 0 means never.
+async fn idle_engine(vm: &Vm, guest: &Guest, activity: &Activity) -> Rest {
+    let patience = Duration::from_secs(env_num("FIRDOCK_IDLE_SECS", IDLE_SECS));
+    if patience.is_zero() {
+        std::future::pending().await
+    }
+    let mut since = Instant::now();
+    loop {
+        tokio::time::sleep(IDLE_CHECK).await;
+        let g = guest.borrow().clone();
+        let machine_running = g["machines"].as_array().into_iter().flatten().any(|m| m["state"] == "running");
+        // Before the guest has said anything, nothing is known to be idle.
+        if !is_empty(&g["containers"]) || machine_running || activity.working.load(Ordering::SeqCst) > 0 {
+            since = Instant::now();
+            continue;
+        }
+        let quiet = since.elapsed().min(activity.last.lock().unwrap().elapsed());
+        let rest = match activity.open.load(Ordering::SeqCst) {
+            0 => Rest::Sleep,
+            // A VM where nothing has been done is already small.
+            _ if activity.worked.load(Ordering::SeqCst) => Rest::Restart,
+            _ => continue,
+        };
+        if quiet < patience {
+            continue;
+        }
+        // Stopping would kill anything running, so ask Docker itself before believing it's idle.
+        let idle = control_call(vm, "machines").await.as_deref() == Ok("0")
+            && (g["docker"] != true || docker_get(vm, "/containers/json").await.is_some_and(|c| is_empty(&c)));
+        if idle {
+            return rest;
+        }
+        since = Instant::now();
+    }
+}
+
+// Wall clock jumps after sleep, so keep the guest in step.
+async fn time_sync(vm: Arc<Vm>) {
+    loop {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let _ = control_call(&vm, &format!("time {} {}", now.as_secs(), now.subsec_nanos())).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn serve_docker(engine: Arc<Engine>, l: Arc<UnixListener>, lists: Arc<Lists>, activity: Arc<Activity>) {
+    loop {
+        let Ok((c, _)) = l.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let (engine, lists, mut client) = (engine.clone(), lists.clone(), Client::new(&activity));
+        tokio::spawn(async move {
+            if engine.asleep.load(Ordering::SeqCst) && !wake_for(&engine, &lists, &c).await {
+                return;
+            }
+            engine.docker_wanted.store(true, Ordering::SeqCst);
+            let Some(vm) = engine.vm().await else { return };
+            let Ok(g) = vm.connect(PORT_DOCKER).await else { return };
+            let mut first = true;
+            let watches = engine.watches.clone();
+            let _ = relay::tunnel(c, g, |data| {
+                if std::mem::take(&mut first) && request_path(data).is_some_and(|p| p.starts_with("/events")) {
+                    client.listen();
+                }
+                // A client may reuse one connection for reads and work.
+                if !data.starts_with(b"GET ") && !data.starts_with(b"HEAD ") {
+                    client.work();
+                }
+                let watches = may_read_files(data).then(|| watches.clone());
+                async move {
+                    if let Some(w) = watches {
+                        w.before_command().await;
+                    }
+                    Ok(())
+                }
+            }, relay::as_is)
+            .await;
+        });
+    }
+}
+
+/// Whether a request can make something in the VM look at Mac files.
+fn may_read_files(data: &[u8]) -> bool {
+    let copies = |path: &str| path.starts_with("/containers/") && (path.contains("/archive") || path.ends_with("/export"));
+    data.starts_with(b"POST ") || data.starts_with(b"PUT ") || (data.starts_with(b"GET ") && request_path(data).is_some_and(copies))
+}
+
+/// The path of a request that only reads, without its API version: "/containers/json?all=1".
+fn request_path(head: &[u8]) -> Option<&str> {
+    let line = std::str::from_utf8(head.split(|b| *b == b'\r').next()?).ok()?;
+    let mut words = line.split(' ');
+    if !matches!(words.next()?, "GET" | "HEAD") {
+        return None;
+    }
+    let path = words.next()?;
+    match path.strip_prefix("/v1.").and_then(|p| p.split_once('/')) {
+        Some((version, _)) if version.bytes().all(|b| b.is_ascii_digit()) => Some(&path[3 + version.len() + 1..]),
+        _ => Some(path),
+    }
+}
+
+// Decides what a request does to a sleeping VM. Tools ask what's running all day long, and while the VM
+// sleeps the answer is known: nothing. True means the VM is needed.
+async fn wake_for(engine: &Engine, lists: &Lists, c: &UnixStream) -> bool {
+    let mut head = vec![0u8; 4096];
+    // Only looks, so the VM still gets the whole request if it's needed.
+    let peeked = c
+        .async_io(tokio::io::Interest::READABLE, || {
+            let n = unsafe { libc::recv(c.as_raw_fd(), head.as_mut_ptr().cast(), head.len(), libc::MSG_PEEK) };
+            usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+        })
+        .await;
+    let Ok(n @ 1..) = peeked else { return false };
+    let whole = head[..n].ends_with(b"\r\n\r\n");
+    let path = request_path(&head[..n]).filter(|_| whole).unwrap_or_default();
+    if path.starts_with("/events") && !path.contains("since") {
+        // Nothing happens until something else wakes the VM.
+        let _ = engine.vm.subscribe().wait_for(Option::is_some).await;
+        return true;
+    }
+    let Some(reply) = lists.answer(path, head.starts_with(b"HEAD ")).await else { return true };
+    let _ = c.try_read(&mut head[..n]);
+    let mut left = reply.as_bytes();
+    while !left.is_empty() {
+        if c.writable().await.is_err() {
+            break;
+        }
+        match c.try_write(left) {
+            Ok(n) => left = &left[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+/// The status line, headers and body of an HTTP/1.0 reply from Docker.
+pub async fn docker_ask(vm: &Vm, method: &str, path: &str) -> Option<(String, Vec<u8>)> {
+    let link = vm.connect(PORT_DOCKER).await.ok()?;
+    let (mut s, far) = UnixStream::pair().ok()?;
+    tokio::spawn(relay::tunnel(far, link, relay::at_once, relay::as_is));
+    s.write_all(format!("{method} {path} HTTP/1.0\r\nHost: docker\r\n\r\n").as_bytes()).await.ok()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.ok()?;
+    let at = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let body = buf.split_off(at + 4);
+    let head = String::from_utf8(buf).ok()?.trim_end().to_string();
+    (head.split(' ').nth(1) == Some("200")).then_some((head, body))
+}
+
+pub async fn docker_get(vm: &Vm, path: &str) -> Option<Value> {
+    serde_json::from_slice(&docker_ask(vm, "GET", path).await?.1).ok()
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Forward {
+    proto: String,
+    bind: IpAddr,
+    port: u16,
+    target: String,
+    /// The port on the VM's own address that leads to the same place.
+    direct: Option<u16>,
+}
+
+fn wanted_forwards(containers: &Value, direct: &Value) -> HashSet<Forward> {
+    let mut out = HashSet::new();
+    for c in containers.as_array().into_iter().flatten() {
+        for p in c["Ports"].as_array().into_iter().flatten() {
+            let (Some(public), Some(proto)) = (p["PublicPort"].as_u64(), p["Type"].as_str()) else { continue };
+            if proto != "tcp" && proto != "udp" {
+                continue;
+            }
+            let ip = p["IP"].as_str().unwrap_or("127.0.0.1");
+            let Ok(bind) = ip.parse::<IpAddr>() else { continue };
+            let port = public as u16;
+            let target = match bind {
+                IpAddr::V6(a) if a.is_unspecified() => "::1".to_string(),
+                a if a.is_unspecified() => "127.0.0.1".to_string(),
+                _ => ip.to_string(),
+            };
+            let target = if target.contains(':') { format!("[{target}]:{port}") } else { format!("{target}:{port}") };
+            let target = format!("{proto} {target}");
+            let direct = direct[port.to_string()].as_u64().filter(|_| proto == "tcp").map(|p| p as u16);
+            let f = Forward { proto: proto.into(), bind, port, target, direct };
+            // `localhost` may resolve to either family.
+            if bind == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+                out.insert(Forward { bind: IpAddr::V6(Ipv6Addr::LOCALHOST), ..f.clone() });
+            }
+            out.insert(f);
+        }
+    }
+    out
+}
+
+// Unix seconds until which the direct way is skipped, because it just didn't work. macOS refuses it
+// until the user allows Firdock on the local network, and some VPNs swallow it.
+static DIRECT_BLOCKED: AtomicU64 = AtomicU64::new(0);
+const DIRECT_TIMEOUT: Duration = Duration::from_millis(500);
+const DIRECT_RETRY_SECS: u64 = 30;
+
+/// A connection to the container over the VM's own address. `Err` means to go over vsock instead.
+async fn connect_direct(to: SocketAddr) -> Result<Option<TcpStream>, ()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if now < DIRECT_BLOCKED.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    match tokio::time::timeout(DIRECT_TIMEOUT, TcpStream::connect(to)).await {
+        Ok(Ok(s)) => Ok(Some(s)),
+        // The VM answered: nothing in the container is listening.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(None),
+        _ => {
+            DIRECT_BLOCKED.store(now + DIRECT_RETRY_SECS, Ordering::Relaxed);
+            Err(())
+        }
+    }
+}
+
+async fn forward_tcp(vm: Arc<Vm>, watches: Arc<Watches>, l: TcpListener, target: String, direct: Option<SocketAddr>, loopback_only: bool) {
+    loop {
+        let Ok((c, peer)) = l.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if loopback_only && !peer.ip().to_canonical().is_loopback() {
+            continue;
+        }
+        let (vm, watches, target) = (vm.clone(), watches.clone(), target.clone());
+        tokio::spawn(async move {
+            let _ = c.set_nodelay(true);
+            let dial = async {
+                match direct {
+                    Some(to) => connect_direct(to).await,
+                    None => Err(()),
+                }
+            };
+            match tokio::join!(dial, watches.before_connection()).0 {
+                Ok(Some(g)) => {
+                    let _ = g.set_nodelay(true);
+                    let _ = relay::relay(c, g, relay::at_once, relay::as_is).await;
+                    return;
+                }
+                Ok(None) => return,
+                Err(()) => {}
+            }
+            let Ok(mut g) = vm.connect(PORT_DIAL).await else { return };
+            if g.write_all(format!("{target}\n").as_bytes()).await.is_ok() {
+                let _ = relay::tunnel(c, g, relay::at_once, relay::as_is).await;
+            }
+        });
+    }
+}
+
+// One framed vsock flow per client address, closed after an idle period.
+async fn forward_udp(vm: Arc<Vm>, sock: Arc<UdpSocket>, target: String, loopback_only: bool) {
+    let flows: Arc<Mutex<HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>>> = Default::default();
+    let mut buf = vec![0u8; 65535];
+    // Flows belong to this task, so aborting a forward releases its port at once.
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+        while tasks.try_join_next().is_some() {}
+        if loopback_only && !peer.ip().to_canonical().is_loopback() {
+            continue;
+        }
+        let existing = flows.lock().unwrap().get(&peer).cloned();
+        let tx = match existing {
+            Some(tx) if !tx.is_closed() => tx,
+            _ => {
+                if flows.lock().unwrap().len() >= MAX_UDP_FLOWS {
+                    continue;
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(256);
+                flows.lock().unwrap().insert(peer, tx.clone());
+                let (vm, sock, target, flows) = (vm.clone(), sock.clone(), target.clone(), Arc::downgrade(&flows));
+                tasks.spawn(async move {
+                    let _ = udp_flow(vm, sock, peer, target, rx).await;
+                    if let Some(f) = flows.upgrade() {
+                        f.lock().unwrap().remove(&peer);
+                    }
+                });
+                tx
+            }
+        };
+        let _ = tx.try_send(buf[..n].to_vec());
+    }
+}
+
+async fn udp_flow(
+    vm: Arc<Vm>,
+    sock: Arc<UdpSocket>,
+    peer: SocketAddr,
+    target: String,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    let mut g = vm.connect(PORT_DIAL).await.map_err(std::io::Error::other)?;
+    g.write_all(format!("{target}\n").as_bytes()).await?;
+    let (mut rd, mut wr) = g.into_split();
+    let mut data = vec![0u8; UDP_BUF];
+    loop {
+        tokio::select! {
+            m = rx.recv() => {
+                let Some(m) = m else { return Ok(()) };
+                wr.write_u16(m.len() as u16).await?;
+                wr.write_all(&m).await?;
+            }
+            r = rd.read_u16() => {
+                let n = r? as usize;
+                if n > data.len() {
+                    data.resize(n, 0);
+                }
+                rd.read_exact(&mut data[..n]).await?;
+                let _ = sock.send_to(&data[..n], peer).await;
+            }
+            _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
+        }
+    }
+}
+
+// macOS lets non-root bind ports below 1024 only on the wildcard address. For a loopback
+// forward we bind there and drop every peer that isn't local, which needs no helper.
+async fn open_forward(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: Ipv4Addr, f: &Forward) -> std::io::Result<JoinHandle<()>> {
+    let (vm, watches, target) = (vm.clone(), watches.clone(), f.target.clone());
+    let direct = f.direct.map(|p| SocketAddr::new(ip.into(), p));
+    let wildcard = if f.bind.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let binds = if f.bind.is_loopback() && f.port < 1024 {
+        (SocketAddr::new(wildcard, f.port), true)
+    } else {
+        (SocketAddr::new(f.bind, f.port), false)
+    };
+    if f.proto == "tcp" {
+        let l = TcpListener::bind(binds.0).await?;
+        Ok(tokio::spawn(forward_tcp(vm, watches, l, target, direct, binds.1)))
+    } else {
+        let s = Arc::new(UdpSocket::bind(binds.0).await?);
+        Ok(tokio::spawn(forward_udp(vm, s, target, binds.1)))
+    }
+}
+
+// Machines listen on their own loopback, reached through the agent's namespace dial.
+fn machine_forwards(ports: &Value) -> HashSet<Forward> {
+    let mut out = HashSet::new();
+    for p in ports.as_array().into_iter().flatten() {
+        let (Some(m), Some(proto), Some(port)) = (p["machine"].as_str(), p["proto"].as_str(), p["port"].as_u64()) else { continue };
+        let target = format!("m{proto} {m} {port}");
+        for bind in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            out.insert(Forward { proto: proto.into(), bind, port: port as u16, target: target.clone(), direct: None });
+        }
+    }
+    out
+}
+
+struct Forwards {
+    active: HashMap<Forward, JoinHandle<()>>,
+    failed: HashSet<Forward>,
+}
+
+async fn reconcile(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: Ipv4Addr, f: &mut Forwards, mut want: HashSet<Forward>, machines: HashSet<Forward>) {
+    // A container that already publishes a port wins over a machine listening on it.
+    // Check against containers only: a machine's IPv4 and IPv6 forwards mustn't block each other.
+    let taken: HashSet<(String, u16)> = want.iter().map(|w| (w.proto.clone(), w.port)).collect();
+    want.extend(machines.into_iter().filter(|m| !taken.contains(&(m.proto.clone(), m.port))));
+    f.failed.retain(|x| want.contains(x));
+    let gone: Vec<Forward> = f.active.keys().filter(|x| !want.contains(*x)).cloned().collect();
+    for x in gone {
+        if let Some(h) = f.active.remove(&x) {
+            h.abort();
+            // Wait, so the port is free if the same one is being opened again below.
+            let _ = h.await;
+            eprintln!("forward closed: {} {}:{}", x.proto, x.bind, x.port);
+        }
+    }
+    for x in want {
+        if f.active.contains_key(&x) {
+            continue;
+        }
+        // Keep retrying: whatever holds the port may go away. Only the first failure is logged.
+        match open_forward(vm, watches, ip, &x).await {
+            Ok(h) => {
+                eprintln!("forward open: {} {}:{} -> {}", x.proto, x.bind, x.port, x.target);
+                f.failed.remove(&x);
+                f.active.insert(x, h);
+            }
+            Err(e) => {
+                if !f.failed.contains(&x) {
+                    eprintln!("forward failed: {} {}:{}: {e}", x.proto, x.bind, x.port);
+                }
+                f.failed.insert(x);
+            }
+        }
+    }
+}
+
+// Tells the guest's kernel about the Mac's files. What it doesn't hear of it goes on trusting, so each batch
+// is sent until it's answered.
+async fn tell_guest(vm: Arc<Vm>, watches: Arc<Watches>, mut rx: UnboundedReceiver<Batch>) {
+    let mut next = None;
+    loop {
+        if let Ok(mut s) = vm.connect(PORT_CONTROL).await {
+            if s.write_all(b"mac\n").await.is_ok() {
+                let (rd, mut wr) = s.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                loop {
+                    let batch: Batch = match next.take() {
+                        Some(b) => b,
+                        None => tokio::select! {
+                            b = rx.recv() => match b {
+                                Some(b) => b,
+                                None => return,
+                            },
+                            l = lines.next_line() => match l {
+                                Ok(Some(l)) => {
+                                    watches.heard(&l);
+                                    continue;
+                                }
+                                _ => break,
+                            },
+                        },
+                    };
+                    let text = batch.lines.iter().map(|l| format!("{l}\n")).collect::<String>() + "\n";
+                    let mut done = false;
+                    if wr.write_all(text.as_bytes()).await.is_ok() {
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            watches.heard(&l);
+                            if l.starts_with("ok") {
+                                done = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !done {
+                        next = Some(batch);
+                        break;
+                    }
+                    for d in batch.done {
+                        let _ = d.send(());
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+const FORWARD_RETRY: Duration = Duration::from_secs(2);
+
+async fn watch_ports(vm: Arc<Vm>, watches: Arc<Watches>, ip: Ipv4Addr, mut guest: Guest) {
+    let mut f = Forwards { active: HashMap::new(), failed: HashSet::new() };
+    loop {
+        let g = guest.borrow_and_update().clone();
+        watches.update(g["mac"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect());
+        reconcile(&vm, &watches, ip, &mut f, wanted_forwards(&g["containers"], &g["direct"]), machine_forwards(&g["ports"])).await;
+        // Whatever holds a port may go away, so only failed forwards need a timer.
+        let retry = async {
+            match f.failed.is_empty() {
+                true => std::future::pending().await,
+                false => tokio::time::sleep(FORWARD_RETRY).await,
+            }
+        };
+        tokio::select! {
+            r = guest.changed() => if r.is_err() { return },
+            _ = retry => {}
+        }
+    }
+}
+
+// Passes the state to the app each time it changes, until the app hangs up.
+async fn follow_state(mut c: UnixStream, engine: Arc<Engine>, mut guest: Guest) {
+    loop {
+        let line = overview(&engine, &guest.borrow_and_update());
+        if c.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+        tokio::select! {
+            r = guest.changed() => if r.is_err() { return },
+            _ = c.read_u8() => return,
+        }
+    }
+}
+
+fn overview(engine: &Engine, g: &Value) -> String {
+    let v = serde_json::json!({
+        "ip": engine.ip.get().map(Ipv4Addr::to_string),
+        "asleep": engine.asleep.load(Ordering::SeqCst),
+        "vm_pid": engine.vm_pid.get(),
+        "docker": g["docker"] == true,
+        "machines": g["machines"],
+        // The counters start over with each VM, so they only mean something together with it.
+        "boot": g["boot"],
+        "changes": g["changes"],
+        "images": g["images"],
+        "volumes": g["volumes"],
+    });
+    format!("{v}\n")
+}
+
+// The app's window needs to know what there is, so for it Docker is started if nothing is known.
+async fn all_lists(engine: &Engine, guest: &Guest, lists: &Lists) -> Option<Value> {
+    let kinds = ["containers", "images", "volumes"];
+    let g = guest.borrow().clone();
+    if let Some(l) = lists.get(engine.running().as_deref(), &g, &kinds).await {
+        return Some(l);
+    }
+    engine.docker_wanted.store(true, Ordering::SeqCst);
+    let vm = engine.vm().await?;
+    // Any request starts Docker. The guest then reports what it found.
+    docker_get(&vm, "/version").await?;
+    let g = tokio::time::timeout(BOOT_TIMEOUT, guest.clone().wait_for(|g| g["changes"].as_u64() > Some(0))).await.ok()?.ok()?.clone();
+    lists.get(Some(&vm), &g, &kinds).await
+}
+
+// Every name under the suffix points at the VM, where the edge proxy picks the container.
+async fn dns_server(ip: Ipv4Addr) -> std::io::Result<()> {
+    let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, crate::channel::dns_port())).await?;
+    let mut buf = [0u8; 1500];
+    loop {
+        let (n, peer) = s.recv_from(&mut buf).await?;
+        if let Some((name, end, qtype)) = dns::question(&buf[..n]) {
+            if dns::is_local(&name) {
+                let _ = s.send_to(&dns::answer(&buf[..n], end, qtype, ip.octets()), peer).await;
+            }
+        }
+    }
+}
+
+async fn stop(vm: &Vm) {
+    STOPPING.store(true, Ordering::SeqCst);
+    let _ = control_call(vm, "shutdown").await;
+    let begin = Instant::now();
+    while begin.elapsed() < STOP_TIMEOUT {
+        if !vm.running().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("guest did not power off, forcing stop");
+    vm.force_stop().await;
+}
+
+async fn serve_control(engine: Arc<Engine>, l: Arc<UnixListener>, guest: Guest, lists: Arc<Lists>, activity: Arc<Activity>) {
+    let (stopped_tx, mut stopped) = tokio::sync::mpsc::channel::<()>(1);
+    loop {
+        let c = tokio::select! {
+            c = l.accept() => c,
+            _ = stopped.recv() => return,
+        };
+        let Ok((c, _)) = c else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        // Each request gets its own task, so one silent client can't block `stop`.
+        let (engine, stopped_tx) = (engine.clone(), stopped_tx.clone());
+        let (guest, lists, activity) = (guest.clone(), lists.clone(), activity.clone());
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = c.into_split();
+            let mut line = String::new();
+            {
+                let mut reader = BufReader::new(&mut rd);
+                let read = reader.read_line(&mut line);
+                if !tokio::time::timeout(CONTROL_TIMEOUT, read).await.is_ok_and(|r| r.is_ok()) {
+                    return;
+                }
+            }
+            match line.trim() {
+                "status" => {
+                    let _ = wr.write_all(format!("{}\n", engine.status()).as_bytes()).await;
+                }
+                "wake" => {
+                    engine.ready().await;
+                    let _ = wr.write_all(format!("{}\n", engine.status()).as_bytes()).await;
+                }
+                "state" => {
+                    let line = overview(&engine, &guest.borrow());
+                    let _ = wr.write_all(line.as_bytes()).await;
+                }
+                // For the menu, which never starts Docker just to look.
+                "containers" => {
+                    let g = guest.borrow().clone();
+                    let list = match lists.get(engine.running().as_deref(), &g, &["containers"]).await {
+                        Some(l) => l["containers"].to_string(),
+                        None if g["docker"] == true => return,
+                        None => "[]".into(),
+                    };
+                    let _ = wr.write_all(list.as_bytes()).await;
+                }
+                "lists" => {
+                    if let Some(l) = all_lists(&engine, &guest, &lists).await {
+                        let _ = wr.write_all(l.to_string().as_bytes()).await;
+                    }
+                }
+                "watch" => {
+                    let Ok(c) = rd.reunite(wr) else { return };
+                    follow_state(c, engine, guest).await;
+                }
+                "ca" => {
+                    let Some(vm) = engine.vm().await else { return };
+                    let ca = control_call(&vm, "ca").await.unwrap_or_default().replace("\\n", "\n");
+                    let _ = wr.write_all(ca.as_bytes()).await;
+                }
+                // Hands the connection to the agent's API, for machine commands and shells.
+                "agent" => {
+                    // Creating a machine takes a while before anything runs in it.
+                    let mut client = Client::new(&activity);
+                    client.work();
+                    let Ok(mut c) = rd.reunite(wr) else { return };
+                    let Some(vm) = engine.vm().await else { return };
+                    let Ok(g) = vm.connect(PORT_API).await else { return };
+                    if c.write_all(b"ok\n").await.is_ok() {
+                        let _ = relay::tunnel(c, g, relay::at_once, relay::as_is).await;
+                    }
+                }
+                "stop" => {
+                    if !engine.asleep.load(Ordering::SeqCst) {
+                        if let Some(vm) = engine.vm().await {
+                            let g = guest.borrow().clone();
+                            lists.save(&vm, &g).await;
+                            stop(&vm).await;
+                        }
+                    }
+                    let _ = wr.write_all(b"stopped\n").await;
+                    let _ = stopped_tx.send(()).await;
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+// A guest that powered itself off must not leave `status` saying "running". macOS reports it, and
+// the slow check is there in case that report never comes.
+async fn watch_vm(vm: &Vm) {
+    while vm.running().await {
+        let _ = tokio::time::timeout(WATCH_VM, vm.stopped()).await;
+    }
+    // Being told to stop isn't a failure. Whoever asked is still waiting for `stop` to finish.
+    if STOPPING.load(Ordering::SeqCst) {
+        std::future::pending().await
+    }
+}
+
+fn host_memory() -> u64 {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let name = c"hw.memsize";
+    unsafe { libc::sysctlbyname(name.as_ptr(), (&mut bytes as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+    bytes
+}
+
+fn raise_file_limit() {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = l.rlim_max.min(MAX_OPEN_FILES);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+pub async fn run(p: Paths) -> Result<(), String> {
+    if !vm::supported() {
+        return Err("Virtualization.framework is not available on this Mac".into());
+    }
+    let e = |err: std::io::Error| err.to_string();
+    raise_file_limit();
+    // Sockets and disks here give full control of the VM, so they're for this user only.
+    unsafe { libc::umask(0o077) };
+    for d in [p.home.clone(), format!("{}/run", p.home)] {
+        std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(e)?;
+    }
+    // Two VMs on one disk would corrupt it. The lock is held until this process exits.
+    let lock = std::fs::File::create(format!("{}/lock", p.home)).map_err(e)?;
+    lock.try_lock().map_err(|_| "another Firdock daemon is already running".to_string())?;
+    // The app finds this daemon's VM process (and its memory) through it.
+    std::fs::write(format!("{}/run/daemon.pid", p.home), std::process::id().to_string()).map_err(e)?;
+    for f in [&p.kernel, &p.rootfs] {
+        if !vm::exists(f) {
+            return Err(format!("missing VM image file {f}. Reinstall the app, or run scripts/build-image.sh for a development build."));
+        }
+    }
+    let format_data = ensure_data_disk(&p.data, env_num("FIRDOCK_DISK_GIB", 128)).map_err(e)?;
+
+    let (control, docker) = listeners(&p).map_err(e)?;
+    let asleep = std::env::var_os(ASLEEP).is_some();
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    let watches = Arc::new(Watches::new(&format!("{}/run/markers", p.home), tell));
+    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: Default::default(), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches });
+    let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
+    let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
+    let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.machines().await, "boot": 0})));
+    // Both sockets answer from the start. Whoever needs the VM waits for it.
+    let mut serving_docker = tokio::spawn(serve_docker(engine.clone(), docker.clone(), lists.clone(), activity.clone()));
+    let mut serving = tokio::spawn(serve_control(engine.clone(), control.clone(), guest.clone(), lists.clone(), activity.clone()));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(e)?;
+    // However this ends, the sockets go with it. Starting over keeps them, because nothing is dropped then.
+    let _files = SocketFiles([p.control_sock.clone(), p.docker_sock.clone()]);
+    if asleep {
+        eprintln!("asleep until Docker or a machine is used");
+        let woken = tokio::select! {
+            _ = engine.wanted.notified() => true,
+            _ = &mut serving => false,
+            _ = term.recv() => false,
+            _ = tokio::signal::ctrl_c() => false,
+        };
+        if !woken {
+            return Ok(());
+        }
+        engine.asleep.store(false, Ordering::SeqCst);
+    }
+
+    let memory = env_num("FIRDOCK_MEMORY_GIB", DEFAULT_MAX_MEMORY_GIB.min(host_memory() / (2 << 30)).max(1)) << 30;
+    let cfg = Config {
+        kernel: p.kernel.clone(),
+        rootfs: p.rootfs.clone(),
+        data: p.data.clone(),
+        config_dir: p.config_dir.clone(),
+        console_log: p.console_log.clone(),
+        mac: load_mac(&p.mac_file).map_err(e)?,
+        cpus: env_num("FIRDOCK_CPUS", std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4)) as usize,
+        memory,
+        format_data,
+        fast_disk: std::env::var("FIRDOCK_DISK_SYNC").is_ok_and(|v| v == "fsync"),
+        docker: engine.docker_wanted.load(Ordering::SeqCst),
+    };
+    // A VM that was just stopped can still hold the disks for a moment, which macOS reports as an
+    // invalid attachment. Starting again right after a stop must not fail on that.
+    let mut tries = 0;
+    let begin = Instant::now();
+    let vm = loop {
+        match Vm::start(&cfg).await {
+            Ok(vm) => break vm,
+            Err(e) if tries < 20 && e.contains("storage device attachment is invalid") => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    eprintln!("VM started in {} ms", begin.elapsed().as_millis());
+    let booting = Instant::now();
+
+    let ip = loop {
+        if let Ok(ip) = control_call(&vm, "ip").await {
+            // The guest answers, so whoever is waiting for the VM can go ahead.
+            engine.vm.send_if_modified(|v| v.replace(vm.clone()).is_none());
+            if let Ok(ip) = ip.parse() {
+                break ip;
+            }
+        }
+        if !vm.running().await {
+            return Err(format!("VM stopped during boot. See {}", p.console_log));
+        }
+        if booting.elapsed() > BOOT_TIMEOUT {
+            vm.force_stop().await;
+            return Err(format!("VM did not finish booting. See {}", p.console_log));
+        }
+        tokio::time::sleep(POLL_BOOT).await;
+    };
+    eprintln!("guest ready at {ip} in {} ms", begin.elapsed().as_millis());
+
+    if let Some(pid) = vm_pid(&p.data) {
+        let _ = engine.vm_pid.set(pid);
+        engine.watches.set_vm(pid);
+    }
+    let _ = engine.ip.set(ip);
+    // The app shows the address.
+    state.send_modify(|_| {});
+    tokio::spawn(time_sync(vm.clone()));
+    tokio::spawn(follow_guest(vm.clone(), state));
+    tokio::spawn(tell_guest(vm.clone(), engine.watches.clone(), told));
+    tokio::spawn(watch_ports(vm.clone(), engine.watches.clone(), ip, guest.clone()));
+    // Something else may hold the port for now, so keep trying instead of losing domains until restart.
+    tokio::spawn(async move {
+        let mut logged = false;
+        loop {
+            if let Err(e) = dns_server(ip).await {
+                if !logged {
+                    eprintln!("DNS server: {e}");
+                    logged = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let failed = format!("the VM stopped unexpectedly. See {}", p.console_log);
+    let result = loop {
+        let rest = tokio::select! {
+            r = idle_engine(&vm, &guest, &activity) => r,
+            _ = &mut serving => break Ok(()),
+            _ = watch_vm(&vm) => break Err(failed),
+            _ = term.recv() => break Ok(()),
+            _ = tokio::signal::ctrl_c() => break Ok(()),
+        };
+        // From here on new clients wait in the socket's queue, for the VM that comes after this one.
+        serving_docker.abort();
+        let _ = (&mut serving_docker).await;
+        let someone = match rest {
+            Rest::Sleep => &activity.open,
+            Rest::Restart => &activity.working,
+        };
+        if someone.load(Ordering::SeqCst) > 0 {
+            // One got in just before.
+            serving_docker = tokio::spawn(serve_docker(engine.clone(), docker.clone(), lists.clone(), activity.clone()));
+            continue;
+        }
+        let g = guest.borrow().clone();
+        lists.save(&vm, &g).await;
+        stop(&vm).await;
+        eprintln!("idle, {}", if rest == Rest::Sleep { "going to sleep" } else { "restarting to give memory back" });
+        drop(lock);
+        return Err(format!("could not restart: {}", start_over(rest, &control, &docker)));
+    };
+    if vm.running().await {
+        let g = guest.borrow().clone();
+        lists.save(&vm, &g).await;
+        stop(&vm).await;
+    }
+    result
+}
+
+struct SocketFiles([String; 2]);
+
+impl Drop for SocketFiles {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+extern "C" {
+    // libSystem: the processes that have a file open.
+    fn proc_listpidspath(kind: u32, info: u32, path: *const libc::c_char, flags: u32, pids: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+}
+
+/// The process macOS runs this VM in, which is the one charged for its memory. Every app with a VM has
+/// one with the same name, so it's found by the disk it has open.
+fn vm_pid(disk: &str) -> Option<i32> {
+    const PROC_ALL_PIDS: u32 = 1;
+    let path = std::ffi::CString::new(disk).ok()?;
+    let mut pids = [0i32; 16];
+    let size = std::mem::size_of_val(&pids) as libc::c_int;
+    let n = unsafe { proc_listpidspath(PROC_ALL_PIDS, 0, path.as_ptr(), 0, pids.as_mut_ptr().cast(), size) };
+    let n = usize::try_from(n).ok()? / std::mem::size_of::<i32>();
+    pids[..n.min(pids.len())].iter().copied().find(|p| *p > 0 && *p != std::process::id() as i32)
+}
+
+const ASLEEP: &str = "FIRDOCK_ASLEEP";
+const SOCKETS: &str = "FIRDOCK_SOCKETS";
+
+// The sockets outlive the VM and this process image, so a client never finds nobody listening.
+fn listeners(p: &Paths) -> std::io::Result<(Arc<UnixListener>, Arc<UnixListener>)> {
+    let handed = std::env::var(SOCKETS).unwrap_or_default();
+    let mut handed = handed.split(',').map(|f| f.parse::<RawFd>().ok());
+    let mut listen = |path: &str| {
+        if let Some(l) = handed.next().flatten().and_then(|fd| inherited(fd, path)) {
+            return UnixListener::from_std(l).map(Arc::new);
+        }
+        let _ = std::fs::remove_file(path);
+        UnixListener::bind(path).map(Arc::new)
+    };
+    Ok((listen(&p.control_sock)?, listen(&p.docker_sock)?))
+}
+
+fn inherited(fd: RawFd, path: &str) -> Option<std::os::unix::net::UnixListener> {
+    let l = std::mem::ManuallyDrop::new(unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) });
+    // Never take over a descriptor that isn't this very socket.
+    if l.local_addr().ok()?.as_pathname() != Some(std::path::Path::new(path)) {
+        return None;
+    }
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Some(std::mem::ManuallyDrop::into_inner(l))
+}
+
+// Replaces this process with a fresh one: macOS only gives back everything a VM used once the process
+// that ran it has let go of it. Returns only if that failed.
+fn start_over(rest: Rest, control: &UnixListener, docker: &UnixListener) -> std::io::Error {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return e,
+    };
+    let fds = [control.as_raw_fd(), docker.as_raw_fd()];
+    for fd in fds {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+    }
+    let mut c = std::process::Command::new(exe);
+    c.arg("daemon").env(SOCKETS, format!("{},{}", fds[0], fds[1]));
+    match rest {
+        Rest::Sleep => c.env(ASLEEP, "1"),
+        Rest::Restart => c.env_remove(ASLEEP),
+    };
+    std::os::unix::process::CommandExt::exec(&mut c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_paths_lose_their_version() {
+        assert_eq!(request_path(b"GET /v1.47/containers/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"), Some("/containers/json?all=1"));
+        assert_eq!(request_path(b"HEAD /_ping HTTP/1.1\r\n"), Some("/_ping"));
+        assert_eq!(request_path(b"GET /v1.x/info HTTP/1.1\r\n"), Some("/v1.x/info"));
+        assert_eq!(request_path(b"POST /v1.47/containers/create HTTP/1.1\r\n"), None);
+        assert_eq!(request_path(b"\xff\xfe"), None);
+        assert_eq!(request_path(b"GET"), None);
+    }
+}

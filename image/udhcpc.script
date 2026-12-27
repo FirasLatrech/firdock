@@ -1,0 +1,14 @@
+#!/bin/sh
+# The root disk is read-only, so DNS config lives in /run.
+case "$1" in
+    deconfig)
+        ip addr flush dev "$interface"
+        ;;
+    bound|renew)
+        ip addr replace "$ip/$mask" dev "$interface"
+        ip route replace default via "${router%% *}" dev "$interface"
+        : > /run/resolv.conf.new
+        for d in $dns; do echo "nameserver $d" >> /run/resolv.conf.new; done
+        mv /run/resolv.conf.new /run/resolv.conf
+        ;;
+esac

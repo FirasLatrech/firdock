@@ -1,0 +1,115 @@
+#!/bin/sh
+# Early boot on a read-only root. Ends by exec'ing the Rust agent as PID 1.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# The kernel has mounted /dev already.
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts -o gid=5,mode=620,ptmxmode=666
+ln -s /proc/self/fd /dev/fd; ln -s /proc/self/fd/0 /dev/stdin; ln -s /proc/self/fd/1 /dev/stdout; ln -s /proc/self/fd/2 /dev/stderr
+mount -t tmpfs tmpfs /dev/shm
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /var/log
+mount -t tmpfs tmpfs /var/tmp
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
+mount -t bpf bpf /sys/fs/bpf 2>/dev/null
+mount --make-rshared /
+hostname firdock
+
+# Read only what is asked for. Every page read ahead is memory macOS is charged for and never gets
+# back, and it would be read again from the host's own cache for free.
+for q in /sys/block/vd*/queue/read_ahead_kb; do echo 32 > "$q" 2>/dev/null; done
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null && echo 4096 > /sys/kernel/debug/fault_around_bytes 2>/dev/null
+
+# Every driver used from here on is part of the kernel (image/kernel/firdock.config). Nothing scans for
+# hardware, so what is a module gets loaded only when something asks for it by name.
+ip link set lo up
+ip addr add 198.19.249.1/32 dev lo
+ip link set eth0 up
+# Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
+udhcpc -i eth0 -b -S -s /usr/share/udhcpc/firdock.script &
+# Compressed swap: cold memory shrinks inside the VM instead of making the VM grow, which macOS
+# never takes back. 2 GiB of swap space costs about 8 MB of tables and holds up to 768 MB compressed.
+{
+    if [ -e /sys/block/zram0 ]; then
+        echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
+        echo 2G > /sys/block/zram0/disksize
+        echo 768M > /sys/block/zram0/mem_limit
+        mkswap -q /dev/zram0 && swapon -p 100 /dev/zram0
+        swappiness=$(sed -n 's/.*firdock\.swappiness=\([0-9]*\).*/\1/p' /proc/cmdline)
+        sysctl -qw vm.swappiness="${swappiness:-150}" vm.page-cluster=0 2>/dev/null
+    fi
+} &
+sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.bridge.bridge-nf-call-iptables=1 vm.max_map_count=262144 2>/dev/null
+# A big project has more files to watch than Linux allows by default, and every container shares the limit.
+sysctl -qw fs.inotify.max_user_watches=1048576 fs.inotify.max_user_instances=8192 2>/dev/null
+# Housekeeping that wakes an idle VM: statistics every second, memory compaction twice a second, and
+# a lockup detector on every CPU.
+sysctl -qw vm.stat_interval=30 vm.compaction_proactiveness=0 kernel.watchdog=0 2>/dev/null
+# Linux works these out from the memory it starts with, which is a fraction of what it can have.
+kb=$(sed -n 's/^MemTotal: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+tcp=$((kb / 64)) udp=$((kb / 32)) threads=$((kb / 128))
+sysctl -qw fs.file-max=$((kb / 10)) kernel.threads-max=$threads net.ipv4.tcp_rmem="4096 131072 33554432" \
+    net.ipv4.tcp_mem="$((tcp * 3 / 4)) $tcp $((tcp * 3 / 2))" net.ipv4.udp_mem="$((udp * 3 / 4)) $udp $((udp * 3 / 2))"
+for ns in cgroup ipc mnt net pid time user uts; do echo $((threads / 2)) > /proc/sys/user/max_${ns}_namespaces; done
+ulimit -n 1048576
+
+# Bridge for Linux machines. They get fixed addresses from dnsmasq once the data disk is up.
+ip link add firdock0 type bridge
+ip addr add 198.19.250.1/24 dev firdock0
+ip link set firdock0 up
+# The container DNS isn't for other VMs on the Mac's virtual network.
+iptables-restore <<RULES
+*nat
+-A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
+COMMIT
+*filter
+:FORWARD DROP
+-A FORWARD -i firdock0 -j ACCEPT
+-A FORWARD -o firdock0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A INPUT -i eth0 -d 198.19.249.1 -j DROP
+COMMIT
+RULES
+
+# Data disk: formatted on first boot, checked on every boot.
+# Data disk. Only the host may ask for a format, and only for a disk it has just created:
+# a read error here must never wipe someone's data.
+halt_boot() {
+    echo "firdock-init: $1. Your data has not been changed." >&2
+    sync
+    poweroff -f
+}
+if grep -qw firdock.format /proc/cmdline; then
+    mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "formatting the data disk failed"
+else
+    e2fsck -p /dev/vdb
+    [ $? -lt 4 ] || halt_boot "the data disk has errors that need manual repair"
+fi
+mount -o noatime,discard,errors=remount-ro /dev/vdb /data || halt_boot "the data disk could not be mounted"
+mkdir -p /data/docker /data/containerd /data/firdock /data/machines/.dhcp
+mount --bind /data/docker /var/lib/docker
+mount --bind /data/containerd /var/lib/containerd
+
+# macOS paths appear at the same locations, so bind mounts just work.
+mount -t virtiofs mac /mnt/mac
+mount -t virtiofs firdock /mnt/firdock -o ro
+for d in Users Volumes private; do
+    mount --bind "/mnt/mac/$d" "/$d"
+done
+mount --bind /mnt/mac/private/tmp /tmp
+
+# In the background: it can wait a second for the bridge to settle, and only machines need it.
+dnsmasq --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
+    --dhcp-range=198.19.250.0,static,255.255.255.0,1h --dhcp-hostsdir=/data/machines/.dhcp \
+    --dhcp-option=3,198.19.250.1 --dhcp-option=6,198.19.249.1 --dhcp-leasefile=/run/dnsmasq.leases &
+
+# x86 binaries run through Rosetta when macOS offers it.
+if mount -t virtiofs rosetta /mnt/rosetta 2>/dev/null; then
+    mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+    printf '%s' ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF' \
+        > /proc/sys/fs/binfmt_misc/register
+fi
+
+exec /sbin/firdock-agent

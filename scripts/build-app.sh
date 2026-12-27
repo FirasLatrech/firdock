@@ -1,0 +1,90 @@
+#!/bin/sh
+# Builds a self-contained app: the UI, the CLI and the VM image. Run scripts/build-image.sh first.
+#
+#   ./scripts/build-app.sh                         Firdock Dev.app in the repo, for testing your changes
+#   FIRDOCK_CHANNEL=stable ./scripts/build-app.sh  target/stable/Firdock.app (scripts/release.sh does this)
+#
+#   SIGN_IDENTITY  "Developer ID Application: Name (TEAMID)" for Apple signing, "-" (default) for ad-hoc
+#   VERSION        version string (default: the firdock crate version)
+set -e
+cd "$(dirname "$0")/.."
+
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [ "$FIRDOCK_CHANNEL" = "stable" ]; then
+    NAME=Firdock BUNDLE_ID="${BUNDLE_ID:-dev.firdock.app}" APP=target/stable/Firdock.app
+    # Separate build folders, so switching between the two apps doesn't rebuild everything.
+    T=target/stable UT=target/stable
+else
+    unset FIRDOCK_CHANNEL
+    NAME="Firdock Dev" BUNDLE_ID="${BUNDLE_ID:-dev.firdock.app.dev}" APP="Firdock Dev.app"
+    T=target UT=target
+fi
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/firdock/Cargo.toml | head -1)}"
+BUILD="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
+ENT=crates/firdock/entitlements.plist
+
+for f in vmlinux rootfs.img; do
+    [ -f "image/out/$f" ] || { echo "Missing image/out/$f. Run scripts/build-image.sh first." >&2; exit 1; }
+done
+
+CARGO_TARGET_DIR="$T" cargo build --release -p firdock
+(cd ui && CARGO_TARGET_DIR="$UT" cargo build --release)
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/image"
+cp "ui/$UT/release/Firdock" "$APP/Contents/MacOS/Firdock"
+# Not `firdock`: this filesystem ignores case, so that name would overwrite the app itself.
+cp "$T/release/firdock" "$APP/Contents/MacOS/firdock-cli"
+cp ui/assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# The VM attaches these read-only, so they can live inside the signed bundle.
+for f in vmlinux rootfs.img; do
+    cp -c "image/out/$f" "$APP/Contents/Resources/image/$f" 2>/dev/null || cp "image/out/$f" "$APP/Contents/Resources/image/$f"
+done
+chmod 644 "$APP/Contents/Resources/image/"*
+mkdir -p "$APP/Contents/Resources/licenses"
+find ui/assets ui/vendor/gpui -maxdepth 3 \( -iname '*LICENSE*' -o -iname 'OFL*' \) | while read -r l; do
+    cp "$l" "$APP/Contents/Resources/licenses/$(echo "$l" | tr / _)"
+done
+. image/kernel/version
+cp image/kernel/out/GPL-2.0.txt "$APP/Contents/Resources/licenses/linux-GPL-2.0.txt"
+cat > "$APP/Contents/Resources/licenses/linux.txt" <<TXT
+The virtual machine in $NAME runs Linux $KERNEL_VERSION with changes, under the GNU General Public License,
+version 2 only (linux-GPL-2.0.txt), and starts containers with crun, with changes, under version 2 or later of
+the same license. Their complete source is a file named linux-$KERNEL_VERSION-firdock-….tar, published next to
+the app.
+TXT
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>$NAME</string>
+    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+    <key>CFBundleExecutable</key><string>Firdock</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$BUILD</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSArchitecturePriority</key><array><string>arm64</string></array>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>$NAME reaches its own virtual machine over a network inside this Mac, which makes the ports your containers publish faster.</string>
+</dict>
+</plist>
+PLIST
+
+# A Developer ID signature needs the hardened runtime and a secure timestamp for notarization.
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    OPTS=""
+else
+    OPTS="--options runtime --timestamp"
+fi
+# Inside out, never --deep: each binary gets its own entitlements.
+codesign --force $OPTS --sign "$SIGN_IDENTITY" --entitlements "$ENT" "$T/release/firdock"
+codesign --force $OPTS --sign "$SIGN_IDENTITY" --entitlements "$ENT" "$APP/Contents/MacOS/firdock-cli"
+codesign --force $OPTS --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/Firdock"
+codesign --force $OPTS --sign "$SIGN_IDENTITY" "$APP"
+codesign --verify --strict --verbose=1 "$APP"
+echo "Built $PWD/$APP ($NAME $VERSION, $BUNDLE_ID, signed with $SIGN_IDENTITY)"

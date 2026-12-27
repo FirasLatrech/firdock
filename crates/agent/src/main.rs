@@ -1,0 +1,736 @@
+// Guest agent: PID 1 of the VM. Supervises dockerd and serves the host over vsock.
+mod api;
+mod door;
+mod edge;
+mod files;
+mod late;
+mod machines;
+mod ports;
+mod state;
+#[path = "../../../common/dns.rs"]
+mod dns;
+#[path = "../../../common/relay.rs"]
+mod relay;
+
+use std::net::{IpAddr, Ipv4Addr, UdpSocket as StdUdp};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::{watch, Semaphore};
+use tokio_vsock::{VsockAddr, VsockListener, VsockStream, VMADDR_CID_ANY};
+
+const PORT_DOCKER: u32 = 1024;
+const PORT_DIAL: u32 = 1025;
+const PORT_CONTROL: u32 = 1026;
+const PORT_API: u32 = 1027;
+const HOST_CID: u32 = 2;
+const WORKERS: usize = 4;
+const DOCKER_WAIT_TRIES: u32 = 6000;
+const UDP_BUF: usize = 2048;
+const DIRECT_TIMEOUT: Duration = Duration::from_millis(500);
+const STOP_MACHINES: Duration = Duration::from_secs(10);
+// The kernel reports it as soon as programs have waited 50 ms for memory within half a second.
+const MEM_PRESSURE: &str = "some 50000 500000\0";
+// It says so twice a second at most. When programs spent over half the time waiting, this many times in
+// a row, they're using more than there is. A compiler waits now and then, for a tenth to a third of it.
+const MEM_SIGNALS: u32 = 4;
+// Memory is added in steps, because macOS never gets back what the VM has once used.
+const MEM_STEP_MIB: &str = "128";
+const MEM_SHORT_TICK: Duration = Duration::from_millis(20);
+const MEM_LOW_KIB: u64 = 256 * 1024;
+// Below this the guest is about to run out whatever else it has tried.
+const MEM_EMERGENCY_KIB: u64 = 64 * 1024;
+// Compressed swap gets this much real memory before the VM grows instead.
+const ZRAM_GROW_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DNS_IN_FLIGHT: usize = 256;
+// Docker's own socket. Containers that use Docker mount the other one, which is served here.
+pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
+const PUBLIC_SOCK: &str = "/run/docker.sock";
+// Assigned to lo by firdock-init and set as the containers' DNS server in daemon.json.
+const DNS_ADDR: &str = "198.19.249.1:53";
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);
+static CONTAINERD_PID: AtomicI32 = AtomicI32::new(0);
+static DOCKER_WANTED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+
+// Docker is the VM's biggest memory user, so it waits until someone actually uses it. Containers
+// that are meant to come back on their own are the exception.
+fn has_restart_policy() -> bool {
+    std::fs::read_dir("/var/lib/docker/containers").into_iter().flatten().flatten().any(|c| {
+        std::fs::read(c.path().join("hostconfig.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|h| h["RestartPolicy"]["Name"].as_str().map(|n| !n.is_empty() && n != "no"))
+            .unwrap_or(false)
+    })
+}
+
+pub fn docker_wanted() -> bool {
+    *DOCKER_WANTED.borrow()
+}
+
+fn want_docker() {
+    if DOCKER_WANTED.send_if_modified(|w| !std::mem::replace(w, true)) {
+        state::changed();
+    }
+}
+
+/// Returns once someone has asked for Docker.
+pub async fn docker_started() {
+    let _ = DOCKER_WANTED.subscribe().wait_for(|w| *w).await;
+}
+
+// Starts Docker if needed, and connects once its socket is up.
+async fn connect_docker() -> Option<UnixStream> {
+    want_docker();
+    for _ in 0..DOCKER_WAIT_TRIES {
+        if let Ok(d) = UnixStream::connect(DOCKER_SOCK).await {
+            return Some(d);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+async fn serve_docker<S: AsyncRead + AsyncWrite>(client: S) {
+    if let Some(d) = connect_docker().await {
+        let door = door::Door::default();
+        let _ = relay::relay(d, client, |data| door.answered(data), |data| door.asked(data)).await;
+    }
+}
+
+async fn serve_public_sock() -> std::io::Result<()> {
+    let l = UnixListener::bind(PUBLIC_SOCK)?;
+    late::like_dockers(PUBLIC_SOCK, None)?;
+    loop {
+        match l.accept().await {
+            Ok((c, _)) => {
+                tokio::spawn(serve_docker(c));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+const DAEMON_JSON: &str = "/mnt/firdock/daemon.json";
+const RUN_DIR: &str = "/run/firdock";
+const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
+
+// The engine runs in a control group of its own. Docker looks there to see whether containers can be kept from
+// swapping, and the VM's top group doesn't say. Without that, `docker run -m` is no limit at all.
+fn engine_group() -> std::io::Result<std::fs::File> {
+    std::fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+memory")?;
+    std::fs::create_dir_all("/sys/fs/cgroup/engine")?;
+    std::fs::OpenOptions::new().write(true).open("/sys/fs/cgroup/engine/cgroup.procs")
+}
+
+// Docker's settings as they are now.
+fn docker_settings() -> Option<late::Settings> {
+    let file = std::fs::read(DAEMON_JSON).or_else(|_| std::fs::read("/etc/docker/daemon.json")).unwrap_or_default();
+    late::Settings::parse(&file, DOCKER_SOCK)
+}
+
+// Asked each time dockerd starts, because someone may be correcting the settings that keep it from starting.
+fn dockerd_args() -> Vec<String> {
+    let Some(s) = docker_settings() else {
+        // This only makes it say what's wrong with them.
+        return ["--validate", "--config-file", DAEMON_JSON].map(String::from).to_vec();
+    };
+    if !s.only_door {
+        late::stop();
+    }
+    let config = format!("{RUN_DIR}/daemon.json");
+    if let Err(e) = std::fs::write(&config, s.text).and_then(|_| late::like_dockers(PUBLIC_SOCK, s.group.as_deref())) {
+        eprintln!("agent: Docker's settings: {e}");
+    }
+    let mut args = vec!["--config-file".to_string(), config];
+    // Someone who names their own containerd gets it. Naming ours as well would stop dockerd starting.
+    if !s.containerd {
+        args.extend(["--containerd", CONTAINERD_SOCK].map(String::from));
+    }
+    args
+}
+
+// Keeps one of the engine's daemons running until the VM shuts down.
+async fn supervise(name: &str, args: impl Fn() -> Vec<String>, pid: &AtomicI32) {
+    // They hold memory for every processor they may use. Four are plenty, and save about 17 MB of twelve.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(4)).to_string();
+    let group = engine_group().inspect_err(|e| eprintln!("agent: {name} runs without a control group: {e}")).ok();
+    loop {
+        let mut daemon = Command::new(name);
+        daemon.args(args()).env("GOGC", "50").env("GOMAXPROCS", &threads).stdin(Stdio::null());
+        // Builds don't look at Docker's default runtime.
+        daemon.env("DOCKER_BUILDKIT_RUNC_COMMAND", "crun");
+        if let Some(group) = &group {
+            let fd = group.as_raw_fd();
+            // "0" is whoever writes it.
+            unsafe { daemon.pre_exec(move || if libc::write(fd, c"0".as_ptr().cast(), 1) == 1 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) };
+        }
+        match daemon.spawn() {
+            Ok(mut c) => {
+                pid.store(c.id().unwrap_or(0) as i32, Ordering::SeqCst);
+                let _ = c.wait().await;
+                pid.store(0, Ordering::SeqCst);
+            }
+            Err(e) => eprintln!("agent: failed to start {name}: {e}"),
+        }
+        if SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return;
+        }
+        eprintln!("agent: {name} exited, restarting");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn run_engine() {
+    // The Mac says so when it starts the VM for someone who is waiting for Docker.
+    let waiting = std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "firdock.docker"));
+    if waiting || has_restart_policy() {
+        want_docker();
+    }
+    docker_started().await;
+    let settings = docker_settings();
+    // Before containerd opens its databases.
+    if let Err(e) = late::start(settings.as_ref().is_some_and(|s| s.only_door)) {
+        eprintln!("agent: Docker waits for the disk at every step: {e}");
+    }
+    if settings.is_some_and(|s| s.containerd) {
+        return supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
+    }
+    let dockerd = async {
+        // If its first connection fails, dockerd waits a full second before trying again.
+        for _ in 0..DOCKER_WAIT_TRIES {
+            if UnixStream::connect(CONTAINERD_SOCK).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        supervise("dockerd", dockerd_args, &DOCKERD_PID).await;
+    };
+    tokio::join!(supervise("containerd", Vec::new, &CONTAINERD_PID), dockerd);
+}
+
+async fn terminate(pid: &AtomicI32) {
+    let p = pid.load(Ordering::SeqCst);
+    if p <= 0 {
+        return;
+    }
+    unsafe { libc::kill(p, libc::SIGTERM) };
+    for _ in 0..240 {
+        if pid.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    unsafe { libc::sync() };
+    let _ = tokio::time::timeout(STOP_MACHINES, machines::stop_all()).await;
+    // Docker first: it still needs containerd to stop its containers.
+    terminate(&DOCKERD_PID).await;
+    terminate(&CONTAINERD_PID).await;
+    unsafe {
+        libc::sync();
+        libc::mount(
+            std::ptr::null(),
+            c"/data".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        );
+        libc::sync();
+        libc::reboot(libc::RB_POWER_OFF);
+    }
+}
+
+pub fn vm_ip() -> Option<Ipv4Addr> {
+    let s = StdUdp::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+fn gateway(ip: Ipv4Addr) -> [u8; 4] {
+    let o = ip.octets();
+    [o[0], o[1], o[2], 1]
+}
+
+pub async fn read_line<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
+    let mut line = Vec::new();
+    loop {
+        let b = s.read_u8().await.ok()?;
+        if b == b'\n' {
+            return String::from_utf8(line).ok();
+        }
+        line.push(b);
+        if line.len() > 4096 {
+            return None;
+        }
+    }
+}
+
+// Slews small drift so the clock never runs backwards, and steps only after a real jump.
+fn set_time(secs: i64, nanos: i64) {
+    unsafe {
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+        let diff = (secs - now.tv_sec) as f64 + (nanos - now.tv_nsec) as f64 / 1e9;
+        if diff.abs() > 1.0 {
+            let ts = libc::timespec { tv_sec: secs, tv_nsec: nanos };
+            libc::clock_settime(libc::CLOCK_REALTIME, &ts);
+        } else {
+            let tv = libc::timeval { tv_sec: 0, tv_usec: (diff * 1e6) as _ };
+            libc::adjtime(&tv, std::ptr::null_mut());
+        }
+    }
+}
+
+// Passes what the Mac says about its files on to the kernel (image/kernel/patches), a line each. An empty
+// line asks for an answer once everything before it is done: "ok", and "used" if a container has relied on
+// what's cached since the last answer. "want" goes to the Mac when one could again.
+fn tell_kernel(link: std::fs::File) {
+    use std::io::{BufRead, Read, Write};
+    let Ok(mut kernel) = std::fs::OpenOptions::new().read(true).write(true).open("/proc/kiri-fsnotify") else { return };
+    let mut lines = std::io::BufReader::new(&link);
+    let mut line = Vec::new();
+    loop {
+        // What's in the buffer already doesn't show up as readable.
+        if lines.buffer().is_empty() {
+            let poll = |fd: i32| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut p = [poll(link.as_raw_fd()), poll(kernel.as_raw_fd())];
+            unsafe { libc::poll(p.as_mut_ptr(), 2, -1) };
+            if p[0].revents == 0 {
+                // Reading takes back that it's wanted.
+                let _ = kernel.read(&mut [0; 16]);
+                if p[1].revents != 0 && (&link).write_all(b"want\n").is_err() {
+                    return;
+                }
+                continue;
+            }
+        }
+        line.clear();
+        if !lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            return;
+        }
+        line.pop();
+        if !line.is_empty() {
+            // Fails for a file that's gone again already.
+            let _ = kernel.write(&line);
+            continue;
+        }
+        let mut said = [0; 16];
+        let n = kernel.read(&mut said).unwrap_or(0);
+        let answer = [b"ok ", &said[..n.max(1)]].concat();
+        let answer = if n == 0 { b"ok\n".to_vec() } else { answer };
+        if (&link).write_all(&answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// Memory that programs could still get without anything being added, in KiB.
+fn available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.trim().split(' ').next()?.parse::<u64>().ok());
+    // Linux counts memory that it hasn't added yet as available.
+    Some(kib("MemAvailable")?.saturating_sub(kib("NotAdded")?))
+}
+
+/// Real memory the compressed swap is holding, in bytes (`mem_used_total` of /sys/block/zram0/mm_stat).
+/// None if there is no compressed swap.
+fn zram_used_bytes() -> Option<u64> {
+    std::fs::read_to_string("/sys/block/zram0/mm_stat").ok()?.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Whether the VM needs more memory, rather than a moment's squeeze the kernel can ride out by compressing
+/// what's cold.
+fn needs_more_memory(available: u64) -> bool {
+    available < MEM_LOW_KIB && (available < MEM_EMERGENCY_KIB || zram_used_bytes().is_none_or(|used| used > ZRAM_GROW_BYTES))
+}
+
+/// How long programs have waited for memory since boot, in microseconds.
+fn time_waited() -> u64 {
+    std::fs::read_to_string("/proc/pressure/memory").ok().and_then(|t| t.lines().next()?.rsplit_once("total=")?.1.trim().parse().ok()).unwrap_or(0)
+}
+
+fn pressure_trigger() -> Option<OwnedFd> {
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open("/proc/pressure/memory").ok()?;
+    std::io::Write::write_all(&mut f, MEM_PRESSURE.as_bytes()).ok()?;
+    Some(f.into())
+}
+
+// Linux starts with little memory (image/kernel/patches). It adds more itself for a program that would have to
+// wait, but doesn't notice when programs are merely slow because what they use keeps being compressed. This
+// does.
+//
+// Under pressure everything crawls, this included, so it must be quick and depend on nothing that needs
+// memory: it has its own thread and goes before others.
+fn guard_memory() {
+    use std::io::Write;
+    unsafe {
+        let mut priority: libc::sched_param = std::mem::zeroed();
+        priority.sched_priority = 1;
+        libc::sched_setscheduler(0, libc::SCHED_RR, &priority);
+    }
+    let Some(pressure) = pressure_trigger() else { return };
+    let Ok(mut kernel) = std::fs::OpenOptions::new().write(true).open("/proc/late-memory") else { return };
+    let (mut signals, mut last_signal, mut waited) = (0, Instant::now(), 0);
+    loop {
+        // Sleeps until there is pressure.
+        let mut p = libc::pollfd { fd: pressure.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, -1) } < 1 {
+            continue;
+        }
+        let now = time_waited();
+        let most = Duration::from_micros(now.saturating_sub(waited)) > last_signal.elapsed() / 2;
+        signals = if most { signals + 1 } else { 0 };
+        (last_signal, waited) = (Instant::now(), now);
+        // Programs that keep waiting are using what was compressed, so it isn't cold and needs room.
+        let mut lasting = signals >= MEM_SIGNALS;
+        while let Some(left) = available() {
+            if !needs_more_memory(left) && !(lasting && left < MEM_LOW_KIB) {
+                break;
+            }
+            if kernel.write(MEM_STEP_MIB.as_bytes()).is_err() {
+                // The VM has all of it.
+                return;
+            }
+            // One step for this. If it wasn't enough, the next signal comes within half a second.
+            lasting = false;
+            std::thread::sleep(MEM_SHORT_TICK);
+        }
+    }
+}
+
+async fn control(mut s: VsockStream) {
+    while let Some(line) = read_line(&mut s).await {
+        match line.as_str() {
+            "watch" => return state::push(s).await,
+            "mac" => {
+                // On its own thread, because the kernel may have to wait for the Mac.
+                let Ok(link) = unsafe { BorrowedFd::borrow_raw(s.as_raw_fd()) }.try_clone_to_owned() else { return };
+                let _ = tokio::task::spawn_blocking(move || {
+                    unsafe { libc::fcntl(link.as_raw_fd(), libc::F_SETFL, 0) };
+                    tell_kernel(link.into())
+                })
+                .await;
+                return;
+            }
+            _ => {}
+        }
+        let mut parts = line.split(' ');
+        let reply = match parts.next().unwrap_or("") {
+            "machines" => u8::from(machines::any_running()).to_string(),
+            "ip" => vm_ip().map(|i| i.to_string()).unwrap_or_default(),
+            "ca" => edge::ca_pem().replace('\n', "\\n"),
+            "time" => {
+                if let (Some(secs), Some(nanos)) = (parts.next().and_then(|t| t.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
+                    set_time(secs, nanos);
+                }
+                "ok".into()
+            }
+            "shutdown" => {
+                let _ = s.write_all(b"ok\n").await;
+                shutdown().await;
+                return;
+            }
+            _ => "error".into(),
+        };
+        if s.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn published(proto: &str, addr: &str) -> Option<std::net::SocketAddr> {
+    state::published(proto, addr.rsplit_once(':')?.1.parse().ok()?)
+}
+
+// Goes straight to the container behind a published port. The port itself is served by a docker-proxy
+// process, which would copy everything once more.
+async fn connect_published(addr: &str) -> Option<TcpStream> {
+    if let Some(container) = published("tcp", addr) {
+        if let Ok(Ok(s)) = tokio::time::timeout(DIRECT_TIMEOUT, TcpStream::connect(container)).await {
+            return Some(s);
+        }
+    }
+    TcpStream::connect(addr).await.ok()
+}
+
+async fn dial(mut s: VsockStream) {
+    let Some(line) = read_line(&mut s).await else { return };
+    let parts: Vec<&str> = line.splitn(3, ' ').collect();
+    match parts[..] {
+        ["tcp", addr] => {
+            if let Some(up) = connect_published(addr).await {
+                let _ = up.set_nodelay(true);
+                let _ = relay::tunnel(up, s, relay::at_once, relay::as_is).await;
+            }
+        }
+        ["udp", addr] => {
+            let Ok(up) = UdpSocket::bind("0.0.0.0:0").await else { return };
+            let to = published("udp", addr).map(|a| a.to_string()).unwrap_or(addr.to_string());
+            if up.connect(to).await.is_ok() {
+                let _ = relay_udp(s, up).await;
+            }
+        }
+        ["mtcp", name, port] => {
+            let Ok(port) = port.parse() else { return };
+            let Ok(fd) = machines::connect_inside(name, port, false).await else { return };
+            let std = std::net::TcpStream::from(fd);
+            let _ = std.set_nonblocking(true);
+            if let Ok(up) = TcpStream::from_std(std) {
+                let _ = up.set_nodelay(true);
+                let _ = relay::tunnel(up, s, relay::at_once, relay::as_is).await;
+            }
+        }
+        ["mudp", name, port] => {
+            let Ok(port) = port.parse() else { return };
+            let Ok(fd) = machines::connect_inside(name, port, true).await else { return };
+            let std = StdUdp::from(fd);
+            let _ = std.set_nonblocking(true);
+            if let Ok(up) = UdpSocket::from_std(std) {
+                let _ = relay_udp(s, up).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+// UDP over vsock: each datagram is framed with a big-endian u16 length.
+async fn relay_udp(s: VsockStream, up: UdpSocket) -> std::io::Result<()> {
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let mut data = vec![0u8; UDP_BUF];
+    loop {
+        tokio::select! {
+            r = rd.read_u16() => {
+                let n = r? as usize;
+                if n > data.len() {
+                    data.resize(n, 0);
+                }
+                rd.read_exact(&mut data[..n]).await?;
+                let _ = up.send(&data[..n]).await;
+            }
+            r = up.recv(&mut data) => {
+                let Ok(n) = r else { continue };
+                wr.write_u16(n as u16).await?;
+                wr.write_all(&data[..n]).await?;
+            }
+        }
+    }
+}
+
+fn upstream_dns() -> Option<String> {
+    std::fs::read_to_string("/etc/resolv.conf").ok()?.lines().find_map(|l| {
+        l.strip_prefix("nameserver").map(|ip| format!("{}:53", ip.trim()))
+    })
+}
+
+fn local_answer(name: &str, ip: Ipv4Addr) -> Option<[u8; 4]> {
+    match name {
+        "host.docker.internal" | "gateway.docker.internal" | "docker.for.mac.localhost"
+        | "docker.for.mac.host.internal" | "host.firdock.internal" => Some(gateway(ip)),
+        n if dns::is_local(n) => Some(ip.octets()),
+        _ => None,
+    }
+}
+
+fn servfail(query: &[u8]) -> Vec<u8> {
+    let mut r = query.to_vec();
+    if r.len() >= 4 {
+        r[2] = 0x81 | (query[2] & 1);
+        r[3] = 0x82;
+    }
+    r
+}
+
+async fn resolve_udp(query: &[u8]) -> Vec<u8> {
+    let forward = async {
+        let up = upstream_dns()?;
+        let u = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+        // A connected socket only accepts replies from the server we asked.
+        u.connect(up).await.ok()?;
+        u.send(query).await.ok()?;
+        let mut r = vec![0u8; 65535];
+        loop {
+            let n = u.recv(&mut r).await.ok()?;
+            if n >= 2 && r[..2] == query[..2] {
+                r.truncate(n);
+                return Some(r);
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), forward).await {
+        Ok(Some(r)) => r,
+        _ => servfail(query),
+    }
+}
+
+async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
+    let (name, end, qtype) = dns::question(query)?;
+    let ip = vm_ip()?;
+    Some(match local_answer(&name, ip) {
+        Some(a) => dns::answer(query, end, qtype, a),
+        None => resolve_udp(query).await,
+    })
+}
+
+// Clients retry over TCP when a UDP answer is truncated.
+async fn serve_dns_tcp(mut c: TcpStream) {
+    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(10), c.read_u16()).await else { return };
+    let mut q = vec![0u8; n as usize];
+    if c.read_exact(&mut q).await.is_err() {
+        return;
+    }
+    if dns::question(&q).is_some_and(|(name, _, _)| vm_ip().is_some_and(|ip| local_answer(&name, ip).is_some())) {
+        if let Some(r) = resolve(&q).await {
+            let _ = c.write_u16(r.len() as u16).await;
+            let _ = c.write_all(&r).await;
+        }
+        return;
+    }
+    let Some(up) = upstream_dns() else { return };
+    if let Ok(Ok(mut u)) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(up)).await {
+        if u.write_u16(n).await.is_ok() && u.write_all(&q).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), copy_bidirectional(&mut c, &mut u)).await;
+        }
+    }
+}
+
+// Container DNS: answers host and domain names, and forwards everything else.
+async fn dns_server() {
+    let sock = loop {
+        match UdpSocket::bind(DNS_ADDR).await {
+            Ok(s) => break Arc::new(s),
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    };
+    if let Ok(l) = tokio::net::TcpListener::bind(DNS_ADDR).await {
+        tokio::spawn(async move {
+            loop {
+                match l.accept().await {
+                    Ok((c, _)) => {
+                        tokio::spawn(serve_dns_tcp(c));
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        });
+    }
+    let limit = Arc::new(Semaphore::new(MAX_DNS_IN_FLIGHT));
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let Ok((n, peer)) = sock.recv_from(&mut buf).await else { continue };
+        let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+        let query = buf[..n].to_vec();
+        let sock = sock.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Some(r) = resolve(&query).await {
+                let _ = sock.send_to(&r, peer).await;
+            }
+        });
+    }
+}
+
+fn listen<F, Fut>(port: u32, handler: F)
+where
+    F: Fn(VsockStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let l = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port)).expect("vsock bind");
+        loop {
+            match l.accept().await {
+                // Machines and containers can open vsock too. Only the host may call in.
+                Ok((s, addr)) if addr.cid() == HOST_CID => {
+                    tokio::spawn(handler(s));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("agent: vsock accept on {port}: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn agent() {
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(RUN_DIR);
+    tokio::spawn(run_engine());
+    tokio::spawn(async {
+        if let Err(e) = serve_public_sock().await {
+            eprintln!("agent: containers can't use Docker: {e}");
+        }
+    });
+    std::thread::spawn(guard_memory);
+    tokio::spawn(machines::start_autostart());
+    listen(PORT_CONTROL, control);
+    listen(PORT_DIAL, dial);
+    listen(PORT_API, |s| async move {
+        if let Ok((near, far)) = UnixStream::pair() {
+            let _ = tokio::join!(api::serve(near), relay::tunnel(far, s, relay::at_once, relay::as_is));
+        }
+    });
+    listen(PORT_DOCKER, |s| async move {
+        if let Some(d) = connect_docker().await {
+            let door = door::Door::default();
+            let _ = relay::tunnel(d, s, |data| door.answered(data), |data| door.asked(data)).await;
+        }
+    });
+    tokio::spawn(dns_server());
+    edge::run().await;
+}
+
+// The defaults are too low: 1024 open files, and as many processes as the memory Linux starts with is good for.
+fn raise_limits() {
+    let set = |what, n| unsafe { libc::setrlimit(what, &libc::rlimit { rlim_cur: n, rlim_max: n }) };
+    set(libc::RLIMIT_NOFILE, 1048576);
+    let threads = std::fs::read_to_string("/proc/sys/kernel/threads-max").ok().and_then(|t| t.trim().parse::<u64>().ok());
+    if let Some(n) = threads {
+        set(libc::RLIMIT_NPROC, n / 2);
+        set(libc::RLIMIT_SIGPENDING, n / 2);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("__run") && args.len() >= 4 {
+        api::run_as_user(&args[1..]);
+    }
+    raise_limits();
+    // PID 1 only reaps. The agent runs as its child, so its own commands keep their exit codes.
+    let child = unsafe { libc::fork() };
+    if child > 0 {
+        loop {
+            let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+            if pid == child {
+                eprintln!("agent: exited, powering off");
+                unsafe {
+                    libc::sync();
+                    libc::reboot(libc::RB_POWER_OFF);
+                }
+            }
+            if pid < 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    // What this has used stays in memory, or it would have to be read back just when memory is short.
+    unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) };
+    // Machines reset this for their own processes, so a memory hog can't take the VM down.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+    tokio::runtime::Builder::new_multi_thread().worker_threads(WORKERS).enable_all().build().expect("tokio runtime").block_on(agent());
+}
