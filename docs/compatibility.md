@@ -115,6 +115,9 @@ From saving a file on the Mac until the server in the container answers with the
 | `docker swarm init` without an address, and the ports of swarm services on the Mac | failed, and didn't answer |
 | Publishing port 53, as Pi-hole and AdGuard Home do | failed: Firdock's own DNS server held it |
 | Ports of containers on a network without IPv4 | didn't answer on the Mac |
+| `host-gateway` | led to the VM instead of the Mac |
+| A port that another program on the Mac already has | led to that program, and only the daemon's log said so. Now `docker run` is refused, with the program's name |
+| Publishing an SCTP port | the container didn't start. It does now, and the port answers inside the VM. macOS has no SCTP |
 | The older `iptables`, which images up to Alpine 3.18 have | found no tables |
 | A program for another processor, or a script with Windows line ends | gave JSON and status 1. Now the usual text and 255 |
 | Following a container's statistics | wrote four errors a second into the log |
@@ -123,10 +126,9 @@ From saving a file on the Mac until the server in the container answers with the
 
 | What | Why |
 | --- | --- |
-| Publishing an SCTP port (`-p 9000:9000/sctp`) | The kernel needs `CONFIG_NETFILTER_XT_MATCH_SCTP=m`. Between containers SCTP works |
-| `host-gateway` | It leads to the VM instead of the Mac. `host.docker.internal` works |
+| Swarm with `"firewall-backend": "nftables"` in `daemon.json` | Docker refuses it. With the default backend it works |
+| Ports 28080 and 28443 | Firdock's own proxy uses them in the VM |
 | Sockets made by a Mac program in a mounted folder, like git's file monitor makes | `chown -R`, `chmod -R` and `rm -rf` fail on them in a container, because macOS's file server refuses. `chmod` on a socket that a container made fails too |
-| A port that another program on the Mac already has | The container starts, but its port leads to that program. Only the daemon's log says so |
 
 ## Not settled
 

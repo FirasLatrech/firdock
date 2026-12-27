@@ -62,7 +62,9 @@ The apps aren't signed by Apple. The first open from the DMG needs "Open Anyway"
 
 Open Firdock from Applications and follow the first sheet. It asks before each step, shows whether it worked, and Settings (⌘,) can undo all of it: the Docker context, the commands in your terminal, `*.firdock.local` with trusted HTTPS, and starting on login. Then `docker` works in every terminal.
 
-From a terminal the same is `firdock setup`, and `firdock setup --undo` puts everything back. The CLI is inside the app: `/Applications/Firdock.app/Contents/MacOS/firdock-cli`, and `"Firdock Dev.app/Contents/MacOS/firdock-cli"` or `target/release/firdock` for Dev, with the `firdock-dev` context.
+Everything in the app works from the keyboard. ⌘K finds containers, images, volumes and commands, and the menus show the other shortcuts. You can pull images, start containers and Compose projects, look into volumes, follow builds, and clean up what nothing uses. Nothing is deleted without a question.
+
+From a terminal the same setup is `firdock setup`, and `firdock setup --undo` puts everything back. The CLI is inside the app: `/Applications/Firdock.app/Contents/MacOS/firdock-cli`, and `"Firdock Dev.app/Contents/MacOS/firdock-cli"` or `target/release/firdock` for Dev, with the `firdock-dev` context.
 
 ```bash
 firdock start
@@ -143,6 +145,16 @@ target/release/firdock start
 ./scripts/e2e-machines.sh
 ```
 
+What else there is, each with what it checks in its first lines:
+
+| Script | Looks for |
+| --- | --- |
+| `e2e-compat.sh` | What other tools expect of Docker: old clients, swarm, its socket by its Mac path |
+| `e2e-engine.sh` | What our changes to Docker's engine could break |
+| `e2e-robust.sh` | Crashes, full disks, taken ports and damaged files. It starts VMs of its own |
+| `e2e-setup.sh`, `e2e-mac-settings.sh` | Setup and undo, the Mac's proxy, certificates and SSH keys, all with stand-ins for macOS |
+| `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py` | The app, driven without a window. Build it with `cargo build --features drive` in `ui` |
+
 This one builds a VM of its own, records every write to its disk, and cuts the power at 200 points:
 
 ```bash
@@ -175,7 +187,7 @@ Measured on an M2 Pro at default settings, November's build against December's, 
 | Written to the disk per `docker run --rm` | 1.8 MB, 88 flushes | 80 KB, next to no flushes |
 
 - **Sleep.** After 90 seconds with nothing running, nobody connected and no machine on, the VM stops and only the daemon stays, with about 2 MB. The next request starts it again. While asleep, `docker ps` and `docker ps -a` are answered from what's known, and an open event stream just waits. `FIRDOCK_IDLE_SECS` changes the wait, and 0 turns sleeping off.
-- **Docker is never polled.** The guest follows its events, asks only about the container that changed, and pushes its state to the Mac (`crates/agent/src/state.rs`). The app reads that from the daemon (`state`, `containers`, `lists` and `watch` on the control socket). Listing containers makes Docker read every image's manifest again, about 60 ms of CPU for four containers, so never do it on a timer.
+- **Docker is never polled.** The guest follows its events, asks only about the container that changed, and pushes its state to the Mac (`crates/agent/src/state.rs`). The app reads that from the daemon (`state`, `containers`, `lists` and `watch` on the control socket). Only its Activity page and the open menu ask for CPU and memory, every 2 seconds, and only while you see them. Listing containers makes Docker read every image's manifest again, about 60 ms of CPU for four containers, so never do it on a timer.
 - **containerd has its own config** (`image/containerd.toml`). Started by Docker it can't be configured, and it then wakes the VM about ten times a second for Kubernetes parts nobody uses.
 - **Boot.** Every driver a start needs is part of the kernel (`image/kernel/firdock.config`), so there's no first boot stage and nothing to load. The tests check that no device is left without a driver.
 - **Docker waits for the disk once per answer.** It flushes after every step of its bookkeeping, about 90 times for one `docker run`, at 4 to 5 ms each. The VM's kernel only keeps those steps in order (`image/kernel/patches/21`), and the agent holds back whatever Docker says until everything before it is on disk (`crates/agent/src/late.rs`). So what Docker has confirmed survives a power cut: in 800 simulated ones (`scripts/e2e-power-cut.sh`) nothing was lost. With a flush at every step it was 100 of 200, because Docker doesn't flush the folders it renames files in. What containers flush themselves is flushed right away, as before. If your own `daemon.json` opens another way to Docker (`hosts` or `containerd`), nothing is held back and every step waits again.
@@ -241,6 +253,7 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 - **Owners in Mac folders** last: `chown` is kept with the file. But if a file is changed with `chmod`, `ditto` or a plain `cp` on the Mac while the VM is off, its owner is lost. `ls -l` on the Mac shows a `T` on files with a stored owner.
 - **Domains:** HTTP and HTTPS only. Containers aren't reachable by IP from macOS, and raw TCP ports need `-p`.
 - **Ports 28080 and 28443** can't be published, because Firdock's own proxy uses them in the VM.
+- **Many ports:** publishing 500 at once takes about 12 seconds.
 - **Kernel:** there's no fentry tracing and no `/dev/kvm`.
 - **Emulation:** x86 Elasticsearch from 8.15 doesn't start under Rosetta. Use its arm64 image.
 - **Machines:** NixOS isn't supported, cloning copies every file, and there's no built-in SSH server yet.
