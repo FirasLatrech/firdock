@@ -72,6 +72,8 @@ struct Change {
     /// Containers that have left a network, and may be ending.
     left: HashSet<String>,
     images: bool,
+    /// An image's name may lead to another image now.
+    names: bool,
     volumes: bool,
     networks: bool,
 }
@@ -100,6 +102,8 @@ impl Change {
             }
             Some("image") => {
                 self.images = true;
+                // Its name may have led to another image. Docker says so of each container that was made from that one.
+                self.names |= !matches!(action, "create" | "push" | "save" | "mount" | "unmount");
                 return;
             }
             Some("volume") => {
@@ -176,7 +180,7 @@ pub fn unescape(s: &str) -> String {
 
 async fn apply(c: &Change) -> bool {
     let ask: HashSet<&String> = c.ids.union(&c.left).collect();
-    let everything = c.everything || ask.len() > MAX_IDS;
+    let everything = c.everything || ask.len() > MAX_IDS || (c.names && !DOCKER.lock().unwrap().containers.is_empty());
     let mut fresh = None;
     if everything || !ask.is_empty() {
         let path = if everything {
@@ -392,7 +396,9 @@ mod tests {
         let mut joined = Change::default();
         joined.add(r#"{"Type":"network","Action":"connect","Actor":{"ID":"net1","Attributes":{"container":"def"}}}"#);
         assert!(!joined.networks, "the list of networks is the same");
-        c.add(r#"{"Type":"image","Action":"pull","Actor":{"ID":"alpine:3.23"}}"#);
+        assert!(!c.names);
+        c.add(r#"{"Type":"image","Action":"tag","Actor":{"ID":"sha256:1","Attributes":{"name":"alpine:3.23"}}}"#);
+        assert!(c.names, "what runs may be of an older image from now on");
         c.add(r#"{"Type":"volume","Action":"create","Actor":{"ID":"v"}}"#);
         c.add("not json");
         assert!(c.images && c.volumes);
