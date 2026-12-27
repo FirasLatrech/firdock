@@ -19,7 +19,7 @@ wait_port() { for _ in $(seq 1 100); do curl -s -m 1 -o /dev/null "http://$1:$2/
 vm() { docker run --rm --privileged --pid=host --network none $A nsenter -t 1 -m -n sh -c "$1"; }
 VM_IP="$($D status | awk '{print $2}')"
 cleanup() { docker rm -f e2ec-a e2ec-b e2ec-plain e2ec-own e2ec-local e2ec-any e2ec-dns e2ec-neighbour >/dev/null 2>&1
-    docker service rm e2ec-web >/dev/null 2>&1; docker swarm leave -f >/dev/null 2>&1; docker network rm e2ec-net >/dev/null 2>&1; docker rmi e2ec-img >/dev/null 2>&1; }
+    docker service rm e2ec-web >/dev/null 2>&1; docker swarm leave -f >/dev/null 2>&1; docker network rm e2ec-net e2ec-six >/dev/null 2>&1; docker rmi e2ec-img >/dev/null 2>&1; }
 if [ "$(docker info --format '{{.Swarm.LocalNodeState}}')" != inactive ]; then echo "This Docker is part of a swarm, which these tests would end."; exit 1; fi
 cleanup
 
@@ -101,6 +101,12 @@ check "a container can publish port 53" "exit=0" sh -c 'docker run -d --name e2e
 name() { docker run --rm --network "$1" $A nslookup -type=a host.docker.internal; }
 for n in bridge e2ec-net host; do check "names still work then, network $n" "Address: 1" name $n; done
 docker rm -f e2ec-dns >/dev/null
+
+# The docker command needs to be from 2025 to leave IPv4 out, so this asks Docker itself.
+curl -s --unix-socket "$SOCK" -H 'Content-Type: application/json' -d '{"Name":"e2ec-six","EnableIPv4":false,"EnableIPv6":true}' http://d/v1.48/networks/create >/dev/null
+docker run -d --name e2ec-any --network e2ec-six -p 18182:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18182
+check "a container without IPv4 has its port on the Mac" "200 200" sh -c 'for h in 127.0.0.1 "[::1]"; do curl -s -g -m 3 -o /dev/null -w "%{http_code} " "http://$h:18182"; done'
+docker rm -f e2ec-any >/dev/null
 
 echo "== programs that can't start" # with the text and the status that people look for
 printf 'FROM %s\nRUN printf "echo hi\\n" > /a && printf "#!/bin/sh\\r\\n" > /b && chmod +x /a /b\n' $A | docker build -q -t e2ec-img - >/dev/null
