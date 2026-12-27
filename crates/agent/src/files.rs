@@ -86,7 +86,7 @@ fn list_blocking(root: &Path, path: &str) -> Result<Value, String> {
 }
 
 // O_NONBLOCK so that opening a FIFO can't hang. Only regular files are read.
-fn open_regular(root: &Path, path: &str) -> Result<File, String> {
+pub fn open_regular(root: &Path, path: &str) -> Result<File, String> {
     let f = File::from(open_in(root, path, libc::O_RDONLY | libc::O_NONBLOCK)?);
     if !f.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("not a regular file".into());

@@ -1,0 +1,16 @@
+# For the server that is started inside a machine for one connection (crates/agent/src/ssh.rs). Only the Mac's own
+# user can open one, so this needn't be strict about what that user does.
+HostKey /opt/firdock/ssh/keys/host_key
+AuthorizedKeysFile /opt/firdock/ssh/keys/authorized_keys
+AuthenticationMethods publickey
+PermitRootLogin yes
+StrictModes no
+X11Forwarding yes
+StreamLocalBindUnlink yes
+TCPKeepAlive no
+PrintMotd no
+PrintLastLog no
+# macOS sends its own language settings, which few machines know.
+SetEnv LANG=C.UTF-8
+AcceptEnv COLORTERM NO_COLOR GIT_PROTOCOL
+Subsystem sftp internal-sftp

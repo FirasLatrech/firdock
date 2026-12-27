@@ -86,6 +86,16 @@ firdock machine create ubuntu
 firdock shell ubuntu
 ```
 
+To use them with `ssh`, `scp`, `rsync`, Ansible or an editor's remote mode, run `firdock setup ssh` once. It makes a key of its own and adds one line to `~/.ssh/config`, which `firdock setup --undo ssh` takes out again:
+
+```bash
+ssh ubuntu@firdock
+```
+
+- `ssh root@ubuntu@firdock` is another user, `ssh firdock` the default machine. Programs that want a host name take `ubuntu.firdock`, and editors list your machines under these names.
+- Nothing has to be installed in a machine, except `rsync` for `rsync`. Port and agent forwarding work as usual.
+- No server waits and no port is open. The `firdock` command asks for a server inside the machine, for that one connection.
+
 Add `--arch amd64` for an x86 machine through Rosetta, and `--platform linux/amd64` for x86 containers. arm/v7, arm/v6, 386, ppc64le, riscv64 and s390x run through QEMU, much slower.
 
 Copy your work from OrbStack or Docker Desktop. See the sizes first, because a selection that doesn't fit the Mac's free disk with a 5 GB margin is refused:
@@ -256,7 +266,7 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 - **Many ports:** publishing 500 at once takes about 12 seconds.
 - **Kernel:** there's no fentry tracing and no `/dev/kvm`.
 - **Emulation:** x86 Elasticsearch from 8.15 doesn't start under Rosetta. Use its arm64 image.
-- **Machines:** NixOS isn't supported, cloning copies every file, and there's no built-in SSH server yet.
+- **Machines:** NixOS isn't supported, and cloning copies every file, which takes 12 seconds and more for a machine with 80,000 files. The app doesn't offer `firdock setup ssh` yet.
 - **App:** VoiceOver can't read it yet.
 - **Not built yet:** Kubernetes.
 
@@ -264,6 +274,6 @@ What was tried with real projects is in [docs/compatibility.md](docs/compatibili
 
 ## Credits
 
-The VM runs Linux (GPL-2.0-only) with patches from [Kiri](https://github.com/libracoder/kiri), whose rules for reporting file changes (Apache-2.0) `watch.rs` follows, and with our own. See [image/kernel](image/kernel/README.md). Containers are started by [crun](https://github.com/containers/crun) (GPL-2.0-or-later) with small patches. Docker's engine and containerd (Apache-2.0) are built with the changes in [image/moby](image/moby/README.md). [QEMU](https://www.qemu.org) (GPL-2.0) runs programs for other processors.
+The VM runs Linux (GPL-2.0-only) with patches from [Kiri](https://github.com/libracoder/kiri), whose rules for reporting file changes (Apache-2.0) `watch.rs` follows, and with our own. See [image/kernel](image/kernel/README.md). Containers are started by [crun](https://github.com/containers/crun) (GPL-2.0-or-later) with small patches. Docker's engine and containerd (Apache-2.0) are built with the changes in [image/moby](image/moby/README.md). [QEMU](https://www.qemu.org) (GPL-2.0) runs programs for other processors. [OpenSSH](https://www.openssh.org) (BSD) lets `ssh` into machines, with a small patch.
 
 The app uses GPUI (Apache-2.0) with Firkit's fixes, Cal Sans (OFL), Solar icons (CC BY 4.0), and brand logos from SVG Logos (CC0), Devicon (MIT) and Simple Icons (CC0), regenerated with `scripts/gen-logos.py`. Brand names and logos belong to their owners. Licenses are in `ui/assets` and `ui/vendor/gpui`.

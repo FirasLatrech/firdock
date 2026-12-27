@@ -20,6 +20,7 @@ mod rosetta;
 mod settings;
 mod recover;
 mod space;
+mod ssh;
 mod state;
 mod swarm;
 mod usage;

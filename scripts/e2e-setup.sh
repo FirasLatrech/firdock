@@ -16,7 +16,7 @@ hasnt() { if [[ "$3" != *"$2"* ]]; then ok "$1"; else bad "$1" "did not want '$2
 
 # What this Mac has where the setup would change it. It must be the same at the end.
 real() {
-    for f in ~/.docker/config.json ~/.zprofile ~/.zshrc ~/.zshenv ~/.profile ~/.bash_profile ~/.config/fish/conf.d/firdock.fish /etc/resolver/firdock.local; do [ -e "$f" ] && shasum "$f"; done
+    for f in ~/.docker/config.json ~/.ssh/config ~/.zprofile ~/.zshrc ~/.zshenv ~/.profile ~/.bash_profile ~/.config/fish/conf.d/firdock.fish /etc/resolver/firdock.local; do [ -e "$f" ] && shasum "$f"; done
     find ~/.docker/contexts ~/.docker/cli-plugins /etc/resolver 2>/dev/null | sort
     security trust-settings-export "$T/real.plist" >/dev/null 2>&1; shasum "$T/real.plist" 2>/dev/null
 }
@@ -46,7 +46,7 @@ calls() { jq -c '.' "$M/calls" 2>/dev/null; }
 echo "== a Mac that has never seen docker"
 new_mac
 CLEAN="$(tree)"
-eq "nothing is on" "false false false false false false" "$(s --status --json | jq -r .on | xargs)"
+eq "nothing is on" "false false false false false false false" "$(s --status --json | jq -r .on | xargs)"
 eq "looking changes nothing" "$CLEAN" "$(tree)"
 has "nobody to ask: only a context is added" "docker --context $CTX goes to $NAME." "$(s)"
 has "docker knows it" "$CTX" "$(D_ context ls --format '{{.Name}} {{.DockerEndpoint}}')"
@@ -120,6 +120,18 @@ eq "bash keeps reading .profile" "1 $FIRDOCK_HOME/bin/$CTX" "$(fresh "echo \$FRO
 s --undo >/dev/null; eq "undone in bash too" "$CLEAN" "$(tree)"
 export SHELL=/bin/tcsh; has "an unknown shell gets an explanation" "doesn't know your shell" "$(s path)"; export SHELL=/bin/zsh
 
+echo "== ssh"
+new_mac; CLEAN="$(tree)"
+has "a line leads ssh to the machines" "ssh ubuntu@$CTX" "$(s ssh)"
+eq "in a folder that's the user's alone" "700 600" "$(stat -f %Lp "$H/.ssh" "$H/.ssh/config" | xargs)"
+has "ssh goes through firdock then" "ssh-proxy" "$(ssh -F "$H/.ssh/config" -G "ubuntu@$CTX" | grep -i ^proxycommand)"
+has "without a name it's the default user" "user default" "$(ssh -F "$H/.ssh/config" -G "$CTX" | grep '^user ')"
+s --undo ssh >/dev/null; eq "undone, with its folder" "$CLEAN" "$(tree)"
+mkdir -m 700 "$H/.ssh"; printf '# mine\nHost *\n  Compression yes' > "$H/.ssh/config"; chmod 644 "$H/.ssh/config"; CLEAN="$(tree)"; s ssh >/dev/null; s ssh >/dev/null
+eq "once is enough, and it comes before any Host" "1 2:" "$(grep -c '^Include ' "$H/.ssh/config") $(grep -n '^Include ' "$H/.ssh/config" | grep -o '^[0-9]*:')"
+eq "other hosts stay as they were" "compression yes" "$(ssh -F "$H/.ssh/config" -G example.com | grep -iE '^(compression|proxycommand) ')"
+s --undo >/dev/null; eq "undone to the letter" "$CLEAN" "$(tree)"
+
 echo "== domains and login"
 new_mac; CLEAN="$(tree)"; touch "$M/cancel"
 has "a cancelled password changes nothing" "was cancelled" "$(s domains)"
@@ -178,10 +190,10 @@ echo "== everything at once"
 new_mac; other_engine; CLEAN="$(tree)"
 s --yes >/dev/null; s --yes >/dev/null
 (s --yes >/dev/null & s --yes >/dev/null & s --yes current path >/dev/null & wait)
-eq "all but the certificate, which needs a VM" "true true true true false true" "$(s --status --json | jq -r .on | xargs)"
+eq "all but the certificate, which needs a VM" "true true true true true false true" "$(s --status --json | jq -r .on | xargs)"
 has "undoing all of it says so" "as it was before the setup" "$(s --undo)"
 eq "and it's true" "$CLEAN" "$(tree)"
-eq "Firdock's own folder keeps no trace either" "" "$(ls "$FIRDOCK_HOME" | grep -E 'bin|setup')"
+eq "Firdock's own folder keeps no trace either" "" "$(ls "$FIRDOCK_HOME" | grep -E 'bin|setup|ssh')"
 has "a step that doesn't exist" "unknown step" "$(s nonsense)"
 # Someone at a terminal.
 cat > "$T/talk.py" <<'PY'
@@ -200,10 +212,10 @@ while time.time() < end:
 print(out.decode(errors="replace").replace("\r", ""))
 PY
 talk() { python3 "$T/talk.py" "$1" "$D" "${@:2}"; }
-TALK="$(talk n,y,maybe,n,y,y,n,y setup)"
+TALK="$(talk n,y,maybe,n,y,y,y,n,y setup)"
 has "it asks, and explains itself again" "Please answer y or n." "$TALK"
 has "says how it went" "Done. New terminal windows know $CTX." "$TALK"
-eq "and does what was answered" "true false true true false true" "$(s --status --json | jq -r .on | xargs)"
+eq "and does what was answered" "true false true true true false true" "$(s --status --json | jq -r .on | xargs)"
 has "in a terminal the password is asked for there" '"sudo"' "$(calls)"
 s --undo >/dev/null; eq "undone" "$CLEAN" "$(tree)"
 
