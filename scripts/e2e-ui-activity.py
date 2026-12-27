@@ -317,7 +317,7 @@ def menu(a):
 def asleep(a):
     print("== asleep")
     clean()
-    for screen, said in [("Activity", "Nothing is running"), ("Networks", "Made by Docker"), ("Builds", "Asleep")]:
+    for screen, said in [("Activity", "Nothing is running"), ("Networks", "made by Docker"), ("Builds", "Asleep")]:
         if state()["asleep"]:
             docker("run", "--rm", "alpine:3.23", "true")
         a.clicked(screen)
