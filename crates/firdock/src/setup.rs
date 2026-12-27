@@ -211,7 +211,8 @@ impl Setup<'_> {
         let current = docker.current()?;
         let ours = current.as_deref() == Some(channel::context()) && self.context().on;
         let other = docker.whom(current.as_deref()).filter(|_| !ours);
-        let wins = docker.overruled.map(|v| format!("{v} is set in your shell's startup files, and docker goes by that instead. Take it out there."));
+        let elsewhere = docker.overruled.as_ref().filter(|(_, v)| *v != self.host() && v != channel::context());
+        let wins = elsewhere.map(|(k, _)| format!("{k} is set in your shell's startup files, and docker goes by that instead. Take it out there."));
         let says = match &other {
             _ if ours => format!("docker goes to {}.", channel::name()),
             Some(o) => format!("docker goes to {o}."),
@@ -268,11 +269,12 @@ impl Setup<'_> {
         };
         let line = profile::place(&self.mac, "").ok().filter(|(f, _)| !on && std::fs::read_to_string(f).is_ok_and(|t| profile::has_line(&t)));
         let lost = line.map(|(f, _)| format!("The line for it is in {}, but something that your shell reads later sets the PATH anew. Move the line to the end of that.", f.display()));
-        State::new(on, says).but(lost.or_else(|| self.missing(docker.is_some(), path)))
+        State::new(on, says).but(lost.or_else(|| self.missing(on, docker.is_some(), path)))
     }
 
-    /// What will keep docker from working in a terminal, whoever it belongs to.
-    fn missing(&self, found: bool, path: &str) -> Option<String> {
+    /// What will keep docker from working in a terminal, whoever it belongs to. With `on` set, nothing is about to
+    /// be linked any more.
+    fn missing(&self, on: bool, found: bool, path: &str) -> Option<String> {
         const BREW: &str = "brew install docker docker-compose docker-buildx";
         if !found && client::own(&self.exe, "docker").is_none() {
             return Some(format!("There's no docker command on this Mac. Install one with: {BREW}"));
@@ -285,8 +287,10 @@ impl Setup<'_> {
         }
         client::PLUGINS.iter().find_map(|p| {
             let word = p.replace('-', " ");
+            let spare = client::installed_plugin(&self.mac, p).or_else(|| client::own(&self.exe, p));
             match client::plugin(&self.mac, &docker, p) {
                 Err(dead) => Some(format!("{word} doesn't work, because {} leads to an app that's gone. Delete that link, then turn this off and on again.", dead.display())),
+                Ok(None) if spare.is_some() => on.then(|| format!("{word} is installed where docker doesn't look for it. Turn this off and on again to link it.")),
                 Ok(None) if found => Some(format!("{word} isn't installed. Get it with: brew install {p}")),
                 Ok(_) => None,
             }

@@ -225,13 +225,13 @@ impl Root {
         let rows_of = vec![
             self.welcome_row("start", "Docker", "Starts in about a second, and sleeps while nothing runs.".into(), None, cx),
             self.welcome_row("docker", "The docker command", docker, who, cx),
-            self.welcome_row("path", "Commands in your terminal", format!("Adds one line to your shell's startup file, for {context} and, if you have none, docker."), None, cx),
+            self.welcome_row("path", "Commands in your terminal", format!("One line in your shell's startup file makes it know {context}, and docker if you have none."), None, cx),
             self.welcome_row("domains", "Domains with HTTPS", "Opens containers at https://web.firdock.local. macOS asks for your password twice: to lead these names here, and to trust their certificate.".into(), None, cx),
             self.welcome_row("login", "Start on login", format!("{name} waits in the menu bar, so docker always answers."), None, cx),
         ];
         let nothing_left = ROWS.iter().all(|(r, _)| self.is_set_up(r));
         let title = if finished && !failed { format!("{name} is ready") } else if finished { "Almost ready".into() } else { format!("Welcome to {name}") };
-        let about = if finished && failed { "What didn't work can wait. It's in the settings too." } else if finished || nothing_left { "You can change all of this in the settings, with ⌘,." } else { "This gets your Mac ready in less than a minute. Leave out what you don't want: it's all in the settings later." };
+        let about = if finished && failed { "What didn't work can wait. It's in the settings too." } else if finished || nothing_left { "You can change all of this in the settings, with ⌘,." } else { "This takes less than a minute, and you can change all of it later." };
         let import = found.filter(|_| !working).map(|f| {
             div()
                 .mt_3()
@@ -255,7 +255,7 @@ impl Root {
                 })))
         });
         // The list scrolls in a small window, and the buttons stay.
-        let room = window.viewport_size().height - px(220.);
+        let room = window.viewport_size().height - px(190.);
         Some(
             overlay()
                 .track_focus(&focus)

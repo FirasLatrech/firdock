@@ -224,7 +224,8 @@ async fn terminate(pid: &AtomicI32) {
     }
     unsafe { libc::kill(p, libc::SIGTERM) };
     for _ in 0..240 {
-        if pid.load(Ordering::SeqCst) == 0 {
+        // The next one may be running already.
+        if pid.load(Ordering::SeqCst) != p {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

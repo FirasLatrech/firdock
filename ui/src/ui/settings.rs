@@ -291,7 +291,14 @@ impl Root {
     fn step_row(&mut self, name: &'static str, title: &str, hint: &str, cx: &mut Context<Self>) -> AnyElement {
         let step = self.setup.steps.get(name).cloned();
         let (busy, on) = (self.setup.busy.contains(name), step.as_ref().is_some_and(|s| s.on));
-        let mut lines = vec![Line::Says(step.as_ref().map_or("Looking…".into(), |s| if s.on || hint.is_empty() { s.says.clone() } else { format!("{} {hint}", s.says) }))];
+        let says = match &step {
+            None => "Looking…".into(),
+            Some(_) if busy && matches!(name, "domains" | "https") => "macOS asks for a password in its own window…".into(),
+            Some(_) if busy => "One moment…".into(),
+            Some(s) if s.on || hint.is_empty() => s.says.clone(),
+            Some(s) => format!("{} {hint}", s.says),
+        };
+        let mut lines = vec![Line::Says(says)];
         lines.extend(step.as_ref().and_then(|s| s.problem.clone()).map(Line::Problem));
         lines.extend(self.setup.errors.get(name).cloned().map(Line::Error));
         let toggle = switch(format!("set-{name}"), on, busy).on_click(cx.listener(move |t, _, _, cx| t.change_step(name, !on, cx)));
@@ -739,13 +746,16 @@ mod tests {
         asked(Question::Reset, |root, cx| {
             let open = |cx: &mut VisualTestContext| root.read_with(cx, |r, _| r.setup.question.is_some());
             cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
             assert!(open(cx), "Return alone does nothing");
             cx.simulate_input("delet");
             cx.simulate_keystrokes("enter");
             assert!(open(cx), "nor does half the word");
             cx.simulate_input("e");
             cx.simulate_keystrokes("enter");
-            assert!(!open(cx) && root.read_with(cx, |r, _| r.setup.working == Some("reset")));
+            cx.run_until_parked();
+            // It was tried: a test can't do it, and that's said.
+            assert!(!open(cx) && root.read_with(cx, |r, _| r.setup.errors.contains_key("reset")));
         });
     }
 

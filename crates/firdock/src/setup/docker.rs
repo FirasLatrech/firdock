@@ -88,8 +88,8 @@ pub struct Docker<'a> {
     mac: &'a Mac,
     /// ~/.docker, unless the user has moved it.
     pub dir: PathBuf,
-    /// What wins over the current context in new terminal windows.
-    pub overruled: Option<&'static str>,
+    /// The variable that wins over the current context in new terminal windows, and what it says.
+    pub overruled: Option<(&'static str, String)>,
 }
 
 /// The file docker keeps a context in is named after this.
@@ -107,7 +107,7 @@ impl Docker<'_> {
     pub fn new(mac: &Mac) -> Docker<'_> {
         let set = |k: &str| mac.environment().ok().and_then(|e| e.get(k)).filter(|v| !v.is_empty());
         let dir = set("DOCKER_CONFIG").map_or(PathBuf::from(&mac.home).join(".docker"), PathBuf::from);
-        let overruled = ["DOCKER_HOST", "DOCKER_CONTEXT"].into_iter().find(|k| set(k).is_some());
+        let overruled = ["DOCKER_HOST", "DOCKER_CONTEXT"].into_iter().find_map(|k| Some((k, set(k)?.clone())));
         Docker { mac, dir, overruled }
     }
 
@@ -240,7 +240,7 @@ mod tests {
         let mac = fake("whom");
         std::fs::write(mac.at("/home/.zshenv"), "export DOCKER_HOST=tcp://1.2.3.4\n").unwrap();
         let d = Docker::new(&mac);
-        assert_eq!((d.overruled, d.current()), (Some("DOCKER_HOST"), Ok(None)));
+        assert_eq!((&d.overruled, d.current()), (&Some(("DOCKER_HOST", "tcp://1.2.3.4".into())), Ok(None)));
         assert_eq!(d.whom(None), None);
         std::fs::create_dir_all(d.context_file("colima").parent().unwrap()).unwrap();
         std::fs::write(d.context_file("colima"), Docker::context_text("colima", "", "unix:///c")).unwrap();
