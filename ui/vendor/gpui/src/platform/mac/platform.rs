@@ -563,6 +563,10 @@ impl Platform for MacPlatform {
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             app.activateIgnoringOtherApps_(ignoring_other_apps.to_objc());
@@ -570,6 +574,10 @@ impl Platform for MacPlatform {
     }
 
     fn hide(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, hide: nil];
@@ -577,6 +585,10 @@ impl Platform for MacPlatform {
     }
 
     fn hide_other_apps(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, hideOtherApplications: nil];
@@ -584,6 +596,10 @@ impl Platform for MacPlatform {
     }
 
     fn unhide_other_apps(&self) {
+        // Firdock patch: a test run never shows up on the user's screen, nor changes what's on it.
+        if cfg!(feature = "drive") {
+            return;
+        }
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, unhideAllApplications: nil];
