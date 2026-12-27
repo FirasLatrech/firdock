@@ -44,7 +44,7 @@ check "stdin" "piped" sh -c "echo piped | $D run -m $first cat"
 check "stderr separated" "out=only-out err=only-err" sh -c "o=\$($D run -m $first sh -c 'echo only-out; echo only-err >&2' 2>'$T/err'); echo out=\$o err=\$(cat '$T/err')"
 check "-w sets directory" "/tmp" "$D" run -m "$first" -w /tmp pwd
 check "-u selects user" "root" "$D" run -m "$first" -u root whoami
-check "missing machine" "not running" "$D" run -m nope true
+check "missing machine" "not found" "$D" run -m nope true
 check "large output intact" "2000000" sh -c "$D run -m $first sh -c 'head -c 2000000 /dev/zero' | wc -c"
 check "real terminal" "tty=/dev/pts" python3 scripts/typed.py 40x120 1 'echo tty=$(tty) size=$(stty size)' 'exit' -- "$D" shell "$first"
 
@@ -73,7 +73,7 @@ check "nothing stays once ssh is gone" "0 servers, 0 proxies" sh -c "sleep 1; ec
 
 echo "== ports and domains"
 "$D" run -m "$first" sh -c 'mkdir -p /tmp/www; echo machine-page > /tmp/www/index.html; nohup python3 -m http.server 18100 --bind 127.0.0.1 -d /tmp/www >/dev/null 2>&1 &' 
-sleep 4
+for i in $(seq 100); do curl -s -m 1 -o /dev/null http://127.0.0.1:18100/ && break; sleep 0.1; done
 check "loopback server reaches Mac localhost" "machine-page" curl -sS -m 5 http://127.0.0.1:18100/
 # Both address families, repeatedly: a forward that comes and goes must fail this.
 check "machine forward stays up on IPv4 and IPv6" "stable=16" sh -c 'n=0; for i in 1 2 3 4 5 6 7 8; do curl -s -m 2 -o /dev/null http://127.0.0.1:18100/ && n=$((n+1)); curl -s -g -m 2 -o /dev/null "http://[::1]:18100/" && n=$((n+1)); sleep 1; done; echo stable=$n'
