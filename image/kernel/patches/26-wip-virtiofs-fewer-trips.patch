@@ -56,6 +56,299 @@ index 22ad953..e2ef4ee 100644
  fuse-$(CONFIG_FUSE_DAX) += dax.o
  fuse-$(CONFIG_FUSE_PASSTHROUGH) += passthrough.o backing.o
  fuse-$(CONFIG_SYSCTL) += sysctl.o
+diff --git a/fs/fuse/ahead.c b/fs/fuse/ahead.c
+new file mode 100644
+index 0000000..389d7bd
+--- /dev/null
++++ b/fs/fuse/ahead.c
+@@ -0,0 +1,287 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Reads small files from the Mac before a program asks for their contents.
++ *
++ * The first time, that takes two trips one after the other: to open the file and
++ * to read it. But the contents can be asked for as soon as the file is open. And
++ * who reads a few files of a directory mostly reads more of them, as compilers,
++ * bundlers, grep and tar do. So the next ones are read along, more of them the
++ * longer it goes on. The Mac's file server works on several at once.
++ *
++ * Only files that a container has looked up already are read, and only while the
++ * Mac would say if they changed (fuse_attr_leased). Whoever opens one of them
++ * then finds it cached (fuse_open_later).
++ */
++#include "fuse_i.h"
++
++#include <linux/pagemap.h>
++
++#define FUSE_AHEAD_SIZE		(64 * 1024)
++#define FUSE_AHEAD_FILES	32
++
++struct fuse_ahead {
++	struct fuse_args args;
++	struct fuse_open_in in;
++	struct fuse_open_out out;
++	struct fuse_file *ff;
++	struct fuse_io_args *ia;
++	struct inode *inode;
++};
++
++static bool trip_ahead = true, trip_openread = true;
++module_param(trip_ahead, bool, 0644);
++module_param(trip_openread, bool, 0644);
++
++static void fuse_ahead_done(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	clear_bit_unlock(FUSE_I_AHEAD, &fi->state);
++	smp_mb__after_atomic();
++	wake_up_bit(&fi->state, FUSE_I_AHEAD);
++	iput(inode);
++}
++
++static void fuse_ahead_fail(struct fuse_ahead *a)
++{
++	struct fuse_args_pages *ap = &a->ia->ap;
++	unsigned int i;
++
++	/* Whoever waits for them asks the Mac, and gets to know what's wrong. */
++	for (i = 0; i < ap->num_folios; i++) {
++		folio_end_read(ap->folios[i], false);
++		folio_put(ap->folios[i]);
++	}
++	fuse_io_free(a->ia);
++	fuse_file_free(a->ff);
++}
++
++static void fuse_ahead_read_end(struct fuse_args *args, int err)
++{
++	struct fuse_io_args *ia = container_of(args, typeof(*ia), ap.args);
++	struct inode *inode = ia->ap.folios[0]->mapping->host;
++
++	/* Its file holds the inode until it's released on the Mac. */
++	ihold(inode);
++	fuse_readpages_end(args, err);
++	fuse_ahead_done(inode);
++}
++
++static void fuse_ahead_open_end(struct fuse_args *args, int err)
++{
++	struct fuse_ahead *a = container_of(args, typeof(*a), args);
++	struct inode *inode = a->inode;
++	struct fuse_mount *fm = a->ff->fm;
++	struct fuse_file *ff = a->ff;
++	struct fuse_io_args *ia = a->ia;
++
++	if (err) {
++		fuse_ahead_fail(a);
++		kfree(a);
++		fuse_ahead_done(inode);
++		return;
++	}
++	ff->fh = a->out.fh;
++	ff->nodeid = get_node_id(inode);
++	ff->open_flags = a->out.open_flags | FOPEN_KEEP_CACHE;
++	kfree(a);
++	/* Released once it's read. */
++	fuse_prepare_release(get_fuse_inode(inode), ff, O_RDONLY, FUSE_RELEASE,
++			     false);
++	ia->ff = ff;
++	ia->read.in.fh = ff->fh;
++	ia->read.attr_ver = fuse_get_attr_version(fm->fc);
++	ia->ap.args.nodeid = ff->nodeid;
++	ia->ap.args.end = fuse_ahead_read_end;
++	err = fuse_simple_background(fm, &ia->ap.args, GFP_NOFS);
++	if (err)
++		fuse_ahead_read_end(&ia->ap.args, err);
++	iput(inode);
++}
++
++/* Reads a file of which nothing is cached. Takes over the reference to it. */
++static void fuse_ahead_start(struct inode *inode)
++{
++	struct address_space *mapping = inode->i_mapping;
++	struct fuse_mount *fm = get_fuse_mount(inode);
++	gfp_t gfp = readahead_gfp_mask(mapping);
++	loff_t size = i_size_read(inode);
++	unsigned int i, n = DIV_ROUND_UP(size, PAGE_SIZE);
++	struct fuse_args_pages *ap;
++	struct fuse_ahead *a;
++
++	if (test_and_set_bit(FUSE_I_AHEAD, &get_fuse_inode(inode)->state)) {
++		iput(inode);
++		return;
++	}
++	a = kzalloc(sizeof(*a), GFP_KERNEL);
++	if (!a)
++		goto done;
++	a->inode = inode;
++	a->ff = fuse_file_alloc(fm, true);
++	a->ia = fuse_io_alloc(NULL, n);
++	if (!a->ff || !a->ia)
++		goto free;
++	ap = &a->ia->ap;
++	for (i = 0; i < n; i++) {
++		struct folio *folio = filemap_alloc_folio(gfp, 0);
++
++		if (!folio)
++			break;
++		if (filemap_add_folio(mapping, folio, i, gfp)) {
++			folio_put(folio);
++			break;
++		}
++		ap->folios[i] = folio;
++		ap->descs[i].length = PAGE_SIZE;
++		ap->num_folios++;
++	}
++	if (!ap->num_folios)
++		goto free;
++
++	ap->args.opcode = FUSE_READ;
++	ap->args.in_numargs = 1;
++	ap->args.in_args[0].size = sizeof(a->ia->read.in);
++	ap->args.in_args[0].value = &a->ia->read.in;
++	ap->args.out_argvar = true;
++	ap->args.out_numargs = 1;
++	ap->args.out_args[0].size = ap->num_folios * PAGE_SIZE;
++	ap->args.out_pages = true;
++	ap->args.page_zeroing = true;
++	ap->args.page_replace = true;
++	/* Sent from where the file was opened, which mustn't wait. */
++	ap->args.force = true;
++	ap->args.nocreds = true;
++	a->ia->read.in.size = ap->num_folios * PAGE_SIZE;
++
++	a->args.opcode = FUSE_OPEN;
++	a->args.nodeid = get_node_id(inode);
++	a->args.in_numargs = 1;
++	a->args.in_args[0].size = sizeof(a->in);
++	a->args.in_args[0].value = &a->in;
++	a->args.out_numargs = 1;
++	a->args.out_args[0].size = sizeof(a->out);
++	a->args.out_args[0].value = &a->out;
++	a->args.force = true;
++	a->args.nocreds = true;
++	a->args.end = fuse_ahead_open_end;
++	if (!fuse_simple_background(fm, &a->args, GFP_KERNEL))
++		return;
++	fuse_ahead_fail(a);
++	kfree(a);
++	goto done;
++free:
++	if (a->ia)
++		fuse_io_free(a->ia);
++	if (a->ff)
++		fuse_file_free(a->ff);
++	kfree(a);
++done:
++	fuse_ahead_done(inode);
++}
++
++/* Worth reading along, and good to use once it's read. */
++static bool fuse_ahead_wanted(struct fuse_conn *fc, struct dentry *entry)
++{
++	struct inode *inode;
++	struct fuse_inode *fi;
++
++	if (!d_is_reg(entry) || d_unhashed(entry))
++		return false;
++	inode = d_inode(entry);
++	fi = get_fuse_inode(inode);
++	return !inode->i_mapping->nrpages && i_size_read(inode) > 0 &&
++	       i_size_read(inode) <= FUSE_AHEAD_SIZE &&
++	       !(READ_ONCE(fi->state) & (BIT(FUSE_I_AHEAD) | BIT(FUSE_I_BAD) |
++					 BIT(FUSE_I_DATA_OLD))) &&
++	       !(READ_ONCE(fi->inval_mask) &
++		 (STATX_MODE | STATX_SIZE | STATX_MTIME | STATX_CTIME)) &&
++	       (inode->i_mode & S_IRUSR) && fuse_attr_leased(fc, fi);
++}
++
++/* The next files of the directory, in the order in which they were looked up or
++ * listed: the newest child comes first. */
++static int fuse_ahead_next(struct dentry *entry, struct inode **next, int max)
++{
++	struct fuse_conn *fc = get_fuse_conn_super(entry->d_sb);
++	struct dentry *dir = dget_parent(entry);
++	struct hlist_node **pprev;
++	int i, n = 0;
++
++	spin_lock(&dir->d_lock);
++	if (entry->d_parent != dir || hlist_unhashed(&entry->d_sib))
++		goto out;
++	pprev = entry->d_sib.pprev;
++	for (i = 0; i < max && pprev != &dir->d_children.first; i++) {
++		struct dentry *d = container_of(pprev, struct dentry, d_sib.next);
++
++		if (fuse_ahead_wanted(fc, d)) {
++			spin_lock_nested(&d->d_lock, DENTRY_D_LOCK_NESTED);
++			if (d_is_positive(d))
++				next[n++] = igrab(d_inode(d));
++			spin_unlock(&d->d_lock);
++			if (n && !next[n - 1])
++				n--;
++		}
++		pprev = d->d_sib.pprev;
++	}
++out:
++	spin_unlock(&dir->d_lock);
++	dput(dir);
++	return n;
++}
++
++/* How many files to be ahead by, now that one more was opened. */
++static int fuse_ahead_window(struct inode *dir)
++{
++	struct fuse_inode *fi = get_fuse_inode(dir);
++	int n;
++
++	spin_lock(&fi->rdc.lock);
++	if (time_after(jiffies, fi->rdc.opened + HZ))
++		fi->rdc.opens = 0;
++	fi->rdc.opened = jiffies;
++	n = fi->rdc.opens++;
++	spin_unlock(&fi->rdc.lock);
++	return min(2 * n, FUSE_AHEAD_FILES);
++}
++
++/* A program opened this file to read it. `cached`: it was there already. */
++void fuse_ahead_opened(struct file *file, bool cached)
++{
++	struct dentry *entry = file_dentry(file);
++	struct inode *next[FUSE_AHEAD_FILES], *inode = file_inode(file);
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	loff_t size = i_size_read(inode);
++	int i, n;
++
++	if (!fc->caller_owner || !S_ISREG(inode->i_mode) || size <= 0 ||
++	    size > FUSE_AHEAD_SIZE || (file->f_flags & O_DIRECT) ||
++	    (file->f_flags & O_ACCMODE) != O_RDONLY)
++		return;
++	if (!cached && trip_openread)
++		page_cache_sync_readahead(inode->i_mapping, &file->f_ra, file, 0,
++					  DIV_ROUND_UP(size, PAGE_SIZE));
++	/* Files that were cached all along say nothing about what comes next. */
++	if (!trip_ahead ||
++	    (cached && !test_and_clear_bit(FUSE_I_AHEAD_USED,
++					   &get_fuse_inode(inode)->state)))
++		return;
++	n = fuse_ahead_window(d_inode(entry->d_parent));
++	if (!n || fc->num_background >= fc->congestion_threshold)
++		return;
++	n = fuse_ahead_next(entry, next, n);
++	for (i = 0; i < n; i++) {
++		set_bit(FUSE_I_AHEAD_USED, &get_fuse_inode(next[i])->state);
++		fuse_ahead_start(next[i]);
++	}
++}
++
++/* If the file is being read already, that's faster than doing it again. */
++void fuse_ahead_wait(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	if (test_bit(FUSE_I_AHEAD, &fi->state))
++		wait_on_bit(&fi->state, FUSE_I_AHEAD, TASK_KILLABLE);
++}
 diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
 index edeecb1..25c63e5 100644
 --- a/fs/fuse/dev.c
