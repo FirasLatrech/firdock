@@ -1,0 +1,725 @@
+Origin: Firdock. GPL-2.0-only.
+
+Work in progress: fewer and shorter trips to the Mac for its files.
+
+diff --git a/drivers/virtio/virtio_ring.c b/drivers/virtio/virtio_ring.c
+index 63cf2a8..1ced158 100644
+--- a/drivers/virtio/virtio_ring.c
++++ b/drivers/virtio/virtio_ring.c
+@@ -2713,6 +2713,36 @@ static inline bool more_used(const struct vring_virtqueue *vq)
+  * Calls the callback function of @_vq to process the virtqueue
+  * notification.
+  */
++/**
++ * virtqueue_wait_used - wait a moment for the device to use a buffer
++ * @_vq: the struct virtqueue we're talking about.
++ *
++ * Returns whether there is one for virtqueue_get_buf(). Needs no lock: at worst
++ * the answer is about a buffer that somebody else has fetched meanwhile.
++ */
++bool virtqueue_wait_used(struct virtqueue *_vq, bool wfe)
++{
++	struct vring_virtqueue *vq = to_vvq(_vq);
++
++	if (more_used(vq))
++		return true;
++#ifdef CONFIG_ARM64
++	if (wfe && vq->packed_ring) {
++		__le16 *flags = &vq->packed.vring.desc[packed_last_used(READ_ONCE(vq->last_used_idx))].flags;
++		__le16 was = READ_ONCE(*flags);
++
++		if (more_used(vq))
++			return true;
++		/* Sleeps until the cache line is written, or a timer event. */
++		__cmpwait_relaxed(flags, was);
++		return more_used(vq);
++	}
++#endif
++	cpu_relax();
++	return more_used(vq);
++}
++EXPORT_SYMBOL_GPL(virtqueue_wait_used);
++
+ irqreturn_t vring_interrupt(int irq, void *_vq)
+ {
+ 	struct vring_virtqueue *vq = to_vvq(_vq);
+diff --git a/fs/fuse/Makefile b/fs/fuse/Makefile
+index 22ad953..2be4b51 100644
+--- a/fs/fuse/Makefile
++++ b/fs/fuse/Makefile
+@@ -12,7 +12,7 @@ obj-$(CONFIG_VIRTIO_FS) += virtiofs.o
+ 
+ fuse-y := trace.o	# put trace.o first so we see ftrace errors sooner
+ fuse-y += dev.o dir.o file.o inode.o control.o xattr.o acl.o readdir.o ioctl.o
+-fuse-y += iomode.o
++fuse-y += iomode.o names.o
+ fuse-$(CONFIG_FUSE_DAX) += dax.o
+ fuse-$(CONFIG_FUSE_PASSTHROUGH) += passthrough.o backing.o
+ fuse-$(CONFIG_SYSCTL) += sysctl.o
+diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
+index edeecb1..25c63e5 100644
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -560,6 +560,9 @@ static void request_wait_answer(struct fuse_req *req)
+ 	struct fuse_iqueue *fiq = &fc->iq;
+ 	int err;
+ 
++	if (fiq->ops->poll)
++		fiq->ops->poll(fiq, req);
++
+ 	if (!fc->no_interrupt) {
+ 		/* Any signal may interrupt this */
+ 		err = wait_event_interruptible(req->waitq,
+diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
+index 0bb29ef..74b8527 100644
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -122,6 +122,18 @@ static bool fuse_entry_time_valid(struct fuse_conn *fc, struct dentry *entry)
+ 	return !time_before64(time, get_jiffies_64());
+ }
+ 
++/* Whether the Mac would have said if another file, or none, had that name now. */
++static bool fuse_entry_leased(struct fuse_conn *fc, struct dentry *entry)
++{
++	return (fuse_dentry_time(entry) & FUSE_DENTRY_LEASED) &&
++	       fuse_fsevents_lease_active(fc);
++}
++
++static bool trip_rename = true, trip_names = true, trip_excl = true;
++module_param(trip_rename, bool, 0644);
++module_param(trip_names, bool, 0644);
++module_param(trip_excl, bool, 0644);
++
+ /* Trust a name, or that there is no such file, for as long as the Mac would say
+  * if that changed. d_time is the epoch the Mac was asked in: if there was news
+  * since, the answer can be older than that. */
+@@ -143,6 +155,12 @@ static bool fuse_lease_entry(struct dentry *entry)
+ 	return true;
+ }
+ 
++/* The same for a name of which that's known already. */
++void fuse_lease_entry_until(struct dentry *entry, u64 until)
++{
++	fuse_dentry_settime(entry, FUSE_DENTRY_LEASED | until);
++}
++
+ /*
+  * Set dentry and possibly attribute timeouts from the lookup/mk*
+  * replies
+@@ -292,7 +310,8 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		goto invalid;
+ 	else if (READ_ONCE(entry->d_time) < since ||
+ 		 !fuse_entry_time_valid(fc, entry) ||
+-		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET)) ||
++		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL)) ||
++		 ((flags & LOOKUP_RENAME_TARGET) && !(trip_rename && fuse_entry_leased(fc, entry))) ||
+ 		 (fc->caller_owner && (flags & LOOKUP_CREATE))) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+@@ -521,6 +540,9 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 		return ERR_PTR(-EIO);
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
++	if (fc->caller_owner && trip_names && !(flags & LOOKUP_REVAL) &&
++	    fuse_names_lack(dir, entry))
++		return NULL;
+ 	epoch = atomic_read(&fc->epoch);
+ 
+ 	locked = fuse_lock_inode(dir);
+@@ -795,6 +817,8 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 
+ 	err = fuse_simple_idmap_request(idmap, fm, &args);
+ 	free_ext_value(&args);
++	if (opcode == FUSE_CREATE)
++		fuse_names_add(dir, &entry->d_name);
+ 	if (err)
+ 		goto out_free_ff;
+ 
+@@ -819,7 +843,10 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	}
+ 	kfree(forget);
+ 	entry->d_time = epoch;
+-	d_instantiate(entry, inode);
++	if (d_in_lookup(entry))
++		d_add(entry, inode);
++	else
++		d_instantiate(entry, inode);
+ 	fuse_change_entry_timeout(entry, &outentry);
+ 	fuse_dir_changed(dir);
+ 	err = generic_file_open(inode, file);
+@@ -869,7 +896,9 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+ 	if (fuse_is_bad(dir))
+ 		return -EIO;
+ 
+-	if (d_in_lookup(entry)) {
++	/* With O_EXCL, creating the file also says if there is one already. */
++	if (d_in_lookup(entry) &&
++	    !(fc->caller_owner && trip_excl && (flags & O_CREAT) && (flags & O_EXCL))) {
+ 		struct dentry *res = fuse_lookup(dir, entry, 0);
+ 		if (res || d_really_is_positive(entry))
+ 			return finish_no_open(file, res);
+@@ -935,6 +964,7 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+ 
+ 	err = fuse_simple_idmap_request(idmap, fm, args);
+ 	free_ext_value(args);
++	fuse_names_add(dir, &entry->d_name);
+ 	if (err)
+ 		goto out_put_forget_req;
+ 
+@@ -951,6 +981,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+ 		fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
+ 		return ERR_PTR(-ENOMEM);
+ 	}
++	if (args->opcode == FUSE_MKDIR)
++		fuse_names_none(inode, epoch);
+ 	entry->d_time = epoch;
+ 	kfree(forget);
+ 
+@@ -1194,6 +1226,7 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
+ 	args.in_args[2].size = newent->d_name.len + 1;
+ 	args.in_args[2].value = newent->d_name.name;
+ 	err = fuse_simple_idmap_request(idmap, fm, &args);
++	fuse_names_add(newdir, &newent->d_name);
+ 	if (!err) {
+ 		/* ctime changes */
+ 		fuse_update_ctime(d_inode(oldent));
+@@ -2645,6 +2678,7 @@ void fuse_init_dir(struct inode *inode)
+ 	fi->rdc.pos = 0;
+ 	fi->rdc.version = 0;
+ 	fi->rdc.snap = NULL;
++	fi->rdc.names = NULL;
+ }
+ 
+ static int fuse_symlink_read_folio(struct file *null, struct folio *folio)
+diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+index 4afc621..8e8c123 100644
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -111,6 +111,7 @@ struct fuse_backing {
+ };
+ 
+ struct fuse_dir_snap;
++struct fuse_names;
+ 
+ /** FUSE inode */
+ struct fuse_inode {
+@@ -209,6 +210,9 @@ struct fuse_inode {
+ 			 */
+ 			struct fuse_dir_snap *snap;
+ 
++			/* Which names there can be, if that's known */
++			struct fuse_names *names;
++
+ 			/* protects above fields */
+ 			spinlock_t lock;
+ 		} rdc;
+@@ -452,6 +456,8 @@ struct fuse_req {
+ #if IS_ENABLED(CONFIG_VIRTIO_FS)
+ 	/** virtio-fs's physically contiguous buffer for in and out args */
+ 	void *argbuf;
++	/** When (in ns) it was handed to the device */
++	u64 sent;
+ #endif
+ 
+ 	/** fuse_mount this request belongs to */
+@@ -495,6 +501,12 @@ struct fuse_iqueue_ops {
+ 	 * Clean up when fuse_iqueue is destroyed
+ 	 */
+ 	void (*release)(struct fuse_iqueue *fiq);
++
++	/**
++	 * Look for the answer to a request, for a moment. Whoever sent it then
++	 * waits for it if it hasn't come.
++	 */
++	void (*poll)(struct fuse_iqueue *fiq, struct fuse_req *req);
+ };
+ 
+ /** /dev/fuse input queue operations */
+@@ -1671,6 +1683,16 @@ void fuse_dir_snap_put(struct fuse_dir_snap *snap);
+ void fuse_invalidate_dir_cache(struct inode *inode);
+ bool fuse_dir_snap_leased(struct inode *inode);
+ 
++/* names.c */
++void fuse_names_add(struct inode *dir, const struct qstr *name);
++void fuse_names_none(struct inode *dir, int epoch);
++struct fuse_names *fuse_names_begin(struct inode *dir, size_t count, int epoch);
++void fuse_names_collect(struct fuse_names *n, const char *name, unsigned int len);
++void fuse_names_end(struct inode *dir, struct fuse_names *n);
++bool fuse_names_lack(struct inode *dir, struct dentry *entry);
++void fuse_names_free(struct inode *dir);
++void fuse_lease_entry_until(struct dentry *entry, u64 until);
++
+ /**
+  * Return the number of bytes in an arguments list
+  */
+diff --git a/fs/fuse/inode.c b/fs/fuse/inode.c
+index 959e957..4b50a8c 100644
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -222,8 +222,10 @@ static void fuse_evict_inode(struct inode *inode)
+ 
+ 	truncate_inode_pages_final(&inode->i_data);
+ 	clear_inode(inode);
+-	if (S_ISDIR(inode->i_mode))
++	if (S_ISDIR(inode->i_mode)) {
+ 		fuse_invalidate_dir_cache(inode);
++		fuse_names_free(inode);
++	}
+ 	/*
+ 	 * Must be done unconditionally: the DAX ranges owned by this inode
+ 	 * are freed nowhere else, so skipping this on an inactive
+@@ -1427,6 +1429,7 @@ static void process_init_reply(struct fuse_args *args, int error)
+ 
+ 			if (flags & FUSE_INIT_EXT)
+ 				flags |= (u64) arg->flags2 << 32;
++			pr_info("INIT minor %u flags %llx max_write %u max_pages %u readahead %u background %u congestion %u gran %u\n", arg->minor, flags, arg->max_write, arg->max_pages, arg->max_readahead, arg->max_background, arg->congestion_threshold, arg->time_gran);
+ 
+ 			ra_pages = arg->max_readahead / PAGE_SIZE;
+ 			if (flags & FUSE_ASYNC_READ)
+diff --git a/fs/fuse/names.c b/fs/fuse/names.c
+new file mode 100644
+index 0000000..43c5b2e
+--- /dev/null
++++ b/fs/fuse/names.c
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Which names a directory on the Mac can have.
++ *
++ * Linux looks for a file before it creates it, and programs look for many files
++ * that don't exist: a question to the Mac each time. Once all names in a
++ * directory are known, because it was listed or made here, there is no need to
++ * ask for one that isn't among them.
++ *
++ * Two bits are kept per name, chosen by its hash. A name with one of its bits
++ * not set isn't there. For any other the Mac is asked, so nothing ever has to be
++ * taken out: not when a file is deleted, and for a name that the Mac reports a
++ * change about, setting its bits is enough. The Mac's file systems ignore case
++ * and how accents are composed, and so does the hash.
++ *
++ * It is relied on as long as a leased name is (fuse_lease_entry).
++ */
++#include "fuse_i.h"
++
++#include <linux/ctype.h>
++#include <linux/unicode.h>
++
++#define FUSE_NAMES_BITS_EACH	16
++#define FUSE_NAMES_BITS_MIN	256
++#define FUSE_NAMES_BITS_MAX	(1U << 20)
++
++struct fuse_names {
++	/* When they were known, and until when that's good */
++	int epoch;
++	u64 until;
++	/* They no longer fit, or one can't be read */
++	bool useless;
++	u32 count;
++	u32 mask;
++	unsigned long bits[];
++};
++
++static struct unicode_map *fuse_unicode;
++
++/* The hash of a name as the Mac compares it. */
++static bool fuse_name_hash(const char *name, unsigned int len, u32 *hash)
++{
++	struct qstr str = QSTR_INIT(name, len);
++	unsigned long h = init_name_hash(0);
++	unsigned int i;
++
++	for (i = 0; i < len && !(name[i] & 0x80); i++)
++		h = partial_name_hash(tolower(name[i]), h);
++	if (i == len) {
++		*hash = end_name_hash(h);
++		return true;
++	}
++	if (IS_ERR_OR_NULL(fuse_unicode) ||
++	    utf8_casefold_hash(fuse_unicode, 0, &str))
++		return false;
++	*hash = str.hash;
++	return true;
++}
++
++static u32 fuse_names_other(u32 hash)
++{
++	return ror32(hash, 16) * GOLDEN_RATIO_32;
++}
++
++static struct fuse_names *fuse_names_alloc(size_t count, int epoch)
++{
++	u32 bits = roundup_pow_of_two(clamp_t(size_t, count * FUSE_NAMES_BITS_EACH,
++					      FUSE_NAMES_BITS_MIN,
++					      FUSE_NAMES_BITS_MAX));
++	struct fuse_names *n;
++
++	if (count * FUSE_NAMES_BITS_EACH > FUSE_NAMES_BITS_MAX)
++		return NULL;
++	n = kvzalloc(struct_size(n, bits, BITS_TO_LONGS(bits)),
++		     GFP_KERNEL_ACCOUNT);
++	if (n) {
++		n->epoch = epoch;
++		n->until = get_jiffies_64() + HZ * FUSE_LEASED_SECS;
++		n->mask = bits - 1;
++	}
++	return n;
++}
++
++static void fuse_names_set(struct fuse_names *n, const char *name,
++			   unsigned int len)
++{
++	u32 hash;
++
++	if (n->useless || !fuse_name_hash(name, len, &hash)) {
++		n->useless = true;
++		return;
++	}
++	if (!__test_and_set_bit(hash & n->mask, n->bits) |
++	    !__test_and_set_bit(fuse_names_other(hash) & n->mask, n->bits))
++		n->count++;
++}
++
++/* Twice the bits. Each name's place is its hash modulo their number, so it's
++ * either where it was or as far into the second half. */
++static struct fuse_names *fuse_names_grown(const struct fuse_names *n)
++{
++	struct fuse_names *g;
++	size_t longs = BITS_TO_LONGS(n->mask + 1);
++
++	if (n->mask + 1 >= FUSE_NAMES_BITS_MAX)
++		return NULL;
++	g = kvmalloc(struct_size(g, bits, 2 * longs), GFP_ATOMIC | __GFP_NOWARN);
++	if (g) {
++		*g = *n;
++		g->mask = 2 * n->mask + 1;
++		memcpy(g->bits, n->bits, longs * sizeof(long));
++		memcpy(g->bits + longs, n->bits, longs * sizeof(long));
++	}
++	return g;
++}
++
++/* `name` may be in `dir` now. */
++void fuse_names_add(struct inode *dir, const struct qstr *name)
++{
++	struct fuse_inode *fi = get_fuse_inode(dir);
++	struct fuse_names *n, *old = NULL;
++
++	spin_lock(&fi->rdc.lock);
++	n = fi->rdc.names;
++	if (n && n->count * FUSE_NAMES_BITS_EACH / 2 > n->mask) {
++		old = n;
++		n = fuse_names_grown(old);
++		fi->rdc.names = n;
++	}
++	if (n)
++		fuse_names_set(n, name->name, name->len);
++	spin_unlock(&fi->rdc.lock);
++	kvfree(old);
++}
++
++/* From here on `n` says what's in `dir`, unless the Mac had news since. The
++ * caller has the directory locked, so nobody creates anything here meanwhile. */
++static void fuse_names_install(struct inode *dir, struct fuse_names *n)
++{
++	struct fuse_conn *fc = get_fuse_conn(dir);
++	struct fuse_inode *fi = get_fuse_inode(dir);
++
++	if (!n)
++		return;
++	spin_lock(&fi->rdc.lock);
++	/* The Mac's news change the epoch first, and add their names then. */
++	if (!n->useless && n->epoch == atomic_read(&fc->epoch) &&
++	    fuse_fsevents_lease_grant(fc))
++		swap(fi->rdc.names, n);
++	spin_unlock(&fi->rdc.lock);
++	kvfree(n);
++}
++
++/* `dir` was made in this epoch or later, and is empty. */
++void fuse_names_none(struct inode *dir, int epoch)
++{
++	if (fuse_fsevents_lease_grant(get_fuse_conn(dir)))
++		fuse_names_install(dir, fuse_names_alloc(0, epoch));
++}
++
++/* To collect all names in a directory, asked for in this epoch or later. */
++struct fuse_names *fuse_names_begin(struct inode *dir, size_t count, int epoch)
++{
++	if (!fuse_fsevents_lease_grant(get_fuse_conn(dir)))
++		return NULL;
++	return fuse_names_alloc(count, epoch);
++}
++
++void fuse_names_collect(struct fuse_names *n, const char *name, unsigned int len)
++{
++	fuse_names_set(n, name, len);
++}
++
++void fuse_names_end(struct inode *dir, struct fuse_names *n)
++{
++	fuse_names_install(dir, n);
++}
++
++/* Whether the Mac would say that there is no `name` in `dir`. If so, `entry`
++ * says it from now on, for as long as that's good. */
++bool fuse_names_lack(struct inode *dir, struct dentry *entry)
++{
++	struct fuse_conn *fc = get_fuse_conn(dir);
++	struct fuse_inode *fi = get_fuse_inode(dir);
++	const struct qstr *name = &entry->d_name;
++	struct fuse_names *n;
++	bool lack = false;
++	int epoch = 0;
++	u64 until = 0;
++	u32 hash;
++
++	if (!READ_ONCE(fi->rdc.names) || !fuse_fsevents_lease_active(fc) ||
++	    !fuse_in_container() || !fuse_name_hash(name->name, name->len, &hash))
++		return false;
++	spin_lock(&fi->rdc.lock);
++	n = fi->rdc.names;
++	if (n && !n->useless && n->epoch >= fuse_good_since(fc) &&
++	    time_before64(get_jiffies_64(), n->until)) {
++		lack = !test_bit(hash & n->mask, n->bits) ||
++		       !test_bit(fuse_names_other(hash) & n->mask, n->bits);
++		epoch = n->epoch;
++		until = n->until;
++	}
++	spin_unlock(&fi->rdc.lock);
++	if (!lack)
++		return false;
++
++	entry->d_time = epoch;
++	fuse_lease_entry_until(entry, until);
++	d_splice_alias(NULL, entry);
++	/* The Mac may have reported a file of that name just now, too late for
++	 * the check above and too early to find the dentry. */
++	smp_mb();
++	spin_lock(&fi->rdc.lock);
++	n = fi->rdc.names;
++	if (!n || (test_bit(hash & n->mask, n->bits) &&
++		   test_bit(fuse_names_other(hash) & n->mask, n->bits)))
++		fuse_invalidate_entry_cache(entry);
++	spin_unlock(&fi->rdc.lock);
++	return true;
++}
++
++/* With the directory's inode gone. */
++void fuse_names_free(struct inode *dir)
++{
++	kvfree(get_fuse_inode(dir)->rdc.names);
++}
++
++static int __init fuse_names_init(void)
++{
++	fuse_unicode = utf8_load(UTF8_LATEST);
++	return 0;
++}
++fs_initcall(fuse_names_init);
+diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+index 346ec52..9296880 100644
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -13,13 +13,17 @@
+ #include <linux/pagemap.h>
+ #include <linux/highmem.h>
+ #include <linux/vmalloc.h>
++#include <linux/moduleparam.h>
++
++static bool trip_plus = true;
++module_param(trip_plus, bool, 0644);
+ 
+ static bool fuse_use_readdirplus(struct inode *dir, struct dir_context *ctx)
+ {
+ 	struct fuse_conn *fc = get_fuse_conn(dir);
+ 	struct fuse_inode *fi = get_fuse_inode(dir);
+ 
+-	if (!fc->do_readdirplus)
++	if (!fc->do_readdirplus || (fc->caller_owner && !trip_plus))
+ 		return false;
+ 	if (!fc->readdirplus_auto)
+ 		return true;
+@@ -935,8 +939,10 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 	struct fuse_dir_snap *s, *old = NULL;
+ 	struct timespec64 mtime, cur;
++	struct fuse_names *names;
+ 	u64 iversion;
+-	int err;
++	int err, epoch;
++	size_t i;
+ 
+ 	/* As the directory cache did: a mtime that is not stale. */
+ 	if (fc->auto_inval_data) {
+@@ -957,9 +963,17 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
+ 	spin_unlock(&fi->rdc.lock);
+ 
+ 	/* The stamp is what the directory was like before it was read. */
++	epoch = atomic_read(&fc->epoch);
+ 	s = fuse_dir_snap_take(file);
+ 	if (IS_ERR(s))
+ 		return s;
++	names = fuse_names_begin(inode, s->nents, epoch);
++	if (names) {
++		for (i = 0; i < s->nents; i++)
++			fuse_names_collect(names, s->names + s->ents[i].name_off,
++					   s->ents[i].namelen);
++		fuse_names_end(inode, names);
++	}
+ 	s->iversion = iversion;
+ 	s->mtime = mtime;
+ 
+diff --git a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
+index 8c168b1..0b03389 100644
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -19,6 +19,7 @@
+ #include <linux/highmem.h>
+ #include <linux/cleanup.h>
+ #include <linux/uio.h>
++#include <linux/sched/clock.h>
+ #include "fuse_i.h"
+ #include "fuse_dev_i.h"
+ 
+@@ -54,6 +55,7 @@ struct virtio_fs_vq {
+ 	struct work_struct dispatch_work;
+ 	struct fuse_dev *fud;
+ 	bool connected;
++	unsigned long polled;
+ 	long in_flight;
+ 	struct completion in_flight_zero; /* No inflight requests */
+ 	struct kobject *kobj;
+@@ -73,6 +75,10 @@ struct virtio_fs {
+ 
+ 	unsigned int *mq_map; /* index = cpu id, value = request vq id */
+ 
++	/* How many ns an answer takes lately, by opcode */
++#define FUSE_TOOK 64
++	u32 took[FUSE_TOOK];
++
+ 	/* DAX memory window where file contents are mapped */
+ 	void *window_kaddr;
+ 	phys_addr_t window_phys_addr;
+@@ -863,16 +869,16 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
+ 	kfree(w);
+ }
+ 
+-static void virtio_fs_requests_done_work(struct work_struct *work)
++static void virtio_fs_requests_done(struct virtio_fs_vq *fsvq, bool listen)
+ {
+-	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+-						 done_work);
+ 	struct fuse_pqueue *fpq = &fsvq->fud->pq;
+ 	struct virtqueue *vq = fsvq->vq;
+ 	struct fuse_req *req;
+ 	struct fuse_req *next;
+ 	unsigned int len;
+ 	LIST_HEAD(reqs);
++	u64 now = local_clock();
++	u32 *took;
+ 
+ 	/* Collect completed requests off the virtqueue */
+ 	spin_lock(&fsvq->lock);
+@@ -887,8 +893,11 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+ 			spin_lock(&fpq->lock);
+ 			list_move_tail(&req->list, &reqs);
+ 			spin_unlock(&fpq->lock);
++			took = &((struct virtio_fs *)vq->vdev->priv)->took[req->in.h.opcode % FUSE_TOOK];
++			WRITE_ONCE(*took, *took - *took / 8 +
++				   (u32)min(now - req->sent, (u64)NSEC_PER_SEC) / 8);
+ 		}
+-	} while (!virtqueue_enable_cb(vq));
++	} while (listen && !test_bit(0, &fsvq->polled) && !virtqueue_enable_cb(vq));
+ 	spin_unlock(&fsvq->lock);
+ 
+ 	/* End requests */
+@@ -916,6 +925,11 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
+ 	spin_unlock(&fsvq->lock);
+ }
+ 
++static void virtio_fs_requests_done_work(struct work_struct *work)
++{
++	virtio_fs_requests_done(container_of(work, struct virtio_fs_vq, done_work), true);
++}
++
+ static void virtio_fs_map_queues(struct virtio_device *vdev, struct virtio_fs *fs)
+ {
+ 	const struct cpumask *mask, *masks;
+@@ -1500,6 +1514,7 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
+ 	}
+ 
+ 	vq = fsvq->vq;
++	req->sent = local_clock();
+ 	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
+ 	if (ret < 0) {
+ 		if (ret == -ENOSPC) {
+@@ -1612,11 +1627,42 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ 	}
+ }
+ 
++/*
++ * A trip to the Mac takes some 15 us, and falling asleep for the answer and
++ * being woken up by it another 20. So look out for it instead, if answers of
++ * that kind came quickly lately. When the Mac is busy they don't, and then the
++ * processor is better left to others. One at a time looks out, for everyone.
++ */
++static unsigned int poll_us = 50;
++module_param(poll_us, uint, 0644);
++
++static void virtio_fs_poll(struct fuse_iqueue *fiq, struct fuse_req *req)
++{
++	struct virtio_fs *fs = fiq->priv;
++	struct virtio_fs_vq *fsvq = &fs->vqs[fs->mq_map[raw_smp_processor_id()]];
++	u32 max = READ_ONCE(poll_us) * NSEC_PER_USEC;
++
++	if (READ_ONCE(fs->took[req->in.h.opcode % FUSE_TOOK]) >= max ||
++	    test_and_set_bit(0, &fsvq->polled))
++		return;
++	spin_lock(&fsvq->lock);
++	virtqueue_disable_cb(fsvq->vq);
++	spin_unlock(&fsvq->lock);
++	do {
++		if (virtqueue_wait_used(fsvq->vq, true))
++			virtio_fs_requests_done(fsvq, false);
++	} while (!test_bit(FR_FINISHED, &req->flags) && !need_resched() &&
++		 local_clock() - req->sent < 2 * (u64)max);
++	clear_bit_unlock(0, &fsvq->polled);
++	virtio_fs_requests_done(fsvq, true);
++}
++
+ static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
+ 	.send_forget	= virtio_fs_send_forget,
+ 	.send_interrupt	= virtio_fs_send_interrupt,
+ 	.send_req	= virtio_fs_send_req,
+ 	.release	= virtio_fs_fiq_release,
++	.poll		= virtio_fs_poll,
+ };
+ 
+ static inline void virtio_fs_ctx_set_defaults(struct fuse_fs_context *ctx)
+diff --git a/fs/notify/kiri_inject.c b/fs/notify/kiri_inject.c
+index e16f86a..5e5817f 100644
+--- a/fs/notify/kiri_inject.c
++++ b/fs/notify/kiri_inject.c
+@@ -173,6 +173,9 @@ static void kiri_forget(struct dentry *dir, const struct qstr *name,
+ 	int i, n, exact;
+ 
+ 	kiri_dir_changed(inode);
++	fuse_names_add(inode, name);
++	/* Either fuse_names_lack finds the name, or this its dentry. */
++	smp_mb();
+ 
+ 	n = kiri_children(dir, name, found, &exact);
+ 	if (n > KIRI_SPELLINGS) {
+diff --git a/include/linux/virtio.h b/include/linux/virtio.h
+index 9918538..19d7353 100644
+--- a/include/linux/virtio.h
++++ b/include/linux/virtio.h
+@@ -101,6 +101,8 @@ void virtqueue_disable_cb(struct virtqueue *vq);
+ 
+ bool virtqueue_enable_cb(struct virtqueue *vq);
+ 
++bool virtqueue_wait_used(struct virtqueue *vq, bool wfe);
++
+ unsigned virtqueue_enable_cb_prepare(struct virtqueue *vq);
+ 
+ bool virtqueue_poll(struct virtqueue *vq, unsigned);
