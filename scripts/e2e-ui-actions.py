@@ -181,7 +181,7 @@ def run(app):
     app.section("Containers")
     app.click("[New]")
     app.click("Run an image…")
-    app.need("The same in a terminal")
+    app.need("Add a port")
     app.shot("run-empty")
     app.do("type postgres:16-alpine")
     app.need("POSTGRES_PASSWORD")
@@ -219,7 +219,7 @@ def run(app):
     text = command.replace("\\\n", " ").replace("t-web", "t-same").replace("docker run -d", "docker create")
     subprocess.run(text, shell=True, capture_output=True)
     same = inspect("t-same")
-    alike = same and all(same["Config"][k] == c["Config"][k] for k in ("Env", "Cmd", "Image")) and same["HostConfig"]["PortBindings"] == c["HostConfig"]["PortBindings"] and same["HostConfig"]["RestartPolicy"] == c["HostConfig"]["RestartPolicy"]
+    alike = same and sorted(same["Config"]["Env"]) == sorted(c["Config"]["Env"]) and all(same["Config"][k] == c["Config"][k] for k in ("Cmd", "Image")) and same["HostConfig"]["PortBindings"] == c["HostConfig"]["PortBindings"] and same["HostConfig"]["RestartPolicy"] == c["HostConfig"]["RestartPolicy"]
     check("the docker run command it shows does the same", bool(alike), command)
     docker("rm", "t-same")
 
@@ -268,7 +268,7 @@ def compose(app, tmp):
     app.click("Open a Compose file…")
     check("a Compose file opens as a project with its services", app.until("Bring up", 15) and app.until("worker", 10))
     app.shot("project-down")
-    app.click("Bring up")
+    app.click("Bring up", exact=True)
     up = lambda: len(docker("ps", "-q", "--filter", "label=com.docker.compose.project=t-shop").split()) == 2
     check("it comes up", app.until(up, 40), names("containers"))
     served = lambda: "nginx" in subprocess.run(["curl", "-s", "-m", "2", f"http://localhost:{port}"], capture_output=True, text=True).stdout
@@ -281,8 +281,8 @@ def compose(app, tmp):
     # More of one than the file says, which Compose would delete again without a word.
     subprocess.run(["docker", "compose", "-f", folder / "compose.yaml", "up", "-d", "--no-recreate", "--scale", "worker=3"], capture_output=True)
     on = lambda: sorted(docker("ps", "--format", "{{.Names}}", "--filter", "label=com.docker.compose.project=t-shop").split())
-    app.until("t-shop-worker-3")
-    app.do("key cmd-f")
+    app.until("4 of 4 running")
+    app.click("Filter")
     app.do("type worker")
     app.do("key down")
     app.do("key cmd-a")
@@ -291,7 +291,7 @@ def compose(app, tmp):
     app.click("Stop", exact=True)
     check("what the filter hides isn't stopped with the others", app.until(lambda: len(on()) < 4, 15) and app.until(lambda: len(on()) == 1, 15) and on() == ["t-shop-web-1"], on())
     app.do("key escape")
-    app.do("key escape")
+    app.click("[Clear]")
     app.click("[Stop all]", beside="t-shop")
     check("it stops", app.until(lambda: not on(), 30))
     # The file has changed meanwhile. Starting may not make the containers again, which would delete these ones.
@@ -317,7 +317,7 @@ def compose(app, tmp):
     check("it goes down, and its volume stays", app.until(gone, 40) and "t-shop_data" in names("volumes") and volume_shown)
     check("the project is still there to bring up", app.until("Bring up", 10))
     app.until(lambda: not app.has("Taking t-shop down"), 10)
-    app.click("Bring up")
+    app.click("Bring up", exact=True)
     check("and comes up again", app.until(up, 40))
     app.until("2 of 2 running")
     app.until(lambda: not app.has("Bringing t-shop up"), 10)
@@ -362,9 +362,13 @@ def container(app):
     app.shot("container-exited")
     app.click("t-old")
     app.until("Starts again")
-    # It's below the graphs.
-    app.do("scroll 800 500 -500")
-    check("a failing health check shows what it said", app.until("Unhealthy", 15) and app.until("looked"))
+    app.until(lambda: inspect("t-old")["State"].get("Health", {}).get("Status") == "unhealthy", 15)
+    # It's somewhere below the graphs.
+    for _ in range(20):
+        if app.until("looked", 0.3):
+            break
+        app.do("scroll 800 500 -120")
+    check("a failing health check shows what it said", app.has("Unhealthy") and app.has("looked"), [t[0] for t in app.texts()][-30:])
     app.shot("container-details")
     check("a password is hidden", not app.has("hush"))
     app.click("JSON")
@@ -384,7 +388,8 @@ def container(app):
     text = command.replace("\\\n", " ").replace("t-old", "t-same").replace("docker run -d", "docker create")
     made = subprocess.run(text, shell=True, capture_output=True, text=True)
     a, b = inspect("t-old"), inspect("t-same")
-    alike = b and all(a["Config"][k] == b["Config"][k] for k in ("Env", "Cmd", "Labels", "Healthcheck", "Image")) and a["HostConfig"]["Binds"] == b["HostConfig"]["Binds"]
+    # Docker doesn't keep the order of the variables.
+    alike = b and sorted(a["Config"]["Env"]) == sorted(b["Config"]["Env"]) and all(a["Config"][k] == b["Config"][k] for k in ("Cmd", "Labels", "Healthcheck", "Image")) and a["HostConfig"]["Binds"] == b["HostConfig"]["Binds"]
     check("copied as docker run, it makes the same container", bool(alike), [(a["Config"][k], b.get("Config", {}).get(k)) for k in ("Env", "Cmd", "Labels", "Healthcheck", "Image")] + [made.stderr])
     docker("rm", "t-same")
 
@@ -704,6 +709,7 @@ def clean(app, tmp):
 
 def leave(app, process):
     """⌘Q while a volume is being cloned and a container updated."""
+    app.do("size 1600 1000")
     docker("run", "--rm", "-v", "t-big:/v", SMALL, "dd", "if=/dev/zero", "of=/v/f", "bs=1M", "count=1500")
     docker("pull", "-q", "busybox:1.37")
     docker("tag", "busybox:1.37", SMALL)
