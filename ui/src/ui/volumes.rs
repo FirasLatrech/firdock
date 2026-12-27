@@ -7,7 +7,7 @@ impl Root {
         self.containers.iter().filter(|c| c.volumes.iter().any(|v| v == volume)).map(|c| c.label().to_string()).collect()
     }
 
-    pub(super) fn render_volume(&mut self, v: Volume, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_volume(&mut self, v: Volume, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (menu_of, root) = (v.name.clone(), cx.entity());
         let bar = top_bar()
             .child(pane_title(v.name.clone()))

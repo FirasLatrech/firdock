@@ -226,7 +226,7 @@ impl Root {
             let list = uniform_list(
                 "rows",
                 count,
-                cx.processor(move |t, range: Range<usize>, _, cx| range.filter_map(|i| rows.get(i)).map(|r| div().h(px(TALL)).px_2().child(t.render_row(r, focused, cx))).collect::<Vec<_>>()),
+                cx.processor(move |t, range: Range<usize>, _, cx| range.filter_map(|i| rows.get(i)).map(|r| div().h(px(TALL)).px(px(4.)).child(t.render_row(r, focused, cx))).collect::<Vec<_>>()),
             )
             .size_full()
             .track_scroll(self.list_scroll.clone());
@@ -235,6 +235,8 @@ impl Root {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .mx(px(3.))
+                .mb(px(3.))
                 .rounded_lg()
                 .border_1()
                 .border_color(white(0.))

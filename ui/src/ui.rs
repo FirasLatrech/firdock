@@ -931,12 +931,14 @@ impl Root {
         let said = pane.read(cx).all_text().trim_end().to_string();
         let copied = self.copied.as_ref().is_some_and(|c| c.as_ref() == said.as_str());
         let room = window.viewport_size();
+        // As tall as the text, within reason. A line may take several rows.
+        let rows: usize = said.lines().map(|l| l.chars().count() / 78 + 1).sum();
         Some(
             overlay()
                 .child(
                     modal_card(620.)
                         .max_w(room.width - px(48.))
-                        .h((room.height - px(80.)).min(px(420.)))
+                        .h((room.height - px(80.)).min(px(140. + 20. * rows.clamp(2, 16) as f32)))
                         .child(div().flex_none().text_color(text()).child(title))
                         .child(div().flex_1().min_h_0().my_3().rounded_lg().bg(bg()).border_1().border_color(border()).overflow_hidden().child(pane))
                         .child(
