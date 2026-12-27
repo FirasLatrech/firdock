@@ -15,7 +15,7 @@ use tokio::net::UnixStream;
 use tokio::sync::Notify;
 
 const PATIENCE: Duration = Duration::from_secs(5);
-const PROXY_FILE_SECS: f64 = if cfg!(test) { 1.0 } else { 5.0 };
+const PROXY_FILE_SECS: f64 = 5.0;
 /// How soon to try again if a proxy file couldn't be loaded.
 const PROXY_FILE_AGAIN: Duration = Duration::from_secs(60);
 
@@ -446,9 +446,10 @@ mod tests {
         }
         let name = format!("dev.firdock.test.{}", std::process::id());
         let changed = changes(&["dev.firdock.test.other", &name]);
+        let posted = CString::new(test_folder().map_or(name.into(), |d| d.into_os_string().into_encoded_bytes())).unwrap();
         // Several at once are one.
         for _ in 0..3 {
-            unsafe { notify_post(CString::new(name.clone()).unwrap().as_ptr()) };
+            unsafe { notify_post(posted.as_ptr()) };
         }
         tokio::time::timeout(PATIENCE, changed.notified()).await.unwrap();
     }
