@@ -4,7 +4,7 @@
 // other program. So before a container starts, its ports are tried here. If one is taken, the start fails and says
 // who has it, like Docker does on Linux. A container that starts by itself runs without its port, and
 // `firdock status` tells.
-use crate::daemon::docker_get;
+use crate::daemon::{docker_ask, docker_get};
 use crate::vm::Vm;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -106,10 +106,24 @@ fn published(container: &Value) -> Vec<Port> {
     .collect()
 }
 
+/// What a container asks for.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Wish {
+    ports: Vec<Port>,
+    /// `--rm`: it's to be removed also when it can't start.
+    brief: bool,
+}
+
+impl Wish {
+    fn of(container: &Value) -> Wish {
+        Wish { ports: published(container), brief: container["HostConfig"]["AutoRemove"] == true }
+    }
+}
+
 #[derive(Default)]
 pub struct Ports {
-    /// The ports of containers made lately, none for most, so that starting one needn't ask Docker first.
-    created: Mutex<HashMap<String, Vec<Port>>>,
+    /// What containers made lately ask for, nothing for most, so that starting one needn't ask Docker first.
+    created: Mutex<HashMap<String, Wish>>,
     /// What this daemon has open itself. Whether two containers want the same port is for Docker to say.
     pub ours: Mutex<HashSet<(String, u16)>>,
 }
@@ -118,14 +132,18 @@ impl Ports {
     /// Why a container can't start now.
     pub async fn refusal(&self, vm: &Vm, container: &str) -> Option<String> {
         let known = self.created.lock().unwrap().get(container).cloned();
-        let ports = match known {
-            Some(p) => p,
-            None => published(&docker_get(vm, &format!("/containers/{container}/json")).await?),
+        let Wish { ports, brief } = match known {
+            Some(w) => w,
+            None => Wish::of(&docker_get(vm, &format!("/containers/{container}/json")).await?),
         };
         let taken = {
             let ours = self.ours.lock().unwrap();
             ports.into_iter().find(|p| !ours.contains(&(p.proto.clone(), p.port)) && p.is_taken())?
         };
+        if brief {
+            // As Docker does when a start fails. The docker command waits for it.
+            let _ = docker_ask(vm, "DELETE", &format!("/containers/{container}?v=1")).await;
+        }
         Some(format!(
             "port {0} is already in use on this Mac, by {1}, so the container can't have it (bind: address already in use). End that program, or publish the container on another port, like -p {2}:{3}",
             taken.port,
@@ -141,7 +159,7 @@ impl Ports {
 pub struct Talk {
     body: Vec<u8>,
     left: usize,
-    ports: Option<Vec<Port>>,
+    wish: Option<Wish>,
     answer: Vec<u8>,
 }
 
@@ -152,7 +170,7 @@ impl Talk {
             self.more(data);
             return None;
         }
-        self.ports = None;
+        self.wish = None;
         // Most of what comes through here is no request at all, but files and output.
         if !data.starts_with(b"POST ") {
             return None;
@@ -178,27 +196,27 @@ impl Talk {
         self.body.extend(data);
         self.left = self.left.saturating_sub(data.len());
         if self.left == 0 {
-            self.ports = serde_json::from_slice(&std::mem::take(&mut self.body)).ok().map(|v| published(&v));
+            self.wish = serde_json::from_slice(&std::mem::take(&mut self.body)).ok().map(|v| Wish::of(&v));
             self.answer.clear();
         }
     }
 
     /// Takes what Docker answers.
     pub fn answered(&mut self, data: &[u8], ports: &Ports) {
-        if self.ports.is_none() {
+        if self.wish.is_none() {
             return;
         }
         self.answer.extend(data);
         let text = String::from_utf8_lossy(&self.answer);
         let id = text.split_once("\"Id\":\"").and_then(|(_, t)| t.get(..64));
-        if let (Some(id), Some(p)) = (id, id.and_then(|_| self.ports.take())) {
+        if let (Some(id), Some(w)) = (id, id.and_then(|_| self.wish.take())) {
             let mut created = ports.created.lock().unwrap();
             if created.len() >= MAX_CREATED {
                 created.clear();
             }
-            created.insert(id.to_string(), p);
+            created.insert(id.to_string(), w);
         } else if !self.answer.starts_with(b"HTTP/1.1 201") || self.answer.len() > MAX_BODY {
-            self.ports = None;
+            self.wish = None;
         }
     }
 }
@@ -247,7 +265,7 @@ mod tests {
 
     #[test]
     fn creates_and_starts_are_seen_however_they_come() {
-        let body = json!({"Image": "x", "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}}).to_string();
+        let body = json!({"Image": "x", "HostConfig": {"AutoRemove": true, "PortBindings": {"80/tcp": [{"HostPort": "8080"}]}}}).to_string();
         let create = format!("POST /v1.47/containers/create?name=web HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         let answer = format!("HTTP/1.1 201 Created\r\n\r\n{{\"Id\":\"{ID}\",\"Warnings\":[]}}\n");
         let head = create.find("\r\n\r\n").unwrap() + 4;
@@ -259,7 +277,7 @@ mod tests {
             }
             t.answered(&answer.as_bytes()[..60], &all);
             t.answered(&answer.as_bytes()[60..], &all);
-            assert_eq!(all.created.lock().unwrap()[ID], [port("tcp", "127.0.0.1", 8080, 80), port("tcp", "::1", 8080, 80)]);
+            assert_eq!(all.created.lock().unwrap()[ID], Wish { ports: vec![port("tcp", "127.0.0.1", 8080, 80), port("tcp", "::1", 8080, 80)], brief: true });
             // The same connection goes on.
             assert_eq!(t.asked(format!("POST /v1.47/containers/{ID}/start HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).as_deref(), Some(ID));
         }
@@ -271,6 +289,6 @@ mod tests {
         let (mut t, all) = (Talk::default(), Ports::default());
         t.asked(create.as_bytes());
         t.answered(b"HTTP/1.1 409 Conflict\r\n\r\n{\"message\":\"taken\"}", &all);
-        assert!(t.ports.is_none() && all.created.lock().unwrap().is_empty());
+        assert!(t.wish.is_none() && all.created.lock().unwrap().is_empty());
     }
 }
