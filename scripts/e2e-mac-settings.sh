@@ -25,7 +25,10 @@ cleanup() {
     rm -rf "${M:?}"
 }
 trap cleanup EXIT
-rm -rf "${M:?}"; mkdir -p "$M"; chmod 700 "$M"
+rm -rf "${M:?}"; mkdir -p "$M/docker"; chmod 700 "$M"
+# The user's own settings for the docker client lead to their keychain.
+ln -s "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins" "$M/docker/cli-plugins"
+echo '{"auths": {"none.invalid": {"auth": "bm9uZTpub25l"}}}' >"$M/docker/config.json"; export DOCKER_CONFIG="$M/docker"
 
 agent() { # name: an SSH agent with one key, called e2e-<name>
     ssh-keygen -q -t ed25519 -N '' -C "e2e-$1" -f "$M/$1.key"
