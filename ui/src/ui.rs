@@ -2,6 +2,7 @@
 use crate::data::{self, Container, FileEntry, Image, ImportItem, ImportSource, Machine, Volume};
 use crate::input::TextInput;
 use crate::logs::{self, Level};
+use crate::menu;
 use crate::terminal::TermView;
 use crate::update::{self, Status as UpdateStatus, Updater};
 use crate::work::About;
@@ -142,6 +143,8 @@ struct Sheet {
 }
 
 pub struct Root {
+    /// What has the keyboard when nothing else does, so its keys always work.
+    focus: FocusHandle,
     section: Section,
     engine: Engine,
     ip: String,
@@ -210,9 +213,9 @@ fn watch_events() -> UnboundedReceiver<()> {
 }
 
 impl Root {
-    pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInput::new("Filter", cx));
-        let filter_input = cx.new(|cx| TextInput::new("Filter logs", cx));
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| TextInput::search("Filter", cx));
+        let filter_input = cx.new(|cx| TextInput::search("Filter logs", cx));
         let name_input = cx.new(|cx| TextInput::new("Same as the distribution", cx));
         cx.observe(&search_input, |t, e, cx| {
             t.search = e.read(cx).value.clone();
@@ -236,7 +239,11 @@ impl Root {
             cx.notify();
         })
         .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        cx.on_focus_lost(window, |t, window, _| window.focus(&t.focus)).detach();
         let this = Root {
+            focus,
             section: Section::Containers,
             engine: Engine::Checking,
             ip: String::new(),
@@ -662,6 +669,17 @@ impl Root {
             .child(icon_button(id, if copied { "check" } else { "copy" }, 13., if copied { "Copied" } else { "Copy" }).on_click(cx.listener(move |t, _, _, cx| t.copy(v.clone(), cx))))
     }
 
+    /// Keys that nothing with the keyboard wanted.
+    fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = e.keystroke.modifiers;
+        match e.keystroke.key.as_str() {
+            "tab" if m.shift => window.focus_prev(),
+            "tab" if !m.modified() => window.focus_next(),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     fn render_confirm(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = self.confirm.as_ref()?;
         Some(
@@ -701,7 +719,7 @@ impl Render for Root {
         let list = self.render_list(cx);
         let detail = self.render_detail(window, cx);
         let confirm = self.render_confirm(cx);
-        let sheet = self.render_sheet(cx);
+        let sheet = self.render_sheet(window, cx);
         let import = self.render_import(cx);
         let resources = self.render_resources(cx);
         let actions = self.render_actions(window, cx);
@@ -709,6 +727,9 @@ impl Render for Root {
         let toast_info = self.toast_info;
         let update_card = self.render_update(cx);
         div()
+            .key_context("Root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
             .relative()
             .flex()
             .size_full()
@@ -773,6 +794,7 @@ impl Render for Root {
                         .child(div().flex_1().min_w_0().text_color(text()).child(m)),
                 )
             })))
+            .children(menu::layer(window, cx))
     }
 }
 

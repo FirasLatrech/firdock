@@ -20,6 +20,8 @@ pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// Firdock patch: see `TabStopMap::begin_modal`.
+    Modal,
 }
 
 impl TabStopOperation {
@@ -98,6 +100,14 @@ impl TabStopMap {
     pub fn end_group(&mut self) {
         self.insertion_history.push(TabStopOperation::GroupEnd);
         self.current_path.0.pop();
+    }
+
+    /// Firdock patch: forgets the stops so far, so that Tab stays within what comes next, like a dialog.
+    /// The history stays, because cached views refer to places in it.
+    pub fn begin_modal(&mut self) {
+        self.insertion_history.push(TabStopOperation::Modal);
+        self.by_id.clear();
+        self.order = SumTree::new(());
     }
 
     pub fn clear(&mut self) {
@@ -188,6 +198,7 @@ impl TabStopMap {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
+                TabStopOperation::Modal => self.begin_modal(),
             }
         }
     }

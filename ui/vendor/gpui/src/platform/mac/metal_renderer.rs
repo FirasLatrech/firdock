@@ -116,6 +116,8 @@ pub(crate) struct MetalRenderer {
     core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
     path_intermediate_texture: Option<metal::Texture>,
     path_intermediate_msaa_texture: Option<metal::Texture>,
+    #[cfg(feature = "drive")]
+    memory: Option<metal::Texture>,
     path_sample_count: u32,
 }
 
@@ -273,6 +275,8 @@ impl MetalRenderer {
             core_video_texture_cache,
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
+            #[cfg(feature = "drive")]
+            memory: None,
             path_sample_count: PATH_SAMPLE_COUNT,
         }
     }
@@ -351,6 +355,13 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        #[cfg(feature = "drive")]
+        {
+            let size = self.layer.drawable_size();
+            self.draw_to_memory(scene, crate::size((size.width.ceil() as i32).into(), (size.height.ceil() as i32).into()));
+            return;
+        }
+        #[allow(unreachable_code)]
         let layer = self.layer.clone();
         let viewport_size = layer.drawable_size();
         let viewport_size: Size<DevicePixels> = size(
@@ -416,19 +427,26 @@ impl MetalRenderer {
         }
     }
 
-    /// Firdock patch: draws the scene into memory instead of the window, for tests. The pixels are
-    /// premultiplied BGRA.
+    /// Firdock patch: draws the scene into memory instead of the window, for tests.
     #[cfg(feature = "drive")]
-    pub fn snapshot(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Option<Vec<u8>> {
-        self.update_drawable_size(size);
+    fn draw_to_memory(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Option<metal::Texture> {
         let (width, height) = (i32::from(size.width) as u64, i32::from(size.height) as u64);
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(width);
-        descriptor.set_height(height);
-        descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Shared);
-        descriptor.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let texture = self.device.new_texture(&descriptor);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let texture = match self.memory.take() {
+            Some(t) if t.width() == width && t.height() == height => t,
+            _ => {
+                let descriptor = metal::TextureDescriptor::new();
+                descriptor.set_width(width);
+                descriptor.set_height(height);
+                descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
+                descriptor.set_storage_mode(metal::MTLStorageMode::Shared);
+                descriptor.set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+                self.device.new_texture(&descriptor)
+            }
+        };
+        self.memory = Some(texture.clone());
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
             let drawn = self.draw_primitives(scene, &mut instance_buffer, &texture, size);
@@ -445,6 +463,15 @@ impl MetalRenderer {
             }
             pool.reset(buffer_size * 2);
         }
+        Some(texture)
+    }
+
+    /// Firdock patch: the scene as premultiplied BGRA pixels, for tests.
+    #[cfg(feature = "drive")]
+    pub fn snapshot(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Option<Vec<u8>> {
+        self.update_drawable_size(size);
+        let texture = self.draw_to_memory(scene, size)?;
+        let (width, height) = (texture.width(), texture.height());
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         texture.get_bytes(
             pixels.as_mut_ptr() as *mut _,

@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
+mod commands;
 mod compose;
 mod data;
 mod docker;
@@ -9,10 +10,12 @@ mod keys;
 mod logos;
 mod logs;
 mod mac;
+mod menu;
 mod pull;
 mod run;
 mod status;
 mod terminal;
+mod theme;
 mod ui;
 mod update;
 mod work;
@@ -21,8 +24,6 @@ pub mod channel;
 
 use gpui::*;
 use std::borrow::Cow;
-
-actions!(firdock, [Quit, CloseWindow]);
 
 struct Assets;
 
@@ -83,20 +84,7 @@ fn main() {
     app.run(|cx: &mut App| {
         status::dark_chrome();
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/CalSans-Regular.ttf").as_slice())]);
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-c", terminal::Copy, Some("Terminal")),
-            KeyBinding::new("cmd-v", terminal::Paste, Some("Terminal")),
-            KeyBinding::new("cmd-v", terminal::Paste, Some("TextInput")),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_action(|_: &CloseWindow, cx| {
-            if let Some(w) = cx.active_window() {
-                let _ = w.update(cx, |_, window, _| window.remove_window());
-            }
-        });
-        cx.set_menus(vec![Menu { name: channel::name().into(), items: vec![MenuItem::action("Close Window", CloseWindow), MenuItem::action(format!("Quit {}", channel::name()), Quit)] }]);
+        commands::install(cx);
         if !cfg!(feature = "drive") {
             status::install(cx);
         }

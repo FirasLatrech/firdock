@@ -768,7 +768,9 @@ mod tests {
         assert!(mem.iter().all(|(_, b)| *b > 0));
     }
 
+    /// Reads whatever other engines run on this Mac, so only on request.
     #[test]
+    #[ignore]
     fn inventory_reads_a_live_engine_when_there_is_one() {
         for s in import_sources() {
             let items = import_inventory(&s.socket).expect("inventory");

@@ -1726,6 +1726,7 @@ dependencies = [
  "objc",
  "portable-pty",
  "serde_json",
+ "unicode-segmentation",
 ]
 
 [[package]]

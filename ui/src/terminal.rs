@@ -1,5 +1,6 @@
 //! A terminal pane: a local PTY running the CLI, parsed by alacritty_terminal and painted cell by
 //! cell. The painting follows Firkit's.
+use crate::commands::{Copy, Paste};
 use crate::keys;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -19,8 +20,6 @@ use std::cell::Cell;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-
-actions!(terminal, [Copy, Paste]);
 
 // A small history keeps each open session's memory low.
 const HISTORY_LINES: usize = 2000;

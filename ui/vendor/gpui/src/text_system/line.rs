@@ -67,6 +67,8 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
+        #[cfg(feature = "drive")]
+        window.note_text(&self.text, Bounds { origin, size: size(self.layout.width, line_height) });
         paint_line(
             origin,
             &self.layout,
