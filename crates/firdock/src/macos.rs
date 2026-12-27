@@ -206,7 +206,7 @@ extern "C" {
     fn CFRunLoopRunInMode(mode: &NSString, seconds: f64, after_one: u8) -> i32;
     fn CFRunLoopStop(run_loop: Ref);
     fn CFRunLoopSourceInvalidate(source: Ref);
-    fn CFRelease(object: Ref);
+    fn CFRelease(object: *mut c_void);
 }
 
 /// One way to a server, as macOS would go there.
@@ -306,7 +306,7 @@ fn ask_proxy_file(file: &NSURL, url: &NSURL) -> Option<Retained<List>> {
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, &mode);
         CFRunLoopRunInMode(&mode, PROXY_FILE_SECS, 0);
         CFRunLoopSourceInvalidate(source);
-        CFRelease(source);
+        CFRelease(source.cast_mut());
     }
     if found.is_none() {
         eprintln!("the proxy file {name} can't be loaded, so nothing is sent through a proxy for now");

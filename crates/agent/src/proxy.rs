@@ -395,6 +395,12 @@ fn name_in_hello(said: &[u8]) -> Option<Option<String>> {
     None
 }
 
+/// Whether a client talks to a proxy. It has been told of one, so it doesn't need ours.
+fn has_a_proxy(said: &[u8]) -> bool {
+    let line = said.split(|b| *b == b'\r').next().unwrap_or_default();
+    line.split(|b| *b == b' ').nth(1).is_some_and(|target| line.starts_with(b"CONNECT ") || target.starts_with(b"http://"))
+}
+
 /// Someone who thinks that this is a web server.
 async fn led(mut c: TcpStream) -> Result<()> {
     static PLACES: Semaphore = Semaphore::const_new(MAX_LED);
@@ -407,6 +413,9 @@ async fn led(mut c: TcpStream) -> Result<()> {
         name = head.as_deref().and_then(|h| header(h, "host")).and_then(|h| host_and_port(h, 80)).map(|(h, _)| h.to_string());
     } else if let Ok(Some(found)) = tokio::time::timeout(FIRST_WORDS, listen(&mut c, &mut said, name_in_hello)).await {
         name = found;
+    }
+    if has_a_proxy(&said) {
+        return join(c, Box::new(connect(to).await?), &said).await;
     }
     // A proxy can only be sent a plain request. Anything else it has to let through.
     let plain = |h: &String| h.split(' ').nth(1).is_some_and(|t| t.starts_with('/')) && header(h, "upgrade").is_none();
@@ -460,6 +469,8 @@ mod tests {
         assert_eq!(readdressed(head, "http://a.com/a?b=c"), "GET http://a.com/a?b=c HTTP/1.1\r\nHost: a.com\r\nAccept: */*\r\nConnection: close\r\n\r\n");
         assert_eq!((header(head, "host"), header(head, "upgrade")), (Some("a.com"), None));
         assert_eq!(refusal("a\r\nb"), b"HTTP/1.1 502 a  b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(has_a_proxy(b"CONNECT a.com:443 HTTP/1.1\r\n") && has_a_proxy(b"GET http://a.com/ HTTP/1.1\r\nHost: a.com\r\n"));
+        assert!(!has_a_proxy(head.as_bytes()) && !has_a_proxy(b"\x16\x03\x01") && !has_a_proxy(b"SSH-2.0-x y\r\n") && !has_a_proxy(b""));
     }
 
     #[test]
