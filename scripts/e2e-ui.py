@@ -71,6 +71,18 @@ def check(name, ok, got=""):
         app.do(f"shot {PICTURES}/{passed + failed:02d}-{re.sub('[^a-z0-9]+', '-', name.lower())[:50]}.png")
 
 
+def asks_nothing(seconds=2.5):
+    """Whether the app leaves Docker alone for a while. Other work in the same VM is news, so it gets a few tries."""
+    for _ in range(4):
+        time.sleep(0.5)
+        app.do("asked")
+        time.sleep(seconds)
+        asked = json.loads(app.do("asked"))
+        if not asked:
+            break
+    return asked
+
+
 def open_container(name):
     """By its full name, through the filter, wherever it is in the list."""
     do("key cmd-1", "key cmd-f")
@@ -187,11 +199,34 @@ def first_time():
     check("and takes what's typed", until(lambda: seen("42x", True)))
     do("key ctrl-shift-tab", "key ctrl-tab", "type echo back$((1+1))", "key enter")
     check("also after a look at another tab", until(lambda: seen("back2", True)))
+    do("type echo gone; echo $((50+5))y", "key cmd-backspace", "type echo $((60+6))z", "key enter")
+    check("⌘⌫ there deletes the line, not the container", until(lambda: seen("66z", True)) and not seen("55y", True) and not seen("Delete e2e-ui-web?"))
+    do("type sleep 500", "key enter")
+    time.sleep(0.3)
+    do("key cmd-.", "key shift-cmd-r", "type echo $((70+7))w", "key enter")
+    check("⌘. interrupts what runs in it, and nothing stops the container", until(lambda: seen("77w", True)) and docker("ps", "--filter", "name=e2e-ui-web", "--format", "{{.Names}}").strip() == "e2e-ui-web")
     open_container("e2e-ui-noshell")
     check("a container without a shell is explained in a few words", until(lambda: seen("There's no shell in this container")) and max(len(t) for t in texts()) < 200)
     do("click Details")
     check("with what was really said on request", until(lambda: seen("sh") and seen("Close", True)))
     do("key escape")
+
+    print("== keys while typing")
+    open_container("e2e-ui-live")
+    up = lambda: docker("inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", "e2e-ui-live")
+    was = up()
+    for tab, field in [("Logs", "Filter logs"), ("Info", "Search"), ("Info", "Filter")]:
+        do(f"click {tab}")
+        if field == "Filter":  # It still has the name in it.
+            do("key cmd-f", "key cmd-a", "key backspace")
+        until(lambda: place(field))
+        do(f'click "{field}"', "type one two", "key alt-left", "key cmd-backspace")
+        kept = until(lambda: seen("two", True) and not seen("one two", True))
+        do("key cmd-right", "key cmd-backspace", "key cmd-backspace")
+        check(f"⌘⌫ in “{field}” deletes what's before the cursor, and then nothing", kept and until(lambda: place(field)) and not seen("Delete e2e-ui-live?"))
+        do("key cmd-.", "key shift-cmd-r", *(["key up", "key down"] if field != "Filter" else []))
+        check("and no key there stops, restarts or leaves the container", up() == was and place(field) and any(t[0] == "e2e-ui-live" and t[2] < 40 for t in app.texts()), up())
+        do("key escape")
 
     print("== files")
     do("key cmd-3")
@@ -225,6 +260,16 @@ def first_time():
     open_container("e2e-ui-live")
     do("key cmd-backspace")
     check("deleting asks, and names what would go", until(lambda: seen("Delete e2e-ui-live?")))
+    do("key space", "type ls -la")
+    check("a space doesn't press the red button", seen("Delete e2e-ui-live?") and "e2e-ui-live" in docker("ps", "--format", "{{.Names}}"))
+    do("key tab", "key shift-tab", "key space")
+    check("once Tab has gone to Cancel, it presses that", until(lambda: not seen("Delete e2e-ui-live?")) and "e2e-ui-live" in docker("ps", "--format", "{{.Names}}"))
+    do("key cmd-backspace")
+    until(lambda: seen("Delete e2e-ui-live?"))
+    do("key tab", "key shift-tab", "key enter")
+    check("and so does Return", until(lambda: not seen("Delete e2e-ui-live?")) and "e2e-ui-live" in docker("ps", "--format", "{{.Names}}"))
+    do("key cmd-backspace")
+    until(lambda: seen("Delete e2e-ui-live?"))
     for _ in range(5):
         do("key tab")
     do("key escape")
@@ -283,6 +328,22 @@ def second_time():
     check("what was open is open again", until(lambda: seen("e2e-ui-web", True) and seen("Addresses", True), 15))
     title = [t for t in app.texts() if t[0] == "e2e-ui-web" and t[2] < 40]
     check("and the list is as wide as it was made", title and title[0][1] < 480, title)
+
+    print("== the VM is left alone")  # This time the app looks again every second, and not once a minute.
+    sizes = "GET /system/df?type=volume"
+    app.do("asked")
+    do("key cmd-3")
+    until(lambda: seen("e2e-ui-vol", True))
+    time.sleep(0.5)
+    asked = json.loads(app.do("asked"))
+    check("volumes are measured when they're opened", asked.count(sizes) == 1, asked)
+    docker("volume", "create", "e2e-ui-new")
+    check("and when there's news", until(lambda: sizes in json.loads(app.do("asked"))) and until(lambda: seen("e2e-ui-new", True)))
+    docker("volume", "rm", "e2e-ui-new")
+    for i, section in [(3, "Volumes"), (8, "Clean up"), (2, "Images"), (4, "Networks"), (5, "Builds"), (1, "Containers")]:
+        do(f"key cmd-{i}")
+        asked = asks_nothing()
+        check(f"nothing is asked just because {section} is open", asked == [], asked)
     app.do("key cmd-w")
 
     def closed():

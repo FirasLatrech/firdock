@@ -5,13 +5,14 @@
 //!   click X Y | click "text" [n]   double X Y   right X Y   move X Y   drag X Y X2 Y2   scroll X Y DY
 //!   cmd-click X Y   shift-click X Y   drop X Y /path|/other   key cmd-k   type some text
 //!   pick /path|/other   opened   clipboard   size W H   shot /path.png   text   quit
-//!   menu   menu open|close|VERB:TARGET
+//!   menu   menu open|close|VERB:TARGET   asked
 //!
 //! `text` lists what's written on the screen, each with its box, as JSON. An icon is there as `[Delete]`, by the
 //! words that show when the pointer rests on it. No file panel, browser or Finder
 //! window opens and the Mac's clipboard isn't touched: `pick` answers the next file panel (without a path:
 //! cancels it), `opened` lists what would have been opened since the last time, and `clipboard` is what was copied.
 //! `menu` lists the menu of the icon in the menu bar, which isn't there either, and does what its rows do.
+//! `asked` lists what Docker was asked since the last time. Each of these keeps the VM awake a while longer.
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
 use gpui::*;
@@ -19,6 +20,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 
 type Request = (String, oneshot::Sender<String>);
+
+pub static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn install(cx: &mut App) {
     let Ok(path) = std::env::var("FIRDOCK_UI_DRIVE") else { return };
@@ -79,6 +82,7 @@ fn act(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -> String {
         }
         "pick" => crate::mac::ANSWERS.lock().unwrap().push_back(split_paths(rest)),
         "opened" => return serde_json::json!(std::mem::take(&mut *crate::mac::OPENED.lock().unwrap())).to_string(),
+        "asked" => return serde_json::json!(std::mem::take(&mut *ASKED.lock().unwrap())).to_string(),
         "menu" if rest.is_empty() => return serde_json::json!(crate::status::listed()).to_string(),
         "menu" => crate::status::pretend(rest),
         "clipboard" => return serde_json::json!(cx.read_from_clipboard().and_then(|c| c.text())).to_string(),

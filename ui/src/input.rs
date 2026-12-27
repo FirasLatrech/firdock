@@ -1,6 +1,6 @@
 //! A one-line text field on the platform's text input system, so every keyboard layout, accents, input
 //! methods and paste work the same as anywhere else on the Mac. `ui/parts.rs` has the box to put it in.
-use crate::commands::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use crate::commands::{Copy, Cut, DeleteToStart, Interrupt, Nothing, Paste, Redo, SelectAll, Undo};
 use crate::menu::{self, At, Item};
 use crate::theme;
 use gpui::prelude::*;
@@ -296,8 +296,6 @@ impl TextInput {
             "end" | "pagedown" => ed.go(Step::End, false, m.shift),
             "up" if !self.arrows_pass => ed.go(Step::End, true, m.shift),
             "down" if !self.arrows_pass => ed.go(Step::End, false, m.shift),
-            // ⌘⌫ in an empty field may mean something to the list it filters.
-            "backspace" if m.platform && ed.value.is_empty() => return,
             "backspace" => ed.delete(step, true),
             "delete" => ed.delete(step, false),
             // The keys every text field on the Mac has from Emacs.
@@ -312,6 +310,11 @@ impl TextInput {
             _ => return,
         }
         cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn delete_to_start(&mut self, _: &DeleteToStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor.delete(Step::End, true);
         cx.notify();
     }
 
@@ -551,6 +554,9 @@ impl Render for TextInput {
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::delete_to_start))
+            .on_action(|_: &Interrupt, _, _| {})
+            .on_action(|_: &Nothing, _, _| {})
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::cut))
