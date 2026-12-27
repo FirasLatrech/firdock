@@ -17,6 +17,8 @@ const EVENTS: &str = r#"{"type":["container","network","image","volume"],"event"
 // A safety net, in case an event is ever lost.
 const FULL_REFRESH: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_secs(1);
+// A container that ends leaves its networks a moment before Docker says that it has ended.
+const LEAVING: Duration = Duration::from_millis(20);
 // Nothing announces a new listening port inside a machine, so running machines are scanned.
 const MACHINE_SCAN: Duration = Duration::from_secs(2);
 const MAX_IDS: usize = 32;
@@ -61,7 +63,12 @@ fn query(json: &str) -> String {
 #[derive(Default)]
 struct Change {
     everything: bool,
+    /// Containers to ask Docker about.
     ids: HashSet<String>,
+    /// Containers that don't run, which needs no asking.
+    still: HashSet<String>,
+    /// Containers that have left a network, and may be ending.
+    left: HashSet<String>,
     images: bool,
     volumes: bool,
 }
@@ -74,25 +81,39 @@ impl Change {
     fn add(&mut self, line: &str) {
         let Ok(e) = serde_json::from_str::<Value>(line) else { return };
         let actor = &e["Actor"];
-        let id = match e["Type"].as_str() {
+        let action = e["Action"].as_str().unwrap_or("");
+        let (id, ask) = match e["Type"].as_str() {
             Some("container") => {
-                if e["Action"] == "destroy" {
+                if action == "destroy" {
                     crate::door::gone(actor["ID"].as_str().unwrap_or(""));
                 }
-                actor["ID"].as_str()
+                (actor["ID"].as_str(), !matches!(action, "create" | "die" | "destroy"))
             }
-            Some("network") => actor["Attributes"]["container"].as_str(),
+            Some("network") => (actor["Attributes"]["container"].as_str(), true),
             Some("image") => {
                 self.images = true;
-                None
+                return;
             }
             Some("volume") => {
                 self.volumes = true;
-                None
+                return;
             }
-            _ => None,
+            _ => return,
         };
-        self.ids.extend(id.map(String::from));
+        let Some(id) = id.map(String::from) else { return };
+        for set in [&mut self.ids, &mut self.still, &mut self.left] {
+            set.remove(&id);
+        }
+        match (ask, action) {
+            (false, _) => self.still.insert(id),
+            (true, "disconnect") => self.left.insert(id),
+            (true, _) => self.ids.insert(id),
+        };
+    }
+
+    /// Nothing but containers that have left a network. What comes next may say why.
+    fn leaving(&self) -> bool {
+        !self.left.is_empty() && self.ids.is_empty() && self.still.is_empty() && !self.images && !self.volumes
     }
 }
 
@@ -131,35 +152,36 @@ fn unescape(s: &str) -> String {
 }
 
 async fn apply(c: &Change) -> bool {
-    let everything = c.everything || c.ids.len() > MAX_IDS;
+    let ask: HashSet<&String> = c.ids.union(&c.left).collect();
+    let everything = c.everything || ask.len() > MAX_IDS;
     let mut fresh = None;
-    if everything || !c.ids.is_empty() {
+    if everything || !ask.is_empty() {
         let path = if everything {
             "/containers/json".to_string()
         } else {
-            format!("/containers/json?filters={}", query(&json!({"id": c.ids}).to_string()))
+            format!("/containers/json?filters={}", query(&json!({"id": ask}).to_string()))
         };
         let Some(Value::Array(list)) = docker_get(&path).await else { return false };
         fresh = Some(list);
     }
     let mut d = DOCKER.lock().unwrap();
+    d.changes += u64::from(fresh.is_some() || !c.still.is_empty());
+    if everything {
+        d.containers.clear();
+        d.mac.clear();
+    }
+    // A container that Docker no longer lists has stopped.
+    for id in ask.into_iter().chain(&c.still) {
+        d.containers.remove(id);
+        d.mac.remove(id);
+    }
     if let Some(list) = fresh {
-        if everything {
-            d.containers.clear();
-            d.mac.clear();
-        }
-        // A container that Docker no longer lists has stopped.
-        for id in &c.ids {
-            d.containers.remove(id);
-            d.mac.remove(id);
-        }
         for c in list {
             if let Some(id) = c["Id"].as_str().map(String::from) {
                 d.mac.insert(id.clone(), mac_folders(&id));
                 d.containers.insert(id, c);
             }
         }
-        d.changes += 1;
     }
     d.images += u64::from(c.images);
     d.volumes += u64::from(c.volumes);
@@ -184,6 +206,11 @@ async fn subscribe() -> Option<BufReader<UnixStream>> {
     Some(r)
 }
 
+// Whether another event comes within the moment that a container takes to end.
+async fn more(events: &mut BufReader<UnixStream>) -> bool {
+    matches!(tokio::time::timeout(LEAVING, events.fill_buf()).await, Ok(Ok(b)) if !b.is_empty())
+}
+
 // Waits for an event, then takes every other one that has already arrived with it.
 async fn next(events: &mut BufReader<UnixStream>) -> Option<Change> {
     let mut c = Change::default();
@@ -194,7 +221,7 @@ async fn next(events: &mut BufReader<UnixStream>) -> Option<Change> {
             return None;
         }
         c.add(&line);
-        if !events.buffer().contains(&b'\n') {
+        if !events.buffer().contains(&b'\n') && !(c.leaving() && more(events).await) {
             return Some(c);
         }
     }
@@ -306,12 +333,36 @@ mod tests {
         c.add(r#"{"Type":"network","Action":"connect","Actor":{"ID":"net1","Attributes":{"container":"def"}}}"#);
         c.add(r#"{"Type":"network","Action":"create","Actor":{"ID":"net2","Attributes":{}}}"#);
         assert_eq!(c.ids, HashSet::from(["abc".to_string(), "def".to_string()]));
+        assert!(c.still.is_empty() && c.left.is_empty());
         assert!(!c.images && !c.volumes && !c.everything);
         c.add(r#"{"Type":"image","Action":"pull","Actor":{"ID":"alpine:3.23"}}"#);
         c.add(r#"{"Type":"volume","Action":"create","Actor":{"ID":"v"}}"#);
         c.add("not json");
         assert!(c.images && c.volumes);
         assert_eq!(c.ids.len(), 2);
+    }
+
+    #[test]
+    fn docker_is_asked_only_about_what_runs() {
+        let event = |kind: &str, action: &str, id: &str| match kind {
+            "network" => json!({"Type": kind, "Action": action, "Actor": {"ID": "net", "Attributes": {"container": id}}}),
+            _ => json!({"Type": kind, "Action": action, "Actor": {"ID": id, "Attributes": {}}}),
+        };
+        let after = |events: &[(&str, &str)]| {
+            let mut c = Change::default();
+            events.iter().for_each(|(kind, action)| c.add(&event(kind, action, "a").to_string()));
+            (c.ids.len(), c.still.len(), c.left.len(), c.leaving())
+        };
+        let (ask, dont) = ((1, 0, 0, false), (0, 1, 0, false));
+        assert_eq!(after(&[("container", "create")]), dont);
+        assert_eq!(after(&[("container", "create"), ("network", "connect"), ("container", "start")]), ask);
+        assert_eq!(after(&[("network", "disconnect")]), (0, 0, 1, true), "it may end, or have been disconnected");
+        assert_eq!(after(&[("network", "disconnect"), ("container", "die"), ("container", "destroy")]), dont);
+        assert_eq!(after(&[("container", "die"), ("container", "start")]), ask, "it has been started again");
+        assert_eq!(after(&[("container", "start"), ("container", "die")]), dont);
+        assert_eq!(after(&[("network", "disconnect"), ("network", "connect")]), ask);
+        assert_eq!(after(&[("container", "health_status")]), ask);
+        assert!(!after(&[("network", "disconnect"), ("image", "pull")]).3);
     }
 
     #[test]

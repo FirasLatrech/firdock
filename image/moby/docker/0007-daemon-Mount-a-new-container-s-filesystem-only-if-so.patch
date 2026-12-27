@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 11:06:16 +0000
+Subject: [PATCH] daemon: Mount a new container's filesystem only if something
+ has to be done in it
+
+
+diff --git a/daemon/create_unix.go b/daemon/create_unix.go
+index 5dba30f..12ae964 100644
+--- a/daemon/create_unix.go
++++ b/daemon/create_unix.go
+@@ -33,8 +33,29 @@ func (daemon *Daemon) createContainerOSSpecificSettings(ctx context.Context, ctr
+ 	return nil
+ }
+ 
++// needsRootFS returns whether something in the container's filesystem has to be
++// looked at or made before it starts: a working directory, or volumes, which get
++// what the image has in their place.
++func needsRootFS(ctr *container.Container, config *containertypes.Config) bool {
++	if wd := ctr.Config.WorkingDir; wd != "" && filepath.Clean(wd) != "/" {
++		return true
++	}
++	if len(config.Volumes) > 0 {
++		return true
++	}
++	for _, mnt := range ctr.MountPoints {
++		if mnt.Volume != nil && mnt.Type == mounttypes.TypeVolume && mnt.CopyData {
++			return true
++		}
++	}
++	return false
++}
++
+ // createContainerVolumesOS performs host-OS specific volume creation
+ func (daemon *Daemon) createContainerVolumesOS(ctx context.Context, ctr *container.Container, config *containertypes.Config) error {
++	if !needsRootFS(ctr, config) {
++		return nil
++	}
+ 	if err := daemon.Mount(ctr); err != nil {
+ 		return err
+ 	}
+diff --git a/daemon/create_unix_test.go b/daemon/create_unix_test.go
+new file mode 100644
+index 0000000..a8b0097
+--- /dev/null
++++ b/daemon/create_unix_test.go
+@@ -0,0 +1,45 @@
++//go:build !windows
++
++package daemon
++
++import (
++	"testing"
++
++	containertypes "github.com/moby/moby/api/types/container"
++	mounttypes "github.com/moby/moby/api/types/mount"
++	"github.com/moby/moby/v2/daemon/container"
++	"github.com/moby/moby/v2/daemon/volume"
++	volumemounts "github.com/moby/moby/v2/daemon/volume/mounts"
++	"gotest.tools/v3/assert"
++	is "gotest.tools/v3/assert/cmp"
++)
++
++func TestNeedsRootFS(t *testing.T) {
++	var vol struct{ volume.Volume }
++	named := func(copyData bool) map[string]*volumemounts.MountPoint {
++		return map[string]*volumemounts.MountPoint{"/data": {Type: mounttypes.TypeVolume, Volume: vol, CopyData: copyData}}
++	}
++	for _, tc := range []struct {
++		doc     string
++		workDir string
++		volumes map[string]struct{}
++		mounts  map[string]*volumemounts.MountPoint
++		want    bool
++	}{
++		{doc: "nothing"},
++		{doc: "root as working directory", workDir: "/"},
++		{doc: "root in another way", workDir: "//."},
++		{doc: "working directory", workDir: "/app", want: true},
++		{doc: "relative working directory", workDir: "app", want: true},
++		{doc: "anonymous volume", volumes: map[string]struct{}{"/data": {}}, want: true},
++		{doc: "bind mount", mounts: map[string]*volumemounts.MountPoint{"/src": {Type: mounttypes.TypeBind, Source: "/src"}}},
++		{doc: "volume that gets the image's files", mounts: named(true), want: true},
++		{doc: "volume that doesn't", mounts: named(false)},
++	} {
++		t.Run(tc.doc, func(t *testing.T) {
++			config := &containertypes.Config{WorkingDir: tc.workDir, Volumes: tc.volumes}
++			ctr := &container.Container{Config: config, MountPoints: tc.mounts}
++			assert.Check(t, is.Equal(needsRootFS(ctr, config), tc.want))
++		})
++	}
++}

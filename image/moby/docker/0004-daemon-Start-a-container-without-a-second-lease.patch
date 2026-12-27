@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 10:33:35 +0000
+Subject: [PATCH] daemon: Start a container without a second lease
+
+
+diff --git a/daemon/start.go b/daemon/start.go
+index c979e0b..4af333e 100644
+--- a/daemon/start.go
++++ b/daemon/start.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	containerd "github.com/containerd/containerd/v2/client"
+ 	"github.com/containerd/containerd/v2/core/containers"
++	"github.com/containerd/containerd/v2/core/leases"
+ 	"github.com/containerd/log"
+ 	"github.com/moby/moby/api/types/events"
+ 	"github.com/moby/moby/v2/daemon/container"
+@@ -194,7 +195,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+ 		return err
+ 	}
+ 
+-	ctr, err := libcontainerd.ReplaceContainer(ctx, daemon.containerd, container.ID, spec, shim, createOptions, func(ctx context.Context, client *containerd.Client, c *containers.Container) error {
++	// The client takes out a lease of its own for as long as it creates the container, to protect what comes
++	// with it. That's only a record here, and the lease of the container's layer has the same ID.
++	ctr, err := libcontainerd.ReplaceContainer(leases.WithLease(ctx, container.ID), daemon.containerd, container.ID, spec, shim, createOptions, func(ctx context.Context, client *containerd.Client, c *containers.Container) error {
+ 		// Only set the image if we are using containerd for image storage.
+ 		// This is for metadata purposes only.
+ 		// Other lower-level components may make use of this information.

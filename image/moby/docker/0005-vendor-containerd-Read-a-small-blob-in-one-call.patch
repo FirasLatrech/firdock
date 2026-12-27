@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 10:35:12 +0000
+Subject: [PATCH] vendor: containerd: Read a small blob in one call
+
+
+diff --git a/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_reader.go b/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_reader.go
+index b591a77..a2b751a 100644
+--- a/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_reader.go
++++ b/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_reader.go
+@@ -17,10 +17,16 @@
+ package proxy
+ 
+ import (
++	"bytes"
+ 	"context"
++	"errors"
++	"io"
+ 
+ 	contentapi "github.com/containerd/containerd/api/services/content/v1"
++	"github.com/containerd/errdefs/pkg/errgrpc"
+ 	digest "github.com/opencontainers/go-digest"
++
++	"github.com/containerd/containerd/v2/core/content"
+ )
+ 
+ type remoteReaderAt struct {
+@@ -69,3 +75,42 @@ func (ra *remoteReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
+ func (ra *remoteReaderAt) Close() error {
+ 	return nil
+ }
++
++// smallBlob is what manifests and configs stay below. Reading all of one takes
++// a single call, where asking for its size first takes two.
++const smallBlob = 256 << 10
++
++type smallReaderAt struct {
++	*bytes.Reader
++}
++
++func (smallReaderAt) Close() error {
++	return nil
++}
++
++// readSmall reads a whole blob that is small according to its descriptor. It
++// returns nil if the blob is bigger than that.
++func (pcs *proxyContentStore) readSmall(ctx context.Context, dgst digest.Digest) (content.ReaderAt, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	// Without a size it's all there is, so a wrong size in the descriptor does no harm.
++	rc, err := pcs.client.Read(ctx, &contentapi.ReadContentRequest{Digest: dgst.String()})
++	if err != nil {
++		return nil, errgrpc.ToNative(err)
++	}
++
++	var all []byte
++	for {
++		resp, err := rc.Recv()
++		if errors.Is(err, io.EOF) {
++			return smallReaderAt{bytes.NewReader(all)}, nil
++		}
++		if err != nil {
++			return nil, errgrpc.ToNative(err)
++		}
++		all = append(all, resp.Data...)
++		if len(all) > smallBlob {
++			return nil, nil
++		}
++	}
++}
+diff --git a/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_store.go b/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_store.go
+index 1c1c1cf..d4b29dd 100644
+--- a/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_store.go
++++ b/vendor/github.com/containerd/containerd/v2/core/content/proxy/content_store.go
+@@ -117,6 +117,12 @@ func (pcs *proxyContentStore) Delete(ctx context.Context, dgst digest.Digest) er
+ 
+ // ReaderAt ignores MediaType.
+ func (pcs *proxyContentStore) ReaderAt(ctx context.Context, desc ocispec.Descriptor) (content.ReaderAt, error) {
++	if desc.Size > 0 && desc.Size <= smallBlob {
++		if ra, err := pcs.readSmall(ctx, desc.Digest); ra != nil || err != nil {
++			return ra, err
++		}
++	}
++
+ 	i, err := pcs.Info(ctx, desc.Digest)
+ 	if err != nil {
+ 		return nil, err

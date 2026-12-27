@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 10:42:58 +0000
+Subject: [PATCH] daemon: Tell who waits for the end of a container before
+ taking it down
+
+
+diff --git a/daemon/container/state.go b/daemon/container/state.go
+index 0bc84b6..11abb02 100644
+--- a/daemon/container/state.go
++++ b/daemon/container/state.go
+@@ -12,6 +12,12 @@ import (
+ 	libcontainerdtypes "github.com/moby/moby/v2/daemon/internal/libcontainerd/types"
+ )
+ 
++// WaitConditionEnded is met as soon as the container's process has ended and
++// all of its output has been delivered. Its network and mounts may still be
++// there for some milliseconds, so whoever asks for it has to see to it that
++// nobody trips over them. It's not part of the API.
++const WaitConditionEnded container.WaitCondition = "firdock-ended"
++
+ // State holds the current container state, and has methods to get and
+ // set the state. State is embedded in the [Container] struct.
+ //
+@@ -48,6 +54,7 @@ type State struct {
+ 
+ 	stopWaiters       []chan<- StateStatus
+ 	removeOnlyWaiters []chan<- StateStatus
++	endWaiters        []chan<- StateStatus
+ 
+ 	// The libcontainerd reference fields are unexported to force consumers
+ 	// to access them through the getter methods with multi-valued returns
+@@ -174,9 +181,12 @@ func (s *State) Wait(ctx context.Context, condition container.WaitCondition) <-c
+ 	// Removal wakes up both removeOnlyWaiters and stopWaiters
+ 	// Container could be removed while still in "created" state
+ 	// in which case it is never actually stopped
+-	if condition == container.WaitConditionRemoved {
++	switch condition {
++	case container.WaitConditionRemoved:
+ 		s.removeOnlyWaiters = append(s.removeOnlyWaiters, waitC)
+-	} else {
++	case WaitConditionEnded:
++		s.endWaiters = append(s.endWaiters, waitC)
++	default:
+ 		s.stopWaiters = append(s.stopWaiters, waitC)
+ 	}
+ 
+@@ -288,6 +298,23 @@ func (s *State) SetStopped(exitStatus *ExitStatus) {
+ 	s.ExitCode = exitStatus.ExitCode
+ 
+ 	s.notifyAndClear(&s.stopWaiters)
++	s.notifyAndClear(&s.endWaiters)
++}
++
++// EndAwaited returns whether someone waits for [WaitConditionEnded]. Take lock
++// before if state may be shared.
++func (s *State) EndAwaited() bool {
++	return len(s.endWaiters) > 0
++}
++
++// SetEnded tells those who wait for [WaitConditionEnded] how the process has
++// ended. The container still counts as running until [State.SetStopped]. Take
++// lock before if state may be shared.
++func (s *State) SetEnded(exitCode int, err error) {
++	for _, c := range s.endWaiters {
++		c <- StateStatus{exitCode: exitCode, err: err}
++	}
++	s.endWaiters = nil
+ }
+ 
+ // SetRestarting sets the container state to "restarting" without locking.
+@@ -307,6 +334,7 @@ func (s *State) SetRestarting(exitStatus *ExitStatus) {
+ 	s.ExitCode = exitStatus.ExitCode
+ 
+ 	s.notifyAndClear(&s.stopWaiters)
++	s.notifyAndClear(&s.endWaiters)
+ }
+ 
+ // SetError sets the container's error state. This is useful when we want to
+@@ -404,6 +432,7 @@ func (s *State) SetRemovalError(err error) {
+ 	s.Removed = true
+ 	s.notifyAndClear(&s.removeOnlyWaiters)
+ 	s.notifyAndClear(&s.stopWaiters)
++	s.notifyAndClear(&s.endWaiters)
+ 	s.Unlock()
+ }
+ 
+diff --git a/daemon/containerd/image_best_test.go b/daemon/containerd/image_best_test.go
+index f0d640b..5b92886 100644
+--- a/daemon/containerd/image_best_test.go
++++ b/daemon/containerd/image_best_test.go
+@@ -146,19 +146,19 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
+ 	ctx := namespaces.WithNamespace(t.Context(), "testing")
+ 	for name, imageFunc := range map[string]specialimage.SpecialImageFunc{
+ 		"one manifest":                specialimage.MultiLayer,
+-		"no layers":                   specialimage.EmptyFS,
+ 		"empty index":                 specialimage.EmptyIndex,
+ 		"index with config as target": specialimage.ConfigTarget,
+ 		"text plain":                  specialimage.TextPlain,
+-		"two platforms": func(dir string) (*ocispec.Index, error) {
+-			return specialimage.TwoPlatform(dir)
+-		},
++		"two platforms":               specialimage.TwoPlatform,
++		"index in an index":           indexInIndex,
++		"platforms only in configs":   withoutPlatforms,
+ 	} {
+ 		t.Run(name, func(t *testing.T) {
+ 			dir := t.TempDir()
+ 			idx, err := imageFunc(dir)
+ 			assert.NilError(t, err)
+ 			service := fakeImageService(t, ctx, &blobsDirContentStore{blobs: filepath.Join(dir, "blobs/sha256")})
++			found := 0
+ 			for _, img := range imagesFromIndex(idx) {
+ 				pm := service.matchRequestedOrDefault(platforms.OnlyStrict, nil)
+ 				want, wantErr := bestOfAll(ctx, service, img, pm)
+@@ -169,6 +169,10 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
+ 				}
+ 				assert.NilError(t, gotErr)
+ 				assert.Check(t, is.DeepEqual(got.Target(), want.Target()))
++				found++
++			}
++			if name == "index in an index" || name == "platforms only in configs" || name == "two platforms" {
++				assert.Check(t, found > 0)
+ 			}
+ 		})
+ 	}
+@@ -195,3 +199,42 @@ func TestBestPresentImageManifestAsksOnce(t *testing.T) {
+ 	assert.Check(t, is.DeepEqual(best.Target().Platform, &stored[0]))
+ 	assert.Check(t, is.Equal(cs.calls, 2), "the index and one manifest")
+ }
++
++// rewrap gives an image of two platforms another index.
++func rewrap(dir string, change func(*ocispec.Index)) (*ocispec.Index, error) {
++	top, err := specialimage.TwoPlatform(dir)
++	if err != nil {
++		return nil, err
++	}
++	blobs := filepath.Join(dir, "blobs/sha256")
++	b, err := os.ReadFile(filepath.Join(blobs, top.Manifests[0].Digest.Encoded()))
++	if err != nil {
++		return nil, err
++	}
++	var index ocispec.Index
++	if err := json.Unmarshal(b, &index); err != nil {
++		return nil, err
++	}
++	inner := top.Manifests[0]
++	change(&index)
++	if len(index.Manifests) == 0 {
++		index.Manifests = []ocispec.Descriptor{inner}
++	}
++	if b, err = json.Marshal(index); err != nil {
++		return nil, err
++	}
++	top.Manifests[0].Digest, top.Manifests[0].Size = digest.FromBytes(b), int64(len(b))
++	return top, os.WriteFile(filepath.Join(blobs, top.Manifests[0].Digest.Encoded()), b, 0o644)
++}
++
++func indexInIndex(dir string) (*ocispec.Index, error) {
++	return rewrap(dir, func(index *ocispec.Index) { index.Manifests = nil })
++}
++
++func withoutPlatforms(dir string) (*ocispec.Index, error) {
++	return rewrap(dir, func(index *ocispec.Index) {
++		for n := range index.Manifests {
++			index.Manifests[n].Platform = nil
++		}
++	})
++}
+diff --git a/daemon/internal/stream/streams.go b/daemon/internal/stream/streams.go
+index 928774f..566c587 100644
+--- a/daemon/internal/stream/streams.go
++++ b/daemon/internal/stream/streams.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"sync"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"github.com/containerd/containerd/v2/pkg/cio"
+ 	"github.com/containerd/log"
+@@ -164,6 +165,22 @@ func (c *Config) CopyToPipe(iop *cio.DirectIO) {
+ 	}
+ }
+ 
++// Drained waits until all output has been copied, but no longer than timeout.
++// Unlike [Config.Wait] it leaves the streams alone if that takes longer.
++func (c *Config) Drained(timeout time.Duration) bool {
++	done := make(chan struct{})
++	go func() {
++		c.wg.Wait()
++		close(done)
++	}()
++	select {
++	case <-done:
++		return true
++	case <-time.After(timeout):
++		return false
++	}
++}
++
+ // Wait for the stream to close
+ // Wait supports timeouts via the context to unblock and forcefully
+ // close the io streams
+diff --git a/daemon/monitor.go b/daemon/monitor.go
+index b2631c5..54f5db8 100644
+--- a/daemon/monitor.go
++++ b/daemon/monitor.go
+@@ -20,6 +20,11 @@ import (
+ 	"github.com/pkg/errors"
+ )
+ 
++// endedTimeout is how long those who wait for the end of a container's process
++// are kept waiting for its output. It takes longer if something else still has
++// the output open, and then they wait for the container to stop.
++const endedTimeout = 50 * time.Millisecond
++
+ func (daemon *Daemon) setStateCounter(c *container.Container) {
+ 	switch c.State.State() {
+ 	case containertypes.StatePaused:
+@@ -62,6 +67,12 @@ func (daemon *Daemon) handleContainerExit(c *container.Container, e *libcontaine
+ 	// container is started again.
+ 	daemon.stopHealthchecks(c)
+ 
++	if e != nil && c.State.EndAwaited() && c.StreamConfig.Drained(endedTimeout) {
++		// Closes the streams, so that attached clients are done as well.
++		c.Reset()
++		c.State.SetEnded(int(e.ExitCode), e.Error)
++	}
++
+ 	tsk, ok := c.State.Task()
+ 	if ok {
+ 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+diff --git a/daemon/server/router/container/container_routes.go b/daemon/server/router/container/container_routes.go
+index 3011ef9..b8809da 100644
+--- a/daemon/server/router/container/container_routes.go
++++ b/daemon/server/router/container/container_routes.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/moby/moby/api/types/container"
+ 	"github.com/moby/moby/api/types/mount"
+ 	"github.com/moby/moby/api/types/network"
++	containerpkg "github.com/moby/moby/v2/daemon/container"
+ 	"github.com/moby/moby/v2/daemon/internal/filters"
+ 	"github.com/moby/moby/v2/daemon/internal/runconfig"
+ 	"github.com/moby/moby/v2/daemon/internal/timestamp"
+@@ -428,6 +429,8 @@ func (c *containerRouter) postContainersWait(ctx context.Context, w http.Respons
+ 			case container.WaitConditionRemoved:
+ 				waitCondition = container.WaitConditionRemoved
+ 				legacyRemovalWaitPre134 = versions.LessThan(version, "1.34")
++			case containerpkg.WaitConditionEnded:
++				waitCondition = containerpkg.WaitConditionEnded
+ 			default:
+ 				return errdefs.InvalidParameter(errors.Errorf("invalid condition: %q", v))
+ 			}

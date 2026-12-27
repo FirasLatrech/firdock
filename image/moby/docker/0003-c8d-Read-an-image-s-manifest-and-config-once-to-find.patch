@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 10:33:34 +0000
+Subject: [PATCH] c8d: Read an image's manifest and config once to find its
+ snapshot
+
+
+diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
+index c59fa60..bb9a0e9 100644
+--- a/daemon/containerd/image_snapshot.go
++++ b/daemon/containerd/image_snapshot.go
+@@ -115,24 +115,22 @@ func (i *ImageService) getImageSnapshot(ctx context.Context, descriptor *ocispec
+ 		return "", errors.New("Running AI models directly by the Engine is not supported yet, please use 'docker model run' instead")
+ 	}
+ 
+-	unpacked, err := platformImg.IsUnpacked(ctx, i.snapshotter)
++	// Like platformImg.IsUnpacked, which would read the manifest again.
++	diffIDs, err := c8dimages.RootFS(ctx, i.content, cfgDesc)
+ 	if err != nil {
+ 		return "", err
+ 	}
+ 
+-	if !unpacked {
++	snapshot := identity.ChainID(diffIDs).String()
++	if _, err := i.snapshotterService(i.snapshotter).Stat(ctx, snapshot); err != nil {
++		if !cerrdefs.IsNotFound(err) {
++			return "", err
++		}
+ 		if err := platformImg.Unpack(ctx, i.snapshotter); err != nil {
+ 			return "", err
+ 		}
+ 	}
+ 
+-	diffIDs, err := platformImg.RootFS(ctx)
+-	if err != nil {
+-		return "", err
+-	}
+-
+-	snapshot := identity.ChainID(diffIDs).String()
+-
+ 	return snapshot, nil
+ }
+ 

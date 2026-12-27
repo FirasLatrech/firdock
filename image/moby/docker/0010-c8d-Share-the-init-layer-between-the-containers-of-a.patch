@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 11:09:23 +0000
+Subject: [PATCH] c8d: Share the init layer between the containers of an image
+
+
+diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
+index bb9a0e9..ca9ec46 100644
+--- a/daemon/containerd/image_snapshot.go
++++ b/daemon/containerd/image_snapshot.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/moby/moby/v2/daemon/internal/image"
+ 	"github.com/moby/moby/v2/daemon/internal/layer"
+ 	"github.com/moby/moby/v2/daemon/snapshotter"
++	"github.com/moby/moby/v2/dockerversion"
+ 	"github.com/moby/moby/v2/errdefs"
+ 	"github.com/opencontainers/image-spec/identity"
+ 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+@@ -70,10 +71,10 @@ func (i *ImageService) createLayer(descriptor *ocispec.Descriptor, layerName str
+ 	ctx = leases.WithLease(ctx, lease.ID)
+ 
+ 	if initFunc != nil {
+-		if err := i.prepareInitLayer(ctx, layerName, parentSnapshot, initFunc); err != nil {
++		parentSnapshot, err = i.initLayer(ctx, layerName, parentSnapshot, initFunc)
++		if err != nil {
+ 			return nil, err
+ 		}
+-		parentSnapshot = layerName + "-init"
+ 	}
+ 
+ 	sn := i.client.SnapshotService(i.StorageDriver())
+@@ -260,7 +261,33 @@ func (i *ImageService) ReleaseLayer(rwlayer container.RWLayer) error {
+ 	return nil
+ }
+ 
+-func (i *ImageService) prepareInitLayer(ctx context.Context, id string, parent string, setupInit func(string) error) error {
++// initLayer returns the snapshot with the mountpoints that containers need on
++// top of their image, which is the snapshot parent. It's the same for all
++// containers of an image, so the first one makes it, and it stays for as long
++// as parent does.
++func (i *ImageService) initLayer(ctx context.Context, id string, parent string, setupInit func(string) error) (string, error) {
++	if parent == "" || !i.idMapping.Empty() {
++		name := id + "-init"
++		return name, i.prepareInitLayer(ctx, id, name, parent, setupInit)
++	}
++
++	// Another version may put something else in it.
++	name := "init-" + dockerversion.Version + "-" + parent
++	sn := i.client.SnapshotService(i.StorageDriver())
++	if _, err := sn.Stat(ctx, name); err == nil || !cerrdefs.IsNotFound(err) {
++		return name, err
++	}
++	err := i.prepareInitLayer(ctx, id, name, parent, setupInit, snapshots.WithLabels(map[string]string{
++		"containerd.io/gc.bref.snapshot." + i.StorageDriver(): parent,
++	}))
++	if cerrdefs.IsAlreadyExists(err) {
++		// Another container was faster.
++		err = sn.Remove(ctx, id+"-init-key")
++	}
++	return name, err
++}
++
++func (i *ImageService) prepareInitLayer(ctx context.Context, id string, name string, parent string, setupInit func(string) error, opts ...snapshots.Opt) error {
+ 	sn := i.client.SnapshotService(i.StorageDriver())
+ 
+ 	mounts, err := sn.Prepare(ctx, id+"-init-key", parent)
+@@ -276,7 +303,7 @@ func (i *ImageService) prepareInitLayer(ctx context.Context, id string, parent s
+ 		}
+ 	}
+ 
+-	return sn.Commit(ctx, id+"-init", id+"-init-key")
++	return sn.Commit(ctx, name, id+"-init-key", opts...)
+ }
+ 
+ // calculateSnapshotParentUsage returns the usage of all ancestors of the

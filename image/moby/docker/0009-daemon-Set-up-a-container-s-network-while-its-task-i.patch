@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Sun, 27 Dec 2026 11:08:33 +0000
+Subject: [PATCH] daemon: Set up a container's network while its task is
+ created
+
+
+diff --git a/daemon/container_operations.go b/daemon/container_operations.go
+index 80079ed..589c003 100644
+--- a/daemon/container_operations.go
++++ b/daemon/container_operations.go
+@@ -43,7 +43,7 @@ func buildSandboxOptions(cfg *config.Config, ctr *container.Container) ([]libnet
+ 
+ 	if ctr.HostConfig.NetworkMode.IsHost() {
+ 		sboxOptions = append(sboxOptions, libnetwork.OptionUseDefaultSandbox())
+-	} else {
++	} else if !makesNetNS(cfg, ctr) {
+ 		// OptionUseExternalKey is mandatory for userns support.
+ 		// But optional for non-userns support
+ 		sboxOptions = append(sboxOptions, libnetwork.OptionUseExternalKey())
+diff --git a/daemon/start.go b/daemon/start.go
+index 4af333e..1c1087e 100644
+--- a/daemon/start.go
++++ b/daemon/start.go
+@@ -174,6 +174,8 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+ 		return errdefs.System(err)
+ 	}
+ 
++	joinOwnNetNS(&daemonCfg.Config, container, spec)
++
+ 	if resetRestartManager {
+ 		container.ResetRestartManager(true)
+ 		container.HasBeenManuallyStopped = false
+@@ -225,11 +227,15 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+ 		}
+ 	}()
+ 
++	waitForNetwork := daemon.setupNetworkWithTask(ctx, &daemonCfg.Config, container, spec)
++
+ 	startupTime := time.Now()
+ 	// TODO(mlaventure): we need to specify checkpoint options here
+ 	tsk, err := ctr.NewTask(context.WithoutCancel(ctx), // passing a cancelable ctx caused integration tests to be stuck in the cleanup phase
+ 		checkpointDir, container.StreamConfig.Stdin() != nil || container.Config.Tty,
+ 		container.InitializeStdio)
++	// Without a task too, because what's cleaned up after an error mustn't be in the making.
++	networkErr := waitForNetwork()
+ 	if err != nil {
+ 		return setExitCodeFromError(container.State.SetExitCode, err)
+ 	}
+@@ -242,6 +248,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+ 		}
+ 	}()
+ 
++	if networkErr != nil {
++		return networkErr
++	}
+ 	if err := daemon.initializeCreatedTask(ctx, &daemonCfg.Config, tsk, container, spec); err != nil {
+ 		return err
+ 	}
+diff --git a/daemon/start_linux.go b/daemon/start_linux.go
+index eb7cba6..41e69ae 100644
+--- a/daemon/start_linux.go
++++ b/daemon/start_linux.go
+@@ -3,6 +3,7 @@ package daemon
+ import (
+ 	"context"
+ 	"fmt"
++	"strings"
+ 
+ 	"github.com/moby/moby/v2/daemon/config"
+ 	"github.com/moby/moby/v2/daemon/container"
+@@ -21,7 +22,7 @@ func (daemon *Daemon) initializeCreatedTask(
+ 	ctr *container.Container,
+ 	spec *specs.Spec,
+ ) error {
+-	if ctr.Config.NetworkDisabled {
++	if ctr.Config.NetworkDisabled || hasOwnNetNS(ctr, spec) {
+ 		return nil
+ 	}
+ 	nspath, ok := oci.NamespacePath(spec, specs.NetworkNamespace)
+@@ -34,6 +35,10 @@ func (daemon *Daemon) initializeCreatedTask(
+ 			return errdefs.System(err)
+ 		}
+ 	}
++	return daemon.setupNetwork(ctx, cfg, ctr)
++}
++
++func (daemon *Daemon) setupNetwork(ctx context.Context, cfg *config.Config, ctr *container.Container) error {
+ 	if err := daemon.runInNetNS(func() error {
+ 		return daemon.allocateNetwork(ctx, cfg, ctr)
+ 	}); err != nil {
+@@ -41,3 +46,66 @@ func (daemon *Daemon) initializeCreatedTask(
+ 	}
+ 	return nil
+ }
++
++// makesNetNS returns whether the container's sandbox makes its network
++// namespace. The network can then be set up while the runtime creates the
++// container, instead of afterwards in a namespace that the runtime has made.
++func makesNetNS(cfg *config.Config, ctr *container.Container) bool {
++	if !ctr.HostConfig.NetworkMode.IsPrivate() {
++		return false
++	}
++	if cfg.RemappedRoot != "" && ctr.HostConfig.UsernsMode.IsPrivate() {
++		// It has to belong to the container's user namespace.
++		return false
++	}
++	if cfg.Experimental {
++		// Checkpoints expect the runtime's.
++		return false
++	}
++	for name := range ctr.HostConfig.Sysctls {
++		// The runtime sets them, and some must be set before there are interfaces.
++		if strings.HasPrefix(name, "net.") {
++			return false
++		}
++	}
++	switch name := ctr.HostConfig.Runtime; name {
++	case "", config.StockRuntimeName:
++		return true
++	default:
++		// Others than those like runc may need the network to come later.
++		rt, ok := cfg.Runtimes[name]
++		return ok && rt.Type == ""
++	}
++}
++
++// joinOwnNetNS makes the runtime use the network namespace of the container's
++// sandbox.
++func joinOwnNetNS(cfg *config.Config, ctr *container.Container, spec *specs.Spec) {
++	if ctr.Config.NetworkDisabled || !makesNetNS(cfg, ctr) {
++		return
++	}
++	for i, ns := range spec.Linux.Namespaces {
++		if ns.Type == specs.NetworkNamespace && ns.Path == "" {
++			spec.Linux.Namespaces[i].Path = ctr.NetworkSettings.SandboxKey
++		}
++	}
++}
++
++func hasOwnNetNS(ctr *container.Container, spec *specs.Spec) bool {
++	nspath, ok := oci.NamespacePath(spec, specs.NetworkNamespace)
++	return ok && nspath != "" && nspath == ctr.NetworkSettings.SandboxKey
++}
++
++// setupNetworkWithTask sets up the network of a container with a network
++// namespace of its own while its task is created. The function it returns waits
++// for that. For any other container [Daemon.initializeCreatedTask] does it.
++func (daemon *Daemon) setupNetworkWithTask(ctx context.Context, cfg *config.Config, ctr *container.Container, spec *specs.Spec) (wait func() error) {
++	if ctr.Config.NetworkDisabled || !hasOwnNetNS(ctr, spec) {
++		return func() error { return nil }
++	}
++	done := make(chan error, 1)
++	go func() {
++		done <- daemon.setupNetwork(ctx, cfg, ctr)
++	}()
++	return func() error { return <-done }
++}
+diff --git a/daemon/start_notlinux.go b/daemon/start_notlinux.go
+index 7dc01de..af178ab 100644
+--- a/daemon/start_notlinux.go
++++ b/daemon/start_notlinux.go
+@@ -16,3 +16,11 @@ import (
+ func (daemon *Daemon) initializeCreatedTask(ctx context.Context, cfg *config.Config, tsk types.Task, container *container.Container, spec *specs.Spec) error {
+ 	return nil
+ }
++
++func makesNetNS(*config.Config, *container.Container) bool { return false }
++
++func joinOwnNetNS(*config.Config, *container.Container, *specs.Spec) {}
++
++func (daemon *Daemon) setupNetworkWithTask(context.Context, *config.Config, *container.Container, *specs.Spec) (wait func() error) {
++	return func() error { return nil }
++}
