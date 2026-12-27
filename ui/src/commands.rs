@@ -74,11 +74,17 @@ pub fn install(cx: &mut App) {
     cx.set_menus(menus());
 }
 
+/// Does something to the window itself. The action comes while the window is busy handling a key or a menu, and it
+/// can't be reached a second time then, so it waits until that's over.
 fn in_window<A: Action>(cx: &mut App, f: impl Fn(&A, &mut Window) + 'static) {
+    let f = std::rc::Rc::new(f);
     cx.on_action(move |a: &A, cx| {
-        if let Some(w) = cx.active_window().or(cx.windows().first().copied()) {
-            let _ = w.update(cx, |_, window, _| f(a, window));
-        }
+        let (f, a) = (f.clone(), a.boxed_clone());
+        cx.defer(move |cx| {
+            if let (Some(w), Some(a)) = (cx.active_window().or(cx.windows().first().copied()), a.as_any().downcast_ref::<A>()) {
+                let _ = w.update(cx, |_, window, _| f(a, window));
+            }
+        });
     });
 }
 
@@ -178,6 +184,7 @@ pub fn keys_for(action: &dyn Action, window: &Window) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::prelude::*;
 
     // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
     #[::core::prelude::v1::test]
@@ -199,6 +206,27 @@ mod tests {
                 assert!(spare || listed.iter().any(|a| a.partial_eq(b.action())), "{keys} isn't in a menu");
             }
         });
+    }
+
+    /// Through the window's own keys, because that's when it can't be reached directly.
+    #[::core::prelude::v1::test]
+    fn the_window_closes_with_its_key() {
+        struct Empty(FocusHandle);
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.0)
+            }
+        }
+        let mut app = TestAppContext::single();
+        app.update(install);
+        let (_, cx) = app.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus);
+            Empty(focus)
+        });
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(cx.cx.windows().len(), 0, "⌘W didn't close the window");
     }
 
     #[::core::prelude::v1::test]

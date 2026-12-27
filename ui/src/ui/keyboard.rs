@@ -42,6 +42,9 @@ impl Root {
         } else if self.resources {
             self.resources = false;
         } else if self.toast.take().is_some() {
+        } else if self.list_focus.is_focused(window) {
+            // In the list it shows everything again.
+            self.search_input.update(cx, |i, cx| i.clear(cx));
         } else {
             window.focus(&self.list_focus);
         }
