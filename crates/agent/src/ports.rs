@@ -54,13 +54,14 @@ pub async fn load(program: &str, args: &[&str], rules: &str) -> bool {
     load.await.is_some()
 }
 
-// What comes to the VM's address. firdock-init leads there, and each load replaces what was in these chains.
-fn doors(vm: Ipv4Addr) -> String {
+// What comes to the VM's address. Loading them again replaces what's in the chains.
+fn doors(vm: Ipv4Addr, first: bool) -> String {
     let mac = crate::address::mac(vm);
+    let ways = if first { format!(":{CHAIN} - [0:0]\n-I PREROUTING -j FIRDOCK-IN\n-A POSTROUTING -j FIRDOCK-OUT\n") } else { String::new() };
     // Published ports are for the Mac only, because other VMs share its virtual network. And the container
     // answers on the network it was reached through, whatever its default route is.
     format!(
-        "*nat\n:FIRDOCK-IN - [0:0]\n:FIRDOCK-OUT - [0:0]\n\
+        "*nat\n:FIRDOCK-IN - [0:0]\n:FIRDOCK-OUT - [0:0]\n{ways}\
          -A FIRDOCK-IN -d {vm} -p tcp --dport 80 -j REDIRECT --to-ports {}\n\
          -A FIRDOCK-IN -d {vm} -p tcp --dport 443 -j REDIRECT --to-ports {}\n\
          -A FIRDOCK-IN -s {mac} -d {vm} -p tcp -j {CHAIN}\n\
@@ -75,23 +76,28 @@ pub fn address() -> Option<Ipv4Addr> {
     *ADDRESS.lock().unwrap()
 }
 
-/// Keeps them at the address that the VM has.
-pub async fn follow() {
-    let mut address = crate::address::changes();
-    loop {
-        let vm = *address.borrow_and_update();
-        if let Some(vm) = vm {
-            if !load("iptables-restore", &["-w", "--noflush"], &doors(vm)).await {
-                eprintln!("agent: couldn't open the VM's address for domains and direct ports");
-            }
-            // The Mac may use it from now on.
-            *ADDRESS.lock().unwrap() = Some(vm);
-            crate::state::changed();
-        }
-        if address.changed().await.is_err() {
-            return;
-        }
+async fn open_at(vm: Ipv4Addr, first: bool) {
+    if !load("iptables-restore", &["-w", "--noflush"], &doors(vm, first)).await {
+        eprintln!("agent: couldn't open the VM's address for domains and direct ports");
     }
+    // The Mac may use it from now on.
+    *ADDRESS.lock().unwrap() = Some(vm);
+    crate::state::changed();
+}
+
+/// Opens them once the VM has an address, and again wherever it moves.
+pub async fn open() {
+    let mut address = crate::address::changes();
+    let Ok(Some(vm)) = address.wait_for(Option::is_some).await.map(|vm| *vm) else { return };
+    open_at(vm, true).await;
+    tokio::spawn(async move {
+        while address.changed().await.is_ok() {
+            let vm = *address.borrow_and_update();
+            if let Some(vm) = vm {
+                open_at(vm, false).await;
+            }
+        }
+    });
 }
 
 /// Points the chain at these containers. Says which ports the Mac may use this way: none if it failed.

@@ -283,6 +283,7 @@ pub async fn run() {
     let (ca_cert, ca_key) = load_or_create_ca();
     CA_PEM.set(ca_cert.clone()).ok();
     let table: Table = Default::default();
+    crate::ports::open().await;
     let t = table.clone();
     tokio::spawn(crate::state::watch_docker(move |containers| *t.write().unwrap() = build_table(containers)));
 

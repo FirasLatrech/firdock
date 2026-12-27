@@ -57,23 +57,21 @@ ulimit -n 1048576
 
 # Bridge for Linux machines. They get fixed addresses from dnsmasq once the data disk is up.
 ip link add firdock0 type bridge
-ip addr add 198.19.249.1/32 dev firdock0
-ip addr add 198.19.250.1/24 dev firdock0
+# Leads containers and machines to the Mac (crates/agent/src/localhost.rs).
 ip addr add 198.19.249.2/32 dev firdock0
+ip addr add 198.19.250.1/24 dev firdock0
+# The containers' DNS server. On lo it would count as an address of this machine, and `docker swarm init` couldn't
+# tell which one to use.
+ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
-# Other VMs share the Mac's virtual network. For them this one is no way to anywhere: from there only answers and
-# what's meant for a published port go on. All else is allowed here, because Docker can keep its own rules in
-# nftables, and then a packet has to pass both. The agent fills the empty chains (ports.rs).
+# The container DNS isn't for other VMs on the Mac's virtual network.
 iptables-restore <<RULES
 *nat
-:FIRDOCK-IN - [0:0]
-:FIRDOCK-OUT - [0:0]
-:FIRDOCK-PORTS - [0:0]
--A PREROUTING -j FIRDOCK-IN
 -A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
--A POSTROUTING -j FIRDOCK-OUT
 COMMIT
 *filter
+# For other VMs this one is no way to anywhere: from there only answers, and what's meant for a published port, go
+# on. All else is allowed here, because Docker can keep its own rules in nftables, and then a packet has to pass both.
 -A FORWARD -i eth0 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP
 -A INPUT -i eth0 -d 198.19.249.1 -j DROP
 COMMIT

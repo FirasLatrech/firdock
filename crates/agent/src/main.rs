@@ -155,7 +155,11 @@ fn dockerd_args() -> Vec<String> {
         eprintln!("agent: Docker's settings: {e}");
     }
     let mut args = vec!["--config-file".to_string(), config];
-    // What `--add-host name:host-gateway` stands for. Docker itself would take the VM for the host.
+    // Someone's own settings needn't say how containers find the Mac. By name, our DNS server knows, and with
+    // `--add-host name:host-gateway` Docker would lead them to the VM.
+    if !s.text.contains("\"dns\"") {
+        args.extend(["--dns", DNS_ADDR.split(':').next().unwrap_or_default()].map(String::from));
+    }
     if !s.text.contains("\"host-gateway-ip") {
         args.extend(["--host-gateway-ip".to_string(), localhost::ADDRESS.to_string()]);
     }
@@ -666,7 +670,6 @@ where
 async fn agent() {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(RUN_DIR);
     tokio::spawn(run_engine());
-    tokio::spawn(ports::follow());
     tokio::spawn(async {
         if let Err(e) = localhost::run().await {
             eprintln!("agent: containers can't reach the Mac's localhost: {e}");

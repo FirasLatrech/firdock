@@ -106,8 +106,8 @@ table ip {TABLE} {{
     }}
     chain enters {{
         type filter hook input priority filter;
-        ip daddr {ADDRESS} meta l4proto tcp ct status & dnat == 0 reject with tcp reset
-        ip daddr {ADDRESS} meta l4proto udp meta mark {NOBODY} reject
+        ip daddr {ADDRESS} meta mark {NOBODY} meta l4proto tcp reject with tcp reset
+        ip daddr {ADDRESS} meta mark {NOBODY} reject
     }}
 }}
 "#
