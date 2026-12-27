@@ -94,6 +94,11 @@ pub async fn serve(mut s: UnixStream) {
         "exec" => return exec(req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
+    // These change nothing, so there's nothing to wait for. While something writes a lot, the disk takes seconds.
+    if matches!(op.as_str(), "list" | "docker_state" | "info" | "files" | "read_file") {
+        send(&mut s, reply).await;
+        return;
+    }
     // Like Docker's answers, this one comes when what it's about is on disk.
     let reply = crate::late::on_disk().await.map_or_else(|e| json!({"error": e.to_string()}), |_| reply);
     send(&mut s, reply).await;
