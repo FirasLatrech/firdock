@@ -619,7 +619,7 @@ async fn dial(mut s: VsockStream) {
         ["svc", "udp", addr] => {
             let Ok(up) = UdpSocket::bind("0.0.0.0:0").await else { return };
             if up.connect(addr).await.is_ok() {
-                let _ = relay_udp(s, up).await;
+                relay::datagrams(up, s).await;
             }
         }
         ["localhost", id] => localhost::connected(id, s),

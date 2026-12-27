@@ -358,6 +358,12 @@ mod tests {
 
     const ID: &str = "ac6776c67a799763963e1024d05857ee31a940e116983d6d3837464e08dff91a";
 
+    // They all look at one list of containers, so only one of them may at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn post(path: &str, body: &str) -> Vec<u8> {
         format!("POST /v1.47{path} HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
     }
@@ -368,6 +374,7 @@ mod tests {
 
     #[test]
     fn a_brief_container_from_create_to_removal() {
+        let _alone = alone();
         let (mut t, mut other) = (Talk::default(), Talk::default());
         let ask = post("/containers/create?name=job", r#"{"Image":"x","HostConfig":{"AutoRemove":true,"Binds":["/Users/me/a:/a"]}}"#);
         assert_eq!(t.ask(ask.clone()), (ask, false));
@@ -396,6 +403,7 @@ mod tests {
 
     #[test]
     fn whatever_else_takes_the_usual_way() {
+        let _alone = alone();
         let disk = |ask: Vec<u8>| {
             let mut t = Talk::default();
             t.ask(ask);
@@ -425,6 +433,7 @@ mod tests {
 
     #[test]
     fn a_request_that_takes_over_the_connection() {
+        let _alone = alone();
         let exec = |head: &str| format!("POST /v1.47/exec/abc/start HTTP/1.1\r\n{head}Content-Length: 2\r\n\r\n{{}}").into_bytes();
         for head in ["Upgrade: tcp\r\n", ""] {
             let mut t = Talk::default();
@@ -450,6 +459,7 @@ mod tests {
 
     #[test]
     fn requests_can_come_in_pieces() {
+        let _alone = alone();
         let whole = post("/containers/create", r#"{"HostConfig":{"AutoRemove":true}}"#);
         let id = "c".repeat(64);
         for cut in 1..whole.len() {
@@ -467,6 +477,7 @@ mod tests {
 
     #[test]
     fn what_others_could_want_is_given_back_first() {
+        let _alone = alone();
         let c = |v: Value| claims(&v);
         let usual = json!({"HostConfig": {"PortBindings": {}, "PublishAllPorts": false, "PidMode": ""}, "NetworkingConfig": {"EndpointsConfig": {"default": {"IPAMConfig": null, "Aliases": null}}}});
         assert!(!c(json!({})) && !c(usual));
@@ -486,6 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_waits_for_what_ends_later() {
+        let _alone = alone();
         let (first, later) = ("e".repeat(64), "f".repeat(64));
         let ended = |id: &str| BRIEF.lock().unwrap().insert(id.to_string(), Brief { name: String::new(), keeps: false, claims: false, ended: Some(Instant::now()) });
         ended(&first);
@@ -499,6 +511,7 @@ mod tests {
 
     #[test]
     fn what_stays_is_kept() {
+        let _alone = alone();
         let k = |h: Value| keeps(&json!({"HostConfig": h}));
         assert!(!k(json!({})) && !k(json!({"Binds": null, "Mounts": [], "VolumesFrom": null})));
         assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock", "/run/host-services/ssh-auth.sock:/agent"]})));

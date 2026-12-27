@@ -98,6 +98,15 @@ ssh ubuntu@firdock
 
 Add `--arch amd64` for an x86 machine through Rosetta, and `--platform linux/amd64` for x86 containers. arm/v7, arm/v6, 386, ppc64le, riscv64 and s390x run through QEMU, much slower.
 
+Kubernetes is one command, and nothing of it runs or takes memory before that:
+
+```bash
+firdock k8s start
+firdock kubectl get pods -A
+```
+
+It's [k3s](https://k3s.io) on Docker, so images you've built are there without a registry. Services of type `LoadBalancer`, `NodePort`s and `Ingress` answer on `localhost`. `firdock k8s kubeconfig --merge` adds it to your own kubeconfig, and `--unmerge` takes it out. The first start downloads 85 MB into the VM. An empty cluster takes about 200 MB more memory and 3 to 4% of a core. `firdock k8s stop` keeps everything, and `delete` removes it.
+
 Copy your work from OrbStack or Docker Desktop. See the sizes first, because a selection that doesn't fit the Mac's free disk with a 5 GB margin is refused:
 
 ```bash
@@ -161,6 +170,7 @@ What else there is, each with what it checks in its first lines:
 | --- | --- |
 | `e2e-compat.sh` | What other tools expect of Docker: old clients, swarm, its socket by its Mac path |
 | `e2e-engine.sh` | What our changes to Docker's engine could break |
+| `e2e-k8s.sh` | Kubernetes. It downloads k3s into the VM the first time |
 | `e2e-robust.sh` | Crashes, full disks, taken ports and damaged files. It starts VMs of its own |
 | `e2e-setup.sh`, `e2e-mac-settings.sh` | Setup and undo, the Mac's proxy, certificates and SSH keys, all with stand-ins for macOS |
 | `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py` | The app, driven without a window. Build it with `cargo build --features drive` in `ui`. `PATIENCE=4` gives a busy Mac more time |
@@ -268,7 +278,7 @@ Measured idle on an M-series Mac, with nothing running, as the footprint macOS c
 - **Emulation:** x86 Elasticsearch from 8.15 doesn't start under Rosetta. Use its arm64 image.
 - **Machines:** NixOS isn't supported, and cloning copies every file, which takes 12 seconds and more for a machine with 80,000 files. The app doesn't offer `firdock setup ssh` yet.
 - **App:** VoiceOver can't read it yet.
-- **Not built yet:** Kubernetes.
+- **Kubernetes:** network policies aren't enforced, and there's no metrics server. Helm hasn't been tried.
 
 What was tried with real projects is in [docs/compatibility.md](docs/compatibility.md), and what was broken on purpose in [docs/robustness.md](docs/robustness.md).
 
