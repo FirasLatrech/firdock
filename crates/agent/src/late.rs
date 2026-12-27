@@ -99,10 +99,10 @@ pub fn start(on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Docker's settings have changed, and open another door.
-pub fn stop() {
+/// Asked whenever Docker starts: with settings that open another door, nothing may be late.
+pub fn follow(only_door: bool) {
     if PENDING.get().is_some() {
-        let _ = fs::write(SYNC_LATE, "0");
+        let _ = fs::write(SYNC_LATE, if only_door { "1" } else { "0" });
     }
 }
 

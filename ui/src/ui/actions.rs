@@ -1,4 +1,5 @@
 //! Making, changing and tidying things: what those screens remember, and the list of everything that runs.
+use super::kit::Ask;
 use super::*;
 use crate::work::{Ended, Job, Problem, Remedy, State, Work};
 
@@ -54,6 +55,24 @@ impl Actions {
     }
 }
 
+/// Quits the app, or asks first while something is running, which that would cut off. Every way to quit leads here.
+pub fn quit(cx: &mut App) {
+    if Work::shared(cx).read(cx).running().next().is_none() {
+        return cx.quit();
+    }
+    crate::open_window(cx);
+    if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<Root>()) {
+        let _ = w.update(cx, |t, _, cx| t.ask_quit(cx));
+    }
+}
+
+/// Waits until nothing is running.
+pub(super) async fn idle(cx: &mut AsyncApp) {
+    while cx.update(|cx| Work::shared(cx).read(cx).running().next().is_some()).unwrap_or(false) {
+        cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 impl Root {
     /// The button over the list that makes something new.
     pub(super) fn new_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -66,6 +85,49 @@ impl Root {
         };
         let root = cx.entity();
         Some(menu::button(icon_button("new-thing", "plus", 14., "New"), move |_, cx| root.update(cx, items)).into_any_element())
+    }
+
+    /// Whether nothing is being done with this. If something is, says so: what someone has confirmed may not just
+    /// not happen.
+    pub(super) fn free_for(&mut self, about: &About, cx: &mut Context<Self>) -> bool {
+        let title = self.actions.work.read(cx).doing(about).map(|j| j.title.clone());
+        if let Some(t) = &title {
+            self.say_busy(t, cx);
+        }
+        title.is_none()
+    }
+
+    pub(super) fn say_busy(&mut self, doing: &str, cx: &mut Context<Self>) {
+        self.show_problem(Problem::new("Nothing was changed", format!("This isn't finished yet: {doing}. Try again after that.")), cx);
+    }
+
+    fn ask_quit(&mut self, cx: &mut Context<Self>) {
+        let running = self.actions.work.read(cx).running().map(|j| j.title.to_string()).collect();
+        self.ask(
+            Ask {
+                title: format!("Quit {} now?", crate::channel::name()),
+                words: "This is still running. It's stopped first, so it won't be finished. Containers keep running.".into(),
+                lists: vec![(String::new(), running, false)],
+                extra: None,
+                go: "Stop and quit".into(),
+                go_extra: None,
+                act: std::rc::Rc::new(|t, _, _, cx| t.stop_and_quit(cx)),
+            },
+            cx,
+        );
+    }
+
+    /// Every job gets to tidy up: a half copied volume is deleted, and a container that was being updated is back.
+    fn stop_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.actions.work.clone().update(cx, |w, cx| {
+            let running: Vec<u64> = w.running().map(|j| j.id).collect();
+            running.into_iter().for_each(|id| w.cancel(id, cx));
+        });
+        cx.spawn(async move |_, cx| {
+            idle(cx).await;
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
     }
 
     pub(super) fn show_problem(&mut self, p: Problem, cx: &mut Context<Self>) {
@@ -82,13 +144,18 @@ impl Root {
         let active = window.is_window_active();
         if !std::mem::replace(&mut self.actions.active, active) && active {
             self.load_details(cx);
+            if self.unmeasured && self.section == Section::Volumes {
+                self.refresh.unbounded_send(()).ok();
+            }
         }
         [self.render_work(cx), self.render_pull_sheet(window, cx), self.render_run_sheet(window, cx), self.render_rename(window, cx), self.render_new_volume(window, cx), self.render_ask(window, cx)].into_iter().flatten().collect()
     }
 
-    /// Called when the lists have changed.
-    pub(super) fn lists_changed(&mut self, cx: &mut Context<Self>) {
-        self.clean_up_changed(cx);
+    /// Called when the lists have changed. Without news that's only how long ago something was.
+    pub(super) fn lists_changed(&mut self, news: bool, cx: &mut Context<Self>) {
+        if news {
+            self.clean_up_changed(cx);
+        }
         self.show_expected(cx);
     }
 
@@ -356,5 +423,52 @@ impl Root {
             Remedy::CleanUp => button(id, "Clean up", true).on_click(cx.listener(|t, _, _, cx| t.open_clean_up(cx))),
         };
         Some(button.cursor_pointer().into_any_element())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::work::{Outcome, Report};
+
+    /// A job that only ends when it's canceled.
+    pub fn endless(r: &Report) -> Outcome {
+        while !r.cancel.canceled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(Problem::new("Canceled", ""))
+    }
+
+    #[::core::prelude::v1::test]
+    fn quitting_asks_first_while_something_runs() {
+        let mut app = TestAppContext::single();
+        app.executor().allow_parking();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.defer(quit));
+        cx.run_until_parked();
+        root.update(cx, |t, cx| {
+            assert!(t.actions.ask.is_none(), "with nothing running there's nothing to ask");
+            t.actions.work.clone().update(cx, |w, cx| w.start(About::Volume("a".into()), "Cloning a", cx, endless));
+        });
+        cx.update(|_, cx| cx.defer(quit));
+        cx.run_until_parked();
+        root.update(cx, |t, cx| {
+            assert_eq!(t.actions.ask.take().expect("a question").lists[0].1, ["Cloning a"]);
+            assert_eq!(t.actions.work.read(cx).running().count(), 1, "asking stops nothing");
+            t.stop_and_quit(cx);
+        });
+        let busy = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            root.read_with(cx, |t, cx| t.actions.work.read(cx).running().count() > 0)
+        };
+        for _ in 0..200 {
+            if !busy(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the job still runs");
     }
 }

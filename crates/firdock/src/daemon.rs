@@ -1001,7 +1001,6 @@ pub async fn run(p: Paths) -> Result<(), String> {
     std::fs::write(format!("{}/run/daemon.pid", p.home), std::process::id().to_string()).map_err(|e| home::unusable(&p, &e))?;
     home::check_image(&p)?;
     let mut settings = Settings::load(&p.home);
-    let format_data = disk::prepare(&p.data, settings.chosen("disk_gib"), settings.number("disk_gib"))?;
 
     let (control, docker) = listeners(&p).map_err(|e| home::unusable(&p, &e))?;
     let asleep = std::env::var_os(ASLEEP).is_some();
@@ -1037,6 +1036,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         settings = Settings::load(&p.home);
     }
 
+    let format_data = disk::prepare(&p.data, settings.chosen("disk_gib"), settings.number("disk_gib"))?;
     let mut lender = lend::start();
     let mut cfg = Config {
         kernel: p.kernel.clone(),
@@ -1146,7 +1146,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
             r = idle_engine(&vm, &guest, &activity, engine.idle_secs.subscribe()) => r,
             _ = &mut serving => break None,
             _ = watch_vm(&vm) => break Some("the old one stopped by itself"),
-            ended = engine.pulse.follow(&p, &engine.problems, |line| control_call(&vm, line)) => break Some(match ended {
+            ended = engine.pulse.follow(&p, &engine.problems, || guest.borrow()["cuts"].as_u64().unwrap_or(0), |line| control_call(&vm, line)) => break Some(match ended {
                 Ended::StartedOver => "Linux in the old one crashed",
                 Ended::CanBeWritten => "Docker's disk couldn't be written, and now it can",
                 Ended::DriveGone => {

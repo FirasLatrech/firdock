@@ -94,7 +94,8 @@ if part crashes; then
     check "a VM that keeps ending stays off" "3 times within 10 minutes" status
     # A new folder: Linux is told to format its disk, and mustn't do it again when it starts over.
     export FIRDOCK_HOME="$T/new" DOCKER_HOST="unix://$T/new/run/docker.sock"; start >/dev/null; docker load -q -i "$T/alpine.tar" >/dev/null; dk run --rm -v keep:/v alpine:3.23 sh -c 'echo precious > /v/f'
-    docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c 'echo c > /proc/sysrq-trigger' >/dev/null 2>&1 & sleep 3; status >/dev/null; sleep 1; until_ok 30 running; kill $! 2>/dev/null
+    docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m sh -c 'echo c > /proc/sysrq-trigger' >/dev/null 2>&1 & PANIC=$!
+    until_ok 60 sh -c "'$D' status | grep -q crashed"; until_ok 30 running; kill $PANIC 2>/dev/null
     check "a panic of Linux is noticed" "Linux in the old one crashed" status
     check "and explained" "sysrq triggered crash" status
     check "a new disk survives it" "precious" dk run --rm -v keep:/v alpine:3.23 cat /v/f
@@ -121,6 +122,16 @@ if part space; then
     small() { [ "$(size)" -lt $1 ]; }
     before=$(size); dk run --rm -v big:/b alpine:3.23 sh -c 'head -c 600m /dev/urandom > /b/x; sync'; dk volume rm big >/dev/null
     until_ok 15 small $((before+150)); check "deleted space goes back to the Mac" "yes" sh -c "[ $(size) -lt $((before+150)) ] && echo yes || echo $before $(size)"
+    back() { until_ok 15 small $((before+150)); if small $((before+150)); then echo yes; else echo "$before MB before, $(size) MB now"; fi; }
+    # What the app asks when someone has deleted something and waits for the space.
+    trim() { python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"trim\n"); s.recv(100)' "$FIRDOCK_HOME/run/control.sock"; }
+    fill() { dk exec big sh -c 'head -c 400m /dev/urandom > /x; sync'; }
+    for v in one two; do dk run --rm -v $v:/b alpine:3.23 sh -c 'head -c 400m /dev/urandom > /b/x; sync'; done; dk volume rm one two >/dev/null
+    check "also of two volumes in a row" "yes" back
+    dk run -d --name big alpine:3.23 sleep 999 >/dev/null
+    fill; dk exec big truncate -s 0 /x; trim; check "and what was freed in a container just before the app asks" "yes" back
+    fill; trim; dk exec big truncate -s 0 /x; sleep 1; status >/dev/null; check "or just after" "yes" back
+    dk rm -f big >/dev/null
     stop >/dev/null; FIRDOCK_DISK_GIB=16 start >/dev/null
     check "the disk can be made larger" "16777216" vm 'echo $(($(cat /sys/class/block/vdb/size)/2)); df -k /data | awk "END{exit \$2 < 16000000}"'
     dk run -d --name hog alpine:3.23 sh -c 'fallocate -l 15500m /x; cat /dev/zero > /y; sleep 999' >/dev/null; until_ok 60 sh -c "'$D' status | grep -q 'is full'"

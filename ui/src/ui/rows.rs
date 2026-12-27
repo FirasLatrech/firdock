@@ -43,11 +43,16 @@ pub(super) struct Face {
 }
 
 impl Root {
+    /// Whether the filter lets a container through, by its own name, its image's or its project's.
+    pub(super) fn shows(&self, c: &Container) -> bool {
+        self.matches(&c.name) || self.matches(&c.image) || c.project.as_ref().is_some_and(|p| self.matches(p))
+    }
+
     /// The rows of the section, top to bottom, as far as the filter lets them through.
     pub(super) fn rows(&self, cx: &App) -> Vec<Row> {
         match self.section {
             Section::Containers => {
-                let shown: Vec<&Container> = self.containers.iter().filter(|c| self.matches(&c.name) || self.matches(&c.image) || c.project.as_ref().is_some_and(|p| self.matches(p))).collect();
+                let shown: Vec<&Container> = self.containers.iter().filter(|c| self.shows(c)).collect();
                 let mut projects: Vec<&String> = shown.iter().filter_map(|c| c.project.as_ref()).collect();
                 projects.sort();
                 projects.dedup();

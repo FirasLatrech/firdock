@@ -20,7 +20,7 @@ T="$(mktemp -d /tmp/firdock-ui.XXXXXX)"
 cleanup() {
     [ -f "$T/pid" ] && kill "$(cat "$T/pid")" 2>/dev/null
     docker ps -aq --filter name=e2e-ui- | xargs docker rm -f >/dev/null 2>&1
-    docker volume rm e2e-ui-vol >/dev/null 2>&1
+    docker volume rm e2e-ui-vol e2e-ui-new >/dev/null 2>&1
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -55,6 +55,7 @@ start
 python3 scripts/e2e-ui.py "$T/ui.sock" first; first=$?
 # What was open comes back.
 quit
+export FIRDOCK_UI_REFRESH=1
 start
 python3 scripts/e2e-ui.py "$T/ui.sock" again; again=$?
 grep -iE "panicked|error" "$T/log" && again=1

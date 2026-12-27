@@ -1,6 +1,7 @@
 //! What the app does from the keyboard and the Mac's menu bar, in one list. The window handles most of these
 //! in `ui/keyboard.rs`. A menu item whose command nothing handles right now is grey.
 use gpui::*;
+use std::rc::Rc;
 
 actions!(
     firdock,
@@ -9,6 +10,10 @@ actions!(
         Palette, Refresh, NextTab, PreviousTab, ToggleWrap, ToggleTimes, PreviousError, NextError, StartStop, Restart, OpenInBrowser, OpenShell, Delete
     ]
 );
+
+// What the keys that delete, stop or restart something mean to whoever is typing: ⌘⌫ deletes to the beginning of the
+// line, ⌘. interrupts what runs in a terminal, and ⇧⌘R is nothing.
+actions!(typing, [DeleteToStart, Interrupt, Nothing]);
 
 /// Shows the section at this place in the sidebar.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -48,6 +53,11 @@ fn bindings(cx: &App) -> Vec<KeyBinding> {
         key("cmd-backspace", Delete.boxed_clone()),
     ];
     all.extend((0..9).map(|i| key(&format!("cmd-{}", i + 1), ShowSection(i).boxed_clone())));
+    // A shortcut is heard before the field that has the keyboard, so there these need a meaning of their own. A field
+    // and a terminal have to use them up, or the menu bar would take them. The menus and the palette still do it.
+    let typing = Rc::new(KeyBindingContextPredicate::parse("TextInput || Terminal").expect("a place that can't be read"));
+    let typed = |keys: &str, action: Box<dyn Action>| KeyBinding::load(keys, action, Some(typing.clone()), true, None, mapper.as_ref()).expect("a shortcut that can't be read");
+    all.extend([typed("cmd-backspace", DeleteToStart.boxed_clone()), typed("cmd-.", Interrupt.boxed_clone()), typed("shift-cmd-r", Nothing.boxed_clone())]);
     all
 }
 
@@ -59,8 +69,8 @@ pub fn install(cx: &mut App) {
         cx.set_menus(menus());
     })
     .detach();
-    cx.on_action(|_: &Quit, cx| cx.quit());
     // Once the window that heard the key can be reached again.
+    cx.on_action(|_: &Quit, cx| cx.defer(crate::ui::quit));
     cx.on_action(|_: &OpenSettings, cx| cx.defer(crate::open_settings));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -77,7 +87,7 @@ pub fn install(cx: &mut App) {
 /// Does something to the window itself. The action comes while the window is busy handling a key or a menu, and it
 /// can't be reached a second time then, so it waits until that's over.
 fn in_window<A: Action>(cx: &mut App, f: impl Fn(&A, &mut Window) + 'static) {
-    let f = std::rc::Rc::new(f);
+    let f = Rc::new(f);
     cx.on_action(move |a: &A, cx| {
         let (f, a) = (f.clone(), a.boxed_clone());
         cx.defer(move |cx| {
@@ -196,7 +206,7 @@ mod tests {
                 listed.extend(m.items.into_iter().filter_map(|i| if let MenuItem::Action { action, .. } = i { Some(action) } else { None }));
             }
             let mut keys_used = Vec::new();
-            for b in bindings(cx) {
+            for b in bindings(cx).into_iter().filter(|b| b.predicate().is_none()) {
                 let keys = keys(b.keystrokes()[0].inner());
                 assert!(!keys_used.contains(&keys), "{keys} means two things");
                 keys_used.push(keys.clone());
@@ -226,6 +236,44 @@ mod tests {
         assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
         cx.simulate_keystrokes("cmd-w");
         assert_eq!(cx.cx.windows().len(), 0, "⌘W didn't close the window");
+    }
+
+    /// ⌘⌫ in a field once asked to delete the container that was open, and the next space said yes.
+    #[::core::prelude::v1::test]
+    fn no_key_deletes_or_stops_anything_while_typing() {
+        use crate::input::TextInput;
+        use std::cell::Cell;
+        struct Page(Entity<TextInput>, Rc<Cell<usize>>);
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let done = || {
+                    let done = self.1.clone();
+                    move || done.set(done.get() + 1)
+                };
+                let (delete, stop, restart) = (done(), done(), done());
+                div().on_action(move |_: &Delete, _, _| delete()).on_action(move |_: &StartStop, _, _| stop()).on_action(move |_: &Restart, _, _| restart()).child(self.0.clone())
+            }
+        }
+        let mut app = TestAppContext::single();
+        app.update(install);
+        let done = Rc::new(Cell::new(0));
+        let (page, cx) = app.add_window_view(|window, cx| {
+            let field = cx.new(|cx| TextInput::search("Filter", cx));
+            field.update(cx, |f, cx| f.enter(window, cx));
+            Page(field, done.clone())
+        });
+        let value = |cx: &mut VisualTestContext| cx.update(|_, cx| page.read(cx).0.read(cx).value.clone());
+        cx.run_until_parked();
+        cx.simulate_input("some words");
+        cx.simulate_keystrokes("alt-left cmd-backspace");
+        assert_eq!(value(cx), "words");
+        cx.simulate_keystrokes("cmd-backspace cmd-. shift-cmd-r");
+        assert_eq!(value(cx), "words");
+        cx.simulate_keystrokes("cmd-right cmd-backspace cmd-backspace");
+        assert_eq!((value(cx).as_str(), done.get()), ("", 0));
+        // Chosen in the palette or in a menu, it's meant.
+        cx.dispatch_action(Delete);
+        assert_eq!(done.get(), 1);
     }
 
     #[::core::prelude::v1::test]

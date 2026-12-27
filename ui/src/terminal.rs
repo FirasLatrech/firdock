@@ -1,6 +1,6 @@
 //! A terminal pane: a local PTY running the CLI, parsed by alacritty_terminal and painted cell by
 //! cell. The painting follows Firkit's.
-use crate::commands::{Copy, Paste};
+use crate::commands::{Copy, DeleteToStart, Interrupt, Nothing, Paste};
 use crate::keys;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -274,6 +274,14 @@ impl TermView {
         }
     }
 
+    /// What Ctrl and a letter send, for the shortcuts that mean the same as in the Mac's own Terminal.
+    fn control(&mut self, letter: u8, cx: &mut Context<Self>) {
+        if self.alive {
+            self.send(&[letter & 0x1f]);
+            cx.notify();
+        }
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.term.selection_to_string().filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -407,6 +415,9 @@ impl Render for TermView {
             .bg(rgb(BG))
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(|t, _: &DeleteToStart, _, cx| t.control(b'U', cx)))
+            .on_action(cx.listener(|t, _: &Interrupt, _, cx| t.control(b'C', cx)))
+            .on_action(|_: &Nothing, _, _| {})
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))

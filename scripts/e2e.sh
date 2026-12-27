@@ -282,6 +282,17 @@ check "explicit port unreachable gives 502" "HTTP/1.1 502" c other.firdock.local
 check "compose domain" "nginx" c web.e2ecomp.firdock.local -I https://web.e2ecomp.firdock.local
 check "unknown domain gives 404" "HTTP/1.1 404" c nope.firdock.local -I http://nope.firdock.local
 check "index lists domains" "e2e-domain.firdock.local" c firdock.local http://firdock.local
+# Someone's project may publish the ports that domains and the containers' DNS server have in the VM. It's started
+# from inside, because on this Mac another program can have them, and then the daemon refuses the start.
+greedy() {
+    docker create --name e2e-b --network e2e-net -p 80:80 -p 443:443 -p 53:53 -p 53:53/udp nginx:alpine >/dev/null
+    docker run --rm -v /var/run/docker.sock:/s nginx:alpine curl -s --unix-socket /s -X POST http://d/containers/e2e-b/start; sleep 1
+    echo "published=$(docker run --rm alpine:3.23 sh -c 'wget -T 3 -qO- http://$(ip route | awk "/default/ {print \$3}")' | grep -c "<h1>Welcome")"
+    for s in http https; do echo "$s=$(c firdock.local "$s://firdock.local" | grep -c "^e2e-b.firdock.local")"; done
+    docker run --rm alpine:3.23 sh -c 'echo "inside=$(wget -T 3 -qO- http://firdock.local | grep -c "^e2e-b.firdock.local")"; nslookup host.docker.internal | tail -2'
+    docker rm -f e2e-b >/dev/null; }
+OURS_STAY="published=1 http=1 https=1 inside=1 Address: 198.19.249.2"; stay() { greedy 2>&1 | tr '\n' ' '; }
+check "a container that publishes 80, 443 and 53 takes nothing over" "$OURS_STAY" stay
 docker rm -f e2e-domain >/dev/null
 
 echo "== the VM's address"
@@ -323,6 +334,7 @@ if [ -e "$OURS" ]; then OURS=; echo "skipped: there is a daemon.json already"; e
     check "between containers" "nginx" docker run --rm --network e2e-net alpine:3.23 wget -qO- http://e2e-b
     docker rm -f e2e-b >/dev/null
     check "other machines only get to what's published for everyone" "$NO_WAY" no_way
+    check "a container that publishes 80, 443 and 53 takes nothing over" "$OURS_STAY" stay
     rm -f "$OURS"; OURS=; $D stop >/dev/null; $D start >/dev/null
 fi
 kill $mac
