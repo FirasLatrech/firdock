@@ -129,8 +129,9 @@ class Screen(App):
         self.press(t[1] + 5, t[2] + 8)
 
 
-# Where the last button of a row is, in a window 1080 wide: in Activity, in a list, and in the bars above.
-STOP, LAST, BAR_LIST, BAR = 1053, 503, 503, 1054
+# Where the last button of a row is, in a window 1080 wide: in Activity, in a list, and in the bars above. And
+# where a project is folded in Activity.
+STOP, LAST, BAR_LIST, BAR, FOLD = 1053, 503, 503, 1054, 229
 
 
 def number(texts, unit):
@@ -163,9 +164,10 @@ def activity(a):
     a.heading("CPU")
     check("the hungriest is on top", until(lambda: mine()[0] == f"{P}-busy", 3), mine())
     a.sizes("activity")
-    a.on_row(f"{P}shop")
+    # The arrow in front of its name. A click on the name opens its page.
+    a.on_row(f"{P}shop", FOLD)
     check("a project folds", a.gone("site", 3))
-    a.on_row(f"{P}shop")
+    a.on_row(f"{P}shop", FOLD)
     # The stop button is the last thing in the row.
     a.on_row(f"{P}-busy", STOP)
     check("stopping says so", a.has("stopping…", seconds=3), a.words())
