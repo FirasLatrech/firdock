@@ -130,7 +130,7 @@ class Screen(App):
 
 
 # Where the last button of a row is, in a window 1080 wide: in Activity, in a list, and in the bars above.
-STOP, LAST, BAR_LIST, BAR = 1053, 528, 528, 1052
+STOP, LAST, BAR_LIST, BAR = 1053, 503, 503, 1054
 
 
 def number(texts, unit):
@@ -168,13 +168,19 @@ def activity(a):
     a.on_row(f"{P}shop")
     # The stop button is the last thing in the row.
     a.on_row(f"{P}-busy", STOP)
-    check("stopping says so", a.has("stopping…", seconds=3), a.row(f"{P}-busy"))
+    check("stopping says so", a.has("stopping…", seconds=3), a.words())
     a.on_row(f"{P}-busy", STOP)
     ended = until(lambda: a.at(f"{P}-busy") is None, 5) and docker("inspect", "-f", "{{.State.ExitCode}}", f"{P}-busy")
     check("a second click ends it at once", ended == "137", ended)
     a.on_row(f"{P}-full")
     check("a row leads to the container, with its own graphs", a.has("Status", "of 67 MB at most", "Network"), a.words()[-30:])
     a.sizes("container")
+    a.do("key cmd-7")
+    a.wait("Outside network")
+    a.heading("Name")
+    for k in ["cmd-up", "down", "up", "enter"]:
+        a.do(f"key {k}")
+    check("the keyboard opens a row, too", a.has("Status", seconds=4), a.words()[-30:])
 
 
 def shop():
@@ -187,7 +193,7 @@ def networks(a):
     print("== networks")
     net = f"{P}-net"
     shop()
-    a.clicked("Networks", "Made by Docker", "bridge")
+    a.clicked("Networks", "made by Docker", "bridge")
     docker("network", "create", "--subnet", "10.77.0.0/24", f"{P}-made")
     check("a network made elsewhere shows up by itself", a.has(f"{P}-made", "10.77.0.0/24", seconds=5))
     docker("network", "rm", f"{P}-made")
@@ -204,17 +210,20 @@ def networks(a):
     a.clicked("bridge", "by address only")
     a.press(BAR_LIST, 22)
     a.wait("New network")
+    a.do("key escape")
+    check("Escape closes the sheet", a.gone("New network", 3))
+    a.press(BAR_LIST, 22)
+    a.wait("New network")
     a.do(f"type {net}")
     a.do("key tab")
     a.do("type 10.78.0.5/24")
     check("a wrong subnet is refused with a reason", a.has("has to be zero"))
     a.shot("network-new")
-    for _ in range(12):
-        a.do("key backspace")
+    a.do("key cmd-a")
     a.do("type 10.78.0.0/24")
     a.do("key enter")
     check("a new network", until(lambda: docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Subnet}}", net, ok=False) == "10.78.0.0/24") and a.has("No container is on this network"))
-    a.press(BAR - 30, 22)
+    a.press(BAR - 28, 22)
     a.wait(f"Connect to {net}")
     a.shot("network-connect")
     a.clicked("worker")
@@ -222,7 +231,7 @@ def networks(a):
     check("a container joins under its service's name", until(lambda: "worker" in aliases()) and a.has("10.78.0.2", "worker"), (aliases(), a.words()))
     a.on_row("worker", BAR)
     check("leaving is asked first", a.has(f"Disconnect worker from {net}?", "You can connect it again"))
-    a.clicked("Disconnect")
+    a.do("key enter")
     check("and done", until(lambda: net not in docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", f"{P}shop-worker-1")))
     a.wait("No container is on this network")
     a.press(BAR, 22)
@@ -282,8 +291,7 @@ def builds(a):
     before = count()
     a.press(LAST, a.at(f"{P}-missing")[2] + 14)
     a.wait("Delete the build of")
-    # The first one is for the build cache, behind the question.
-    a.do('click "Delete" 2')
+    a.do('click "Delete"')
     check("a build can leave the history", until(lambda: count() < before, 6), a.words())
 
 
