@@ -63,11 +63,13 @@ do_ 'click "Restart"' 'sleep 1' 'wait "used now" 60'
 for _ in $(seq 60); do [ "$(c --json | jq -r .vm.memory_gib)" = "$NEW" ] && break; sleep 0.5; done
 eq "the VM has the new limit" "$NEW" "$(c --json | jq -r .vm.memory_gib)"
 
+# With a container running, the app asks first.
+apply() { do_ 'key cmd-a' "type $1" 'click Apply' 'sleep 0.5'; if do_ text | grep -q "Restart Docker with these settings?"; then do_ 'click "Restart Docker"'; fi; }
 do_ 'click "Docker engine"' 'wait log-level'; shot 11-docker
 do_ 'key cmd-a' 'type {' 'key enter' 'type "debug": true' 'key enter' 'type "ip": "127.0.0.1"' 'wait "probably a comma"'; shot 12-docker-mistake
 eq "broken settings can't be applied" "Firdock's own" "$(do_ 'click Apply' 'sleep 0.5'; [ -e "$FIRDOCK_HOME/config/daemon.json" ] && echo changed || echo "Firdock's own")"
-do_ 'key cmd-a' 'type {"colour": "red"}' 'click Apply' 'wait "Docker has no setting named colour" 30'; shot 13-docker-refused
-do_ 'key cmd-a' 'type {"debug": true}' 'click Apply' 'wait "Docker runs with these settings" 60'; shot 14-docker-applied
+apply '{"colour": "red"}'; do_ 'wait "Docker has no setting named colour" 30'; shot 13-docker-refused
+apply '{"debug": true}'; do_ 'wait "Docker runs with these settings" 60'; shot 14-docker-applied
 eq "Docker has them" "true" "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker info --format '{{.Debug}}' 2>/dev/null)"
 do_ 'click Updates'; shot 15-updates
 do_ 'click Reset'; shot 16-reset
