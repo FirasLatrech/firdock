@@ -153,7 +153,7 @@ What else there is, each with what it checks in its first lines:
 | `e2e-engine.sh` | What our changes to Docker's engine could break |
 | `e2e-robust.sh` | Crashes, full disks, taken ports and damaged files. It starts VMs of its own |
 | `e2e-setup.sh`, `e2e-mac-settings.sh` | Setup and undo, the Mac's proxy, certificates and SSH keys, all with stand-ins for macOS |
-| `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py` | The app, driven without a window. Build it with `cargo build --features drive` in `ui` |
+| `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py` | The app, driven without a window. Build it with `cargo build --features drive` in `ui`. `PATIENCE=4` gives a busy Mac more time |
 
 This one builds a VM of its own, records every write to its disk, and cuts the power at 200 points:
 

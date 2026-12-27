@@ -8,7 +8,10 @@
 The actions are listed at the top of ui/src/drive.rs. `wait "text" [seconds]` waits for a text to show
 up, `sleep S` just waits, and `text` is printed as one line per text: x y width height text.
 """
-import json, socket, sys, time
+import json, os, socket, sys, time
+
+# The app's tests wait this many times longer for what should show up. PATIENCE=4 is for a busy Mac.
+PATIENCE = float(os.environ.get("PATIENCE", 1))
 
 
 class App:
@@ -36,7 +39,7 @@ class App:
         return json.loads(self.do("text"))
 
     def wait(self, text, seconds=10.0):
-        end = time.time() + seconds
+        end = time.time() + seconds * PATIENCE
         while time.time() < end:
             if any(text in t[0] for t in self.texts()):
                 return

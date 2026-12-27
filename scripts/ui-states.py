@@ -29,7 +29,7 @@ class Screen(App):
 
     def says(self, name, *wanted, sizes=False, seconds=6, never=()):
         """Checks that all of this is written there, and takes a picture."""
-        end = time.time() + seconds
+        end = time.time() + seconds * float(os.environ.get("PATIENCE", 1))
         while time.time() < end and not all(any(w in t for t in self.words()) for w in wanted):
             time.sleep(0.1)
         words = self.words()
