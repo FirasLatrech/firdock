@@ -280,13 +280,19 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
     }
 }
 
+/// Where a container can be reached. On a network without IPv4 it only has the other address.
+fn address(c: &Value) -> Option<std::net::IpAddr> {
+    let on = |n: &Value, kind: &str| n[kind].as_str()?.parse().ok();
+    let networks = c["NetworkSettings"]["Networks"].as_object()?;
+    ["IPAddress", "GlobalIPv6Address"].iter().find_map(|kind| networks.values().find_map(|n| on(n, kind)))
+}
+
 /// The container address behind a port published on the VM.
 pub fn published(proto: &str, port: u16) -> Option<std::net::SocketAddr> {
     let d = DOCKER.lock().unwrap();
     d.containers.values().find_map(|c| {
         let private = c["Ports"].as_array()?.iter().find(|p| p["Type"] == proto && p["PublicPort"] == port)?["PrivatePort"].as_u64()?;
-        let ip = c["NetworkSettings"]["Networks"].as_object()?.values().find_map(|n| n["IPAddress"].as_str()?.parse().ok())?;
-        Some(std::net::SocketAddr::new(ip, private as u16))
+        Some(std::net::SocketAddr::new(address(c)?, private as u16))
     })
 }
 
@@ -363,6 +369,15 @@ mod tests {
         assert_eq!(shared_folders(mountinfo), BTreeSet::from(["/Users/me/app".to_string(), "/Users/me/a b\\c".to_string()]));
         assert_eq!(unescape("/caf\u{e9}\\040\\0"), "/caf\u{e9} \\0");
         assert_eq!(mac_folders("no such container"), BTreeSet::from(["/".to_string()]), "unknown means any of them");
+    }
+
+    #[test]
+    fn a_container_without_ipv4_has_an_address() {
+        let c = |networks: Value| address(&json!({"NetworkSettings": {"Networks": networks}})).map(|a| a.to_string());
+        let six = json!({"IPAddress": "", "GlobalIPv6Address": "fd00::2"});
+        assert_eq!(c(json!({"a": six})).as_deref(), Some("fd00::2"));
+        assert_eq!(c(json!({"a": six, "b": {"IPAddress": "172.18.0.2", "GlobalIPv6Address": ""}})).as_deref(), Some("172.18.0.2"));
+        assert_eq!(c(json!({"host": {"IPAddress": "", "GlobalIPv6Address": ""}})), None);
     }
 
     #[test]
