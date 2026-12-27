@@ -42,6 +42,8 @@ impl Root {
             Section::Containers => running,
             Section::Images => self.images.len(),
             Section::Volumes => self.volumes.len(),
+            Section::Networks => self.networks.own(),
+            Section::Builds | Section::Activity => 0,
             Section::Machines => machines_on,
         };
         let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, cx).into_any_element()).collect();

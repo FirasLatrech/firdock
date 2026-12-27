@@ -43,6 +43,14 @@ impl Root {
             items.extend([Item::separator(), copy("Copy name", m.name.clone(), cx), Item::separator(), delete(Row::Machine(m.name.clone()), cx)]);
             return items;
         }
+        if section == Section::Networks {
+            return self.network_menu(id, cx);
+        }
+        if section == Section::Builds {
+            let Some(b) = self.builds.get(id) else { return items };
+            let over = b.ended.is_some();
+            return vec![copy("Copy name", b.name(), cx), copy("Copy ID", id.to_string(), cx), Item::separator(), delete(Row::Build(id.to_string()), cx).enabled(over && !self.asleep)];
+        }
         let row = if section == Section::Images { Row::Image(id.to_string()) } else { Row::Volume(id.to_string()) };
         let label = self.images.iter().find(|i| i.id == id).map_or(id.to_string(), |i| i.name.clone());
         vec![copy("Copy name", label, cx), Item::separator(), delete(row, cx)]

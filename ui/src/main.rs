@@ -1,9 +1,11 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
+mod builds;
 mod commands;
 mod data;
 #[cfg(feature = "drive")]
 mod drive;
 mod explain;
+mod grpc;
 mod input;
 mod keys;
 mod lines;
@@ -12,12 +14,14 @@ mod logs;
 mod mac;
 mod memory;
 mod menu;
+mod networks;
 mod pane;
 mod status;
 mod terminal;
 mod theme;
 mod ui;
 mod update;
+mod usage;
 #[path = "../../common/channel.rs"]
 pub mod channel;
 
@@ -39,7 +43,7 @@ macro_rules! icons {
 
 icons!(
     "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "chevron_up", "close", "copy", "delete", "download", "drive", "filter", "folder",
-    "globe", "layers", "loading", "logo", "monitor", "more", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
+    "globe", "hammer", "layers", "loading", "logo", "monitor", "more", "network", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
 );
 
 impl AssetSource for Assets {
@@ -85,9 +89,7 @@ fn main() {
         status::dark_chrome();
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/CalSans-Regular.ttf").as_slice())]);
         commands::install(cx);
-        if !cfg!(feature = "drive") {
-            status::install(cx);
-        }
+        status::install(cx);
         open_window(cx);
         #[cfg(feature = "drive")]
         drive::install(cx);

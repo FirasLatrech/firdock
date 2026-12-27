@@ -55,6 +55,9 @@ pub struct Container {
     pub service: Option<String>,
     pub ports: Vec<String>,
     pub domains: Vec<String>,
+    pub networks: Vec<crate::networks::Place>,
+    /// "host", "none", "container:ID", or the network it was made with.
+    pub network_mode: String,
 }
 
 impl Container {
@@ -161,9 +164,15 @@ pub fn why_ended(id: &str) -> Option<String> {
 }
 
 pub fn docker(method: &str, path: &str) -> Result<Vec<u8>, String> {
+    docker_send(method, path, "")
+}
+
+/// A request with JSON in it.
+pub fn docker_send(method: &str, path: &str, body: &str) -> Result<Vec<u8>, String> {
     let mut s = UnixStream::connect(docker_socket()).map_err(|_| "Firdock isn't running".to_string())?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
-    s.write_all(format!("{method} {path} HTTP/1.0\r\nHost: docker\r\nContent-Length: 0\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+    s.write_all(format!("{method} {path} HTTP/1.0\r\nHost: docker\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("No reply from Docker")?;
@@ -182,7 +191,7 @@ fn docker_json(path: &str) -> Option<Value> {
 
 // One question to the daemon. None when it isn't running, or is an older version that doesn't know the
 // question: after an update the engine stays on the old one until it next restarts.
-fn ask(question: &str) -> Option<Value> {
+pub fn ask(question: &str) -> Option<Value> {
     let mut s = UnixStream::connect(control_socket()).ok()?;
     s.set_read_timeout(Some(TIMEOUT)).ok();
     s.write_all(format!("{question}\n").as_bytes()).ok()?;
@@ -198,6 +207,8 @@ pub struct Overview {
     pub ip: String,
     /// The VM is off until something needs it.
     pub asleep: bool,
+    /// Docker has been started in it.
+    pub docker: bool,
     pub machines: Option<Vec<Machine>>,
     /// The process macOS runs the VM in.
     pub vm_pid: Option<i32>,
@@ -205,11 +216,12 @@ pub struct Overview {
 
 pub fn overview() -> Option<Overview> {
     let Some(v) = ask("state") else {
-        return status().map(|ip| Overview { ip, asleep: false, machines: machines(), vm_pid: find_vm_pid() });
+        return status().map(|ip| Overview { ip, asleep: false, docker: docker_started(), machines: machines(), vm_pid: find_vm_pid() });
     };
     Some(Overview {
         ip: v["ip"].as_str().unwrap_or("").to_string(),
         asleep: v["asleep"] == true,
+        docker: v["docker"] == true,
         machines: parse_machines(&v["machines"]),
         vm_pid: v["vm_pid"].as_i64().map(|p| p as i32),
     })
@@ -232,6 +244,30 @@ pub fn watch(mut on_change: impl FnMut() -> bool) {
     }
 }
 
+/// Returns when it's worth trying to reach the daemon again: its folder has changed, which is where it puts
+/// its socket, or a minute has passed.
+pub fn wait_for_engine() {
+    let dir = std::ffi::CString::new(home() + "/run").unwrap_or_default();
+    unsafe {
+        let (folder, queue) = (libc::open(dir.as_ptr(), libc::O_EVTONLY), libc::kqueue());
+        let wanted = libc::kevent { ident: folder as usize, filter: libc::EVFILT_VNODE, flags: libc::EV_ADD | libc::EV_CLEAR, fflags: libc::NOTE_WRITE, data: 0, udata: std::ptr::null_mut() };
+        if folder >= 0 && libc::kevent(queue, &wanted, 1, std::ptr::null_mut(), 0, std::ptr::null()) == 0 {
+            // It may have come just before that.
+            if UnixStream::connect(control_socket()).is_err() {
+                let (mut change, minute) = (wanted, libc::timespec { tv_sec: 60, tv_nsec: 0 });
+                libc::kevent(queue, std::ptr::null(), 0, &mut change, 1, &minute);
+            }
+        } else {
+            // There is no such folder before the engine's first start.
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        libc::close(folder);
+        libc::close(queue);
+    }
+    // The socket is there a moment before anyone answers.
+    std::thread::sleep(Duration::from_millis(500));
+}
+
 // For an older daemon. Health checks raise three `exec` events each, so only real changes are asked for.
 fn watch_docker(mut on_change: impl FnMut() -> bool) {
     const EVENTS: &str = "%7B%22event%22%3A%5B%22create%22%2C%22start%22%2C%22die%22%2C%22destroy%22%2C%22pause%22%2C%22unpause%22%2C%22rename%22%2C%22health_status%22%2C%22pull%22%2C%22load%22%2C%22import%22%2C%22tag%22%2C%22untag%22%2C%22delete%22%2C%22prune%22%5D%7D";
@@ -247,6 +283,8 @@ pub struct Lists {
     pub containers: Vec<Container>,
     pub images: Vec<Image>,
     pub volumes: Vec<Volume>,
+    /// None from an engine that doesn't pass them on.
+    pub networks: Option<Vec<crate::networks::Network>>,
 }
 
 /// The daemon only asks Docker for what changed, and remembers the lists while the VM is off. If nothing
@@ -260,6 +298,7 @@ pub fn lists(volume_sizes: bool) -> Option<Lists> {
     Some(Lists {
         images: parse_images(&raw("images", "/images/json").unwrap_or_default(), &used),
         volumes: parse_volumes(&sizes.or_else(|| raw("volumes", "/volumes")).unwrap_or_default(), &containers),
+        networks: known.as_ref().and_then(|k| crate::networks::parse(&k["networks"])),
         containers,
     })
 }
@@ -270,7 +309,7 @@ pub fn containers() -> Vec<Container> {
     raw.and_then(|r| parse_containers(&r)).map(|c| c.0).unwrap_or_default()
 }
 
-fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
+pub fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
     let raw = raw.as_array()?;
     let mut used = HashSet::new();
     let mut out: Vec<Container> = raw
@@ -313,6 +352,8 @@ fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
                 service: label("com.docker.compose.service"),
                 ports,
                 domains,
+                networks: crate::networks::places(c),
+                network_mode: c["HostConfig"]["NetworkMode"].as_str().unwrap_or("").to_string(),
             })
         })
         .collect();
@@ -645,6 +686,11 @@ pub fn fmt_ago(secs: u64) -> String {
 
 /// What each running container uses, as `docker stats` counts it (cache excluded): (label, bytes).
 pub fn container_memory(ids: &[(String, String)]) -> Vec<(String, u64)> {
+    // One question for all of them. An engine from before an update doesn't know it, and asking Docker takes
+    // it some 20 ms of work for each container.
+    if let Some(all) = ask("usage") {
+        return ids.iter().filter_map(|(id, label)| Some((label.clone(), all["containers"][id]["memory"].as_u64()?))).collect();
+    }
     std::thread::scope(|scope| {
         let jobs: Vec<_> = ids
             .iter()
@@ -665,10 +711,15 @@ pub fn container_memory(ids: &[(String, String)]) -> Vec<(String, u64)> {
 
 /// Memory macOS charges a process, as Activity Monitor shows it.
 pub fn footprint(pid: i32) -> Option<u64> {
+    rusage(pid).map(|info| info.ri_phys_footprint)
+}
+
+/// Everything macOS counts about a process.
+pub fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let ok = libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast());
-        (ok == 0).then_some(info.ri_phys_footprint)
+        (ok == 0).then_some(info)
     }
 }
 

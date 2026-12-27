@@ -790,6 +790,10 @@ pub fn list() -> Value {
     Value::Array(v)
 }
 
+pub fn names() -> Vec<String> {
+    all().into_keys().collect()
+}
+
 pub fn any_running() -> bool {
     all().into_iter().any(|(name, _)| pid_of(&name).is_some())
 }

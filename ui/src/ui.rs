@@ -20,6 +20,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod activity;
+mod builds;
 mod containers;
 mod files;
 mod images;
@@ -27,6 +29,7 @@ mod importing;
 mod keyboard;
 mod log_view;
 mod machines;
+mod networks;
 mod palette;
 mod parts;
 mod picking;
@@ -45,7 +48,7 @@ use parts::{green, name, red, surface, white};
 const GLASS: f32 = 0.82;
 const FONT: &str = "Cal Sans";
 const STATUS_REFRESH: Duration = Duration::from_secs(60);
-// While the engine comes, goes or is off, nobody says when that changes.
+// While the engine comes or goes, nobody says when that changes.
 const POLL: Duration = Duration::from_secs(2);
 const TOAST_FOR: Duration = Duration::from_secs(4);
 // An error takes longer to read, and may offer its details.
@@ -59,15 +62,21 @@ enum Section {
     Containers,
     Images,
     Volumes,
+    Networks,
+    Builds,
     Machines,
+    Activity,
 }
 
 /// The sections in the order of the sidebar, which is also the order of their keys, ⌘1 to ⌘9.
-const SECTIONS: [(Section, &str, &str); 4] = [
+const SECTIONS: [(Section, &str, &str); 7] = [
     (Section::Containers, "box", "Containers"),
     (Section::Images, "layers", "Images"),
     (Section::Volumes, "drive", "Volumes"),
+    (Section::Networks, "network", "Networks"),
+    (Section::Builds, "hammer", "Builds"),
     (Section::Machines, "monitor", "Machines"),
+    (Section::Activity, "activity", "Activity"),
 ];
 
 /// For the menu bar.
@@ -90,7 +99,12 @@ enum Tab {
     Terminal,
     Files,
     Info,
+    /// Of a build.
+    Steps,
 }
+
+/// In the order they're remembered in.
+const TABS: [Tab; 5] = [Tab::Logs, Tab::Terminal, Tab::Files, Tab::Info, Tab::Steps];
 
 #[derive(Clone, PartialEq)]
 struct Target {
@@ -132,6 +146,17 @@ enum Action {
     DeleteImage(String),
     DeleteVolume(String),
     DeleteMachine(String),
+    DeleteNetwork(String),
+    /// A network and the container that leaves it.
+    LeaveNetwork(String, String),
+    DeleteBuild(String),
+    DeleteBuildCache,
+}
+
+impl Action {
+    fn verb(&self) -> &'static str {
+        if matches!(self, Action::LeaveNetwork(..)) { "Disconnect" } else { "Delete" }
+    }
 }
 
 struct Confirm {
@@ -241,6 +266,9 @@ pub struct Root {
     resources: bool,
     resources_gen: u64,
     container_mem: Vec<(String, u64)>,
+    activity: activity::Activity,
+    networks: networks::Networks,
+    builds: builds::Builds,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
 }
@@ -251,7 +279,7 @@ fn watch_events(status: UnboundedSender<()>, lists: UnboundedSender<()>) {
         while !status.is_closed() {
             data::watch(|| status.unbounded_send(()).is_ok() && lists.unbounded_send(()).is_ok());
             let _ = status.unbounded_send(());
-            std::thread::sleep(Duration::from_secs(2));
+            data::wait_for_engine();
         }
     });
 }
@@ -261,6 +289,13 @@ async fn news_or(events: &mut UnboundedReceiver<()>, wait: Duration, cx: &AsyncA
     match select(cx.background_executor().timer(wait), events.next()).await {
         Either::Left(_) | Either::Right((Some(_), _)) => true,
         Either::Right((None, _)) => false,
+    }
+}
+
+/// Shows what uses the CPU in the window, which is open already.
+pub fn show_activity(cx: &mut App) {
+    if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<Root>()) {
+        let _ = w.update(cx, |t, _, cx| t.open_section(Section::Activity, cx));
     }
 }
 
@@ -331,7 +366,10 @@ impl Root {
             enter_terminal: false,
             files: None,
             file_scroll: UniformListScrollHandle::new(),
-            tab: [Tab::Logs, Tab::Terminal, Tab::Files, Tab::Info].get(memory.tab).copied().unwrap_or(Tab::Logs),
+            networks: networks::Networks::with(selected(4)),
+            builds: builds::Builds::with(selected(5)),
+            activity: Default::default(),
+            tab: TABS.get(memory.tab).copied().unwrap_or(Tab::Logs),
             logs,
             search: String::new(),
             search_input,
@@ -378,9 +416,9 @@ impl Root {
         let (wrap, times) = (logs.wraps(), logs.has_clock());
         let m = &mut self.memory;
         m.section = SECTIONS.iter().position(|s| s.0 == self.section).unwrap_or(0);
-        m.tab = [Tab::Logs, Tab::Terminal, Tab::Files, Tab::Info].iter().position(|t| *t == self.tab).unwrap_or(0);
+        m.tab = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
         let project = self.selected_project.as_ref().map(|p| format!("project:{p}"));
-        m.selected = vec![self.selected.clone().or(project), self.selected_image.clone(), self.selected_volume.clone(), self.selected_machine.clone()];
+        m.selected = vec![self.selected.clone().or(project), self.selected_image.clone(), self.selected_volume.clone(), self.selected_machine.clone(), self.networks.selected.clone(), self.builds.selected.clone()];
         m.list_width = Some(self.list_width);
         m.folded = self.collapsed.iter().cloned().collect();
         m.folded.sort();
@@ -413,7 +451,7 @@ impl Root {
         .detach();
     }
 
-    /// Returns whether the engine is up, so that the daemon says when something changes.
+    /// Returns whether the engine is up or off, so that the daemon or its folder says when something changes.
     fn take_overview(&mut self, now: Option<data::Overview>, cx: &mut Context<Self>) -> bool {
         // Only a change on screen is worth a redraw.
         let shown = |r: &Root| (r.engine, r.asleep, r.ip.clone());
@@ -456,7 +494,7 @@ impl Root {
         if changed {
             cx.notify();
         }
-        self.engine == Engine::Running
+        matches!(self.engine, Engine::Running | Engine::Stopped)
     }
 
     // Refreshes when the daemon reports a change, with a slow timer so a missed one can't stick.
@@ -465,7 +503,9 @@ impl Root {
             let sizes = this.read_with(cx, |r, _| r.section == Section::Volumes && !r.asleep).unwrap_or(false);
             let fresh = cx.background_spawn(async move { data::lists(sizes) }).await;
             let alive = this.update(cx, |r, cx| {
-                if let Some(data::Lists { containers: c, images: i, volumes: mut v }) = fresh {
+                r.wake_builds(cx);
+                if let Some(data::Lists { containers: c, images: i, volumes: mut v, networks }) = fresh {
+                    r.take_networks(networks, cx);
                     // A size that was known is better than none.
                     for x in v.iter_mut().filter(|x| x.size.is_none()) {
                         x.size = r.volumes.iter().find(|o| o.name == x.name).and_then(|o| o.size);
@@ -646,6 +686,10 @@ impl Root {
                 }
                 self.machine_call("delete", name, cx);
             }
+            Action::DeleteNetwork(id) => self.delete_network(id, cx),
+            Action::LeaveNetwork(network, container) => self.leave_network(network, container, cx),
+            Action::DeleteBuild(id) => self.forget_build(id, cx),
+            Action::DeleteBuildCache => self.delete_build_cache(cx),
         }
         cx.notify();
     }
@@ -699,6 +743,8 @@ impl Root {
             Section::Machines if self.machines.is_empty() && self.creating.is_none() => nothing("monitor", "No machines yet", "A machine is a full Linux that shares your Mac folders.")
                 .child(div().mt_3().child(button("new-empty", "Create machine", true).on_click(cx.listener(|t, _, window, cx| t.open_sheet(window, cx)))))
                 .into_any_element(),
+            Section::Networks => self.render_networks(window, cx),
+            Section::Builds => self.render_builds(window, cx),
             _ => self.render_rows(window, cx),
         }
     }
@@ -779,6 +825,15 @@ impl Root {
                 Some(v) => self.render_volume(v, window, cx),
                 None => nothing("drive", "Select a volume to see its files and what uses it."),
             },
+            Section::Networks => match self.network() {
+                Some(n) => self.render_network(n, cx),
+                None => nothing("network", "Select a network to see who is on it and how to reach them."),
+            },
+            Section::Builds => match self.build() {
+                Some(b) => self.render_build(b, cx),
+                None => nothing("hammer", "Select a build to see its steps, its log and what went wrong."),
+            },
+            Section::Activity => div().into_any_element(),
         }
     }
 
@@ -911,7 +966,7 @@ impl Root {
                                     cx.notify();
                                 })))
                                 // It has the keyboard, so Return deletes and Escape doesn't.
-                                .child(button("confirm", "Delete", true).bg(red()).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
+                                .child(button("confirm", c.action.verb(), true).bg(red()).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| t.run_confirmed(cx)))),
                         ),
                 )
                 .into_any_element(),
@@ -1006,7 +1061,7 @@ impl Root {
                         t.open_sheet(window, cx);
                     }
                 })))
-            }))
+            }).when(self.section == Section::Networks && on, |d| d.child(icon_button("new-network", "plus", 14., "New network").on_click(cx.listener(|t, _, window, cx| t.open_new_network(window, cx))))))
             .child(div().h(px(8.)).flex_none())
             .child(list)
             .child(deferred(
@@ -1078,13 +1133,19 @@ impl Render for Root {
         let list_width = self.list_width.min(room.max(LIST_LEAST));
         self.page_width = room + PAGE_WIDTH - list_width;
         let sidebar = self.render_sidebar(window, cx);
-        let list = self.render_list_pane(list_width, window, cx).into_any_element();
-        let detail = self.render_detail(window, cx);
+        self.leave_builds();
+        // What uses the CPU takes the whole page. Until there is an engine, it's like the others.
+        let pages = if self.section == Section::Activity && self.engine == Engine::Running {
+            vec![self.render_activity(window, cx)]
+        } else {
+            let list = self.render_list_pane(list_width, window, cx).into_any_element();
+            vec![list, div().flex().flex_col().flex_1().min_w_0().h_full().child(self.render_detail(window, cx)).into_any_element()]
+        };
         if !self.shows_logs() {
             self.logs.update(cx, |l, _| l.pause());
         }
         let confirm = self.render_confirm(cx);
-        let sheet = self.render_sheet(window, cx);
+        let sheet = self.render_sheet(window, cx).or_else(|| self.render_network_sheet(window, cx));
         let import = self.render_import(window, cx);
         let details = self.render_details(window, cx);
         let palette = self.render_palette(window, cx);
@@ -1102,7 +1163,7 @@ impl Render for Root {
             .font_family(FONT)
             .text_color(text())
             .child(sidebar)
-            .child(div().flex().flex_1().min_w_0().h_full().bg(bg()).child(list).child(div().flex().flex_col().flex_1().min_w_0().h_full().child(detail)))
+            .child(div().flex().flex_1().min_w_0().h_full().bg(bg()).children(pages))
             .children(resources)
             .child(div().absolute().bottom_4().right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast))
             .children(confirm)

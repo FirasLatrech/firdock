@@ -18,6 +18,7 @@ mod proxy;
 mod rosetta;
 mod state;
 mod swarm;
+mod usage;
 #[path = "../../../common/dns.rs"]
 mod dns;
 #[path = "../../../common/relay.rs"]
@@ -448,6 +449,11 @@ async fn control(mut s: VsockStream) {
         let reply = match parts.next().unwrap_or("") {
             "machines" => u8::from(machines::any_running()).to_string(),
             "ip" => address::current().map(|i| i.to_string()).unwrap_or_default(),
+            "usage" => {
+                let one = parts.next().map(String::from);
+                // Some milliseconds with many containers, which others needn't wait for.
+                tokio::task::spawn_blocking(move || usage::read(one.as_deref())).await.unwrap_or_default()
+            }
             "ca" => edge::ca_pem().replace('\n', "\\n"),
             // They have changed on the Mac.
             "certificates" => {

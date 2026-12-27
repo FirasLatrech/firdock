@@ -14,6 +14,8 @@ pub(super) enum Row {
     Image(String),
     Volume(String),
     Machine(String),
+    Network(String),
+    Build(String),
     /// A machine that's being made.
     Making,
 }
@@ -22,20 +24,20 @@ impl Row {
     /// What tells it from the others in its section.
     pub(super) fn key(&self) -> &str {
         match self {
-            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) => k,
+            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) | Row::Network(k) | Row::Build(k) => k,
             Row::Making => "",
         }
     }
 }
 
 /// What a row shows.
-struct Face {
-    badge: AnyElement,
-    title: String,
+pub(super) struct Face {
+    pub(super) badge: AnyElement,
+    pub(super) title: String,
     /// The second line, and its colour when it isn't the usual one.
-    sub: String,
-    tint: Option<Rgba>,
-    actions: Vec<AnyElement>,
+    pub(super) sub: String,
+    pub(super) tint: Option<Rgba>,
+    pub(super) actions: Vec<AnyElement>,
 }
 
 impl Root {
@@ -64,6 +66,9 @@ impl Root {
                 let making = self.creating.is_some().then_some(Row::Making);
                 making.into_iter().chain(self.machines.iter().filter(|m| self.matches(&m.name) || self.matches(&m.distro)).map(|m| Row::Machine(m.name.clone()))).collect()
             }
+            Section::Networks => self.network_rows(),
+            Section::Builds => self.build_rows(),
+            Section::Activity => self.activity.rows(),
         }
     }
 
@@ -77,17 +82,25 @@ impl Root {
             Section::Images => self.selected_image.clone().map(Row::Image),
             Section::Volumes => self.selected_volume.clone().map(Row::Volume),
             Section::Machines => self.selected_machine.clone().map(Row::Machine),
+            Section::Networks => self.networks.selected.clone().map(Row::Network),
+            Section::Builds => self.builds.selected.clone().map(Row::Build),
+            Section::Activity => self.activity.picked.clone(),
         }
     }
 
     /// Opens the page of a row.
     pub(super) fn pick(&mut self, row: &Row, cx: &mut Context<Self>) {
+        if self.section == Section::Activity {
+            return self.pick_activity(row, cx);
+        }
         match row {
             Row::Container(id, _) => (self.selected, self.selected_project) = (Some(id.clone()), None),
             Row::Project(name) => (self.selected, self.selected_project) = (None, Some(name.clone())),
             Row::Image(id) => self.selected_image = Some(id.clone()),
             Row::Volume(name) => self.selected_volume = Some(name.clone()),
             Row::Machine(name) => self.selected_machine = Some(name.clone()),
+            Row::Network(id) => self.networks.selected = Some(id.clone()),
+            Row::Build(id) => self.builds.selected = Some(id.clone()),
             Row::Making => {}
         }
         self.keep_tab();
@@ -354,6 +367,8 @@ impl Root {
                 let m = self.machines.iter().find(|x| x.name == *m)?.clone();
                 self.machine_face(&m, group, cx)
             }
+            Row::Network(id) => self.network_face(id, group, cx)?,
+            Row::Build(id) => self.build_face(id, group, cx)?,
             Row::Making => Face {
                 badge: div().size(px(30.)).flex().items_center().justify_center().child(icon("loading", 16.).text_color(accent())).into_any_element(),
                 title: "New machine".into(),
@@ -364,7 +379,7 @@ impl Root {
         })
     }
 
-    fn delete_action(&self, row: &Row, label: &'static str, group: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn delete_action(&self, row: &Row, label: &'static str, group: &SharedString, cx: &mut Context<Self>) -> AnyElement {
         let what = row.clone();
         row_action(format!("del-{}", row.key()), "delete", label, group)
             .on_click(cx.listener(move |t, _, _, cx| {

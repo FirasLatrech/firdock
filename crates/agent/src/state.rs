@@ -36,6 +36,7 @@ struct Docker {
     changes: u64,
     images: u64,
     volumes: u64,
+    networks: u64,
     direct: crate::ports::Direct,
 }
 
@@ -72,11 +73,12 @@ struct Change {
     left: HashSet<String>,
     images: bool,
     volumes: bool,
+    networks: bool,
 }
 
 impl Change {
     fn all() -> Change {
-        Change { everything: true, images: true, volumes: true, ..Default::default() }
+        Change { everything: true, images: true, volumes: true, networks: true, ..Default::default() }
     }
 
     fn add(&mut self, line: &str) {
@@ -90,7 +92,12 @@ impl Change {
                 }
                 (actor["ID"].as_str(), !matches!(action, "create" | "die" | "destroy"))
             }
-            Some("network") => (actor["Attributes"]["container"].as_str(), true),
+            // Without a container, the network itself has come or gone.
+            Some("network") => {
+                let id = actor["Attributes"]["container"].as_str();
+                self.networks |= id.is_none();
+                (id, true)
+            }
             Some("image") => {
                 self.images = true;
                 return;
@@ -114,7 +121,7 @@ impl Change {
 
     /// Nothing but containers that have left a network. What comes next may say why.
     fn leaving(&self) -> bool {
-        !self.left.is_empty() && self.ids.is_empty() && self.still.is_empty() && !self.images && !self.volumes
+        !self.left.is_empty() && self.ids.is_empty() && self.still.is_empty() && !self.images && !self.volumes && !self.networks
     }
 }
 
@@ -125,10 +132,15 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
+/// A container's first process.
+pub fn init_pid(id: &str) -> Option<String> {
+    Some(std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok()?.trim().to_string())
+}
+
 // The Mac folders a container sees, as the kernel mounted them. What Docker was asked to mount doesn't tell:
 // a volume can lead to a Mac folder too, and mounting `/` brings all of them along.
 fn mac_folders(id: &str) -> BTreeSet<String> {
-    let mounts = std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok().and_then(|pid| std::fs::read_to_string(format!("/proc/{}/mountinfo", pid.trim())).ok());
+    let mounts = init_pid(id).and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok());
     // It may see any of them. If it has just stopped, the next event says so.
     mounts.map_or(BTreeSet::from(["/".to_string()]), |m| shared_folders(&m))
 }
@@ -188,6 +200,7 @@ async fn apply(c: &Change) -> bool {
     }
     d.images += u64::from(c.images);
     d.volumes += u64::from(c.volumes);
+    d.networks += u64::from(c.networks);
     true
 }
 
@@ -266,6 +279,13 @@ pub fn published(proto: &str, port: u16) -> Option<std::net::SocketAddr> {
     })
 }
 
+/// Running containers and the network mode of each, with a number that moves whenever they change.
+pub fn running() -> (u64, Vec<(String, String)>) {
+    let d = DOCKER.lock().unwrap();
+    let mode = |c: &Value| c["HostConfig"]["NetworkMode"].as_str().unwrap_or("").to_string();
+    (d.changes, d.containers.iter().map(|(id, c)| (id.clone(), mode(c))).collect())
+}
+
 fn snapshot() -> String {
     let d = DOCKER.lock().unwrap();
     let containers: Vec<Value> = sorted(&d).iter().map(|c| json!({"Ports": c["Ports"]})).chain(d.services.iter().cloned()).collect();
@@ -279,6 +299,7 @@ fn snapshot() -> String {
         "changes": d.changes,
         "images": d.images,
         "volumes": d.volumes,
+        "networks": d.networks,
         "direct": d.direct,
         "machines": machines::list(),
         "ports": machines::ports(),
@@ -338,7 +359,10 @@ mod tests {
         c.add(r#"{"Type":"network","Action":"create","Actor":{"ID":"net2","Attributes":{}}}"#);
         assert_eq!(c.ids, HashSet::from(["abc".to_string(), "def".to_string()]));
         assert!(c.still.is_empty() && c.left.is_empty());
-        assert!(!c.images && !c.volumes && !c.everything);
+        assert!(!c.images && !c.volumes && !c.everything && c.networks);
+        let mut joined = Change::default();
+        joined.add(r#"{"Type":"network","Action":"connect","Actor":{"ID":"net1","Attributes":{"container":"def"}}}"#);
+        assert!(!joined.networks, "the list of networks is the same");
         c.add(r#"{"Type":"image","Action":"pull","Actor":{"ID":"alpine:3.23"}}"#);
         c.add(r#"{"Type":"volume","Action":"create","Actor":{"ID":"v"}}"#);
         c.add("not json");

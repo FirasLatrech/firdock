@@ -37,7 +37,7 @@ impl Root {
             Tab::Logs => self.render_logs(&[&c], cx),
             Tab::Terminal => self.render_terminal(format!("container:{}", c.id), data::container_shell_argv(&c.id), running, window, cx),
             Tab::Files => self.render_files(Target { kind: "container", name: c.id.clone() }, running, window, cx),
-            Tab::Info => self.render_info(&c, cx),
+            Tab::Info | Tab::Steps => self.render_info(&c, cx),
         };
         let end = self.render_end(&c, cx);
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).children(end).into_any_element()
@@ -138,6 +138,7 @@ impl Root {
             .flex_1()
             .overflow_y_scroll()
             .p_4()
+            .when(c.running(), |d| d.child(self.usage_card(crate::usage::Who::Container(c.id.clone()), cx)))
             .child(
                 info_card()
                     .child(info_row("Status", c.status.clone()))

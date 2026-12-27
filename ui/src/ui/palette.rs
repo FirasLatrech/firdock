@@ -93,6 +93,8 @@ impl Root {
                 let label = match &row {
                     Row::Container(id, _) => self.containers.iter().find(|c| c.id == *id).map_or(String::new(), |c| c.label().to_string()),
                     Row::Image(id) => self.images.iter().find(|i| i.id == *id).map_or(String::new(), |i| i.name.clone()),
+                    Row::Network(_) => self.network().map_or(String::new(), |n| n.name),
+                    Row::Build(_) => self.build().map_or(String::new(), |b| format!("the build of {}", b.name())),
                     other => other.key().to_string(),
                 };
                 let runs = self.current_runs();
@@ -145,6 +147,10 @@ impl Root {
                     let logo = self.logos.get(&i.name).copied().flatten().map(|l| (i.name.clone(), l));
                     add(10, &i.name, Hit { logo, ..hit("layers", i.name.clone(), &format!("image · {}", data::fmt_bytes(i.size)), Rc::new(move |t, window, cx| t.go_to(Section::Images, &pick, window, cx))) });
                 }
+                for (id, name) in self.networks.names() {
+                    let pick = Row::Network(id);
+                    add(10, &name, hit("network", name.clone(), "network", Rc::new(move |t, window, cx| t.go_to(Section::Networks, &pick, window, cx))));
+                }
                 for v in &self.volumes {
                     let pick = Row::Volume(v.name.clone());
                     add(10, &v.name, hit("drive", v.name.clone(), "volume", Rc::new(move |t, window, cx| t.go_to(Section::Volumes, &pick, window, cx))));
@@ -158,6 +164,7 @@ impl Root {
             add(0, "New machine create linux", command("plus", "New machine…".into(), Box::new(NewMachine)));
             add(0, "Import from OrbStack Docker Desktop", command("download", "Import from another app…".into(), Box::new(ImportWork)));
             add(0, "Refresh reload", command("refresh", "Refresh".into(), Box::new(Refresh)));
+            add(0, "Show what uses the CPU top stats network disk", hit("activity", "Show what uses the CPU".into(), "", Rc::new(|t, _, cx| t.open_section(Section::Activity, cx))));
             add(0, "Show memory use RAM", hit("activity", "Show memory use".into(), "", Rc::new(|t, _, cx| if !t.resources { t.toggle_resources(cx) })));
             if self.shows_logs() {
                 add(0, "Next error in the log", command("chevron_down", "Next error in the log".into(), Box::new(NextError)));

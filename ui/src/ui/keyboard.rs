@@ -6,7 +6,7 @@ use crate::commands::*;
 impl Root {
     /// Whether something lies over the window that has to be answered or closed first.
     pub(super) fn dialog(&self) -> bool {
-        self.confirm.is_some() || self.sheet.is_some() || self.import.is_some() || self.details.is_some() || self.palette.is_some()
+        self.confirm.is_some() || self.sheet.is_some() || self.import.is_some() || self.details.is_some() || self.palette.is_some() || self.networks.asks()
     }
 
     /// Gives a dialog the keyboard as it opens, and gives it back when it has closed.
@@ -19,7 +19,7 @@ impl Root {
         if open {
             self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus);
             // The other ones have a field that takes it.
-            if self.confirm.is_some() || self.import.is_some() {
+            if self.confirm.is_some() || self.import.is_some() || self.networks.picks() {
                 window.focus(&self.dialog_focus);
             }
         } else {
@@ -29,7 +29,7 @@ impl Root {
 
     /// Closes what lies on top. Escape does this, and on the bare window it goes back to the list.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() {
+        if self.palette.take().is_some() || self.details.take().is_some() || self.confirm.take().is_some() || self.sheet.take().is_some() || self.networks.close() {
         } else if self.import.as_ref().is_some_and(|i| !i.running) {
             self.import = None;
         } else if self.import.is_some() {
@@ -112,7 +112,8 @@ impl Root {
             (Section::Containers, _) => &[(Tab::Logs, "Logs"), (Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Volumes, _) => &[(Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Machines, _) => &[(Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
-            (Section::Images, _) => &[],
+            (Section::Builds, _) => &[(Tab::Steps, "Steps"), (Tab::Logs, "Log"), (Tab::Info, "Info")],
+            (Section::Images | Section::Networks | Section::Activity, _) => &[],
         }
     }
 
@@ -120,7 +121,7 @@ impl Root {
     pub(super) fn keep_tab(&mut self) {
         let tabs = self.tabs();
         if !tabs.is_empty() && !tabs.iter().any(|t| t.0 == self.tab) {
-            self.tab = if tabs.iter().any(|t| t.0 == Tab::Files) && self.section == Section::Volumes { Tab::Files } else { tabs.last().map_or(Tab::Info, |t| t.0) };
+            self.tab = if self.section == Section::Builds { Tab::Steps } else if tabs.iter().any(|t| t.0 == Tab::Files) && self.section == Section::Volumes { Tab::Files } else { tabs.last().map_or(Tab::Info, |t| t.0) };
         }
     }
 
@@ -162,15 +163,21 @@ impl Root {
     /// Gives the keyboard to what the page shows.
     pub(super) fn enter_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        if self.section == Section::Activity {
+            if let Some(row) = self.current() {
+                self.open_from_activity(&row, window, cx);
+            }
+        }
         if self.tabs().is_empty() {
             return;
         }
         match self.tab {
+            Tab::Logs if self.section == Section::Builds => self.enter_build_log(window, cx),
             Tab::Logs => window.focus(&self.logs.read(cx).pane.read(cx).focus),
             // It may not be there yet, so it takes the keyboard when it is.
             Tab::Terminal => self.enter_terminal = true,
             Tab::Files => window.focus(&self.files_focus),
-            Tab::Info => window.focus(&self.tabs_focus),
+            Tab::Info | Tab::Steps => window.focus(&self.tabs_focus),
         }
     }
 
@@ -304,6 +311,8 @@ impl Root {
                 confirm(format!("Delete the volume {v}?"), body, Action::DeleteVolume(v.clone()))
             }
             Row::Machine(m) => confirm(format!("Delete the machine {m}?"),  "Everything in it is deleted for good. Files in your Mac folders stay.".into(), Action::DeleteMachine(m.clone())),
+            Row::Network(id) => return self.ask_to_delete_network(id, cx),
+            Row::Build(id) => self.builds.get(id).filter(|b| b.ended.is_some()).and_then(|b| confirm(format!("Delete the build of {} from the history?", b.name()), "Its steps and its log are deleted. What it made stays.".into(), Action::DeleteBuild(id.clone()))),
             Row::Making => None,
         };
         cx.notify();

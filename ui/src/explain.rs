@@ -34,6 +34,14 @@ pub fn explain(raw: &str) -> Said {
         "A container still uses this volume. Delete that container first.".into()
     } else if has("has active endpoints") {
         "Containers are still connected to this network. Disconnect or delete them first.".into()
+    } else if has("fully subnetted") || has("non-overlapping ipv4") {
+        "Docker has no free subnet left. Enter one yourself, like 10.50.0.0/24, or delete networks you don't need.".into()
+    } else if has("pool overlaps") {
+        "Another network already uses these addresses. Enter a different subnet.".into()
+    } else if has("already exists in network") {
+        "It's on this network already.".into()
+    } else if has("sharing network namespace") || has("private (none) mode") {
+        "This container uses the network of the VM or of another container, so it can't join others.".into()
     } else if has("no such container") || has("no such image") || has("no such volume") || has("no such exec") || has("container not found") {
         "It isn't there any more.".into()
     } else if has("is already in progress") {
@@ -94,6 +102,8 @@ mod tests {
             ("driver failed programming external connectivity on endpoint web (ab12): Bind for 0.0.0.0:8080 failed: port is already allocated", "Port 8080 is already in use"),
             ("conflict: unable to delete e7642ac3e515 (cannot be forced) - image is being used by running container f983ccbc5ce6", "A container still uses this image"),
             ("remove shop_db-data: volume is in use - [0123]", "A container still uses this volume"),
+            ("invalid pool request: Pool overlaps with other one on this address space", "Another network already uses these addresses"),
+            ("all predefined address pools have been fully subnetted", "Docker has no free subnet left"),
             ("invalid mount config for type \"bind\": bind source path does not exist: /Users/me/x", "The folder /Users/me/x doesn't exist on your Mac"),
             ("Unable to spawn /x/firdock because:\nNo viable candidates found in PATH \"/usr/local/bin:/usr/bin\"", "Firdock's own command line tool is missing"),
         ] {
