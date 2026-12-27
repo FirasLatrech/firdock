@@ -559,6 +559,7 @@ fn oci_config(name: &str, cfg: &Value) -> Value {
             bind("/mnt/mac/private", "/private", false),
             bind("/mnt/mac", "/mnt/mac", false),
             bind(AGENT_DIR, AGENT_DIR, true),
+            bind(crate::mac::SSH_DIR, crate::mac::SSH_DIR, true),
         ],
         "linux": {
             "namespaces": [

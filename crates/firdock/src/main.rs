@@ -8,9 +8,12 @@ mod daemon;
 mod disk;
 mod home;
 mod import;
+mod lend;
 mod lists;
+mod localhost;
 mod log;
 mod machine;
+mod macos;
 mod ports;
 mod problems;
 mod pulse;
@@ -324,6 +327,11 @@ fn main() {
         Some("daemon") => {
             log::of_daemon();
             tokio::runtime::Runtime::new().map_err(|e| e.to_string()).and_then(|rt| rt.block_on(daemon::run(p)))
+        }
+        // For read_certificates in macos.rs.
+        Some("__certificates") => {
+            print!("{}", macos::certificates());
+            Ok(())
         }
         Some("start") => start(&p),
         Some("repair") => repair(&p),

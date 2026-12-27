@@ -77,10 +77,13 @@ struct Talk {
     asked: bool,
     at_once: bool,
     create: Option<String>,
+    login: bool,
     keeps: bool,
     ends: Option<String>,
     /// Output, a log or files, which confirm nothing once they've begun.
     stream: bool,
+    /// The request may take over the connection. The answer tells whether it has.
+    offered: bool,
 }
 
 fn find(data: &[u8], what: &[u8]) -> Option<usize> {
@@ -97,7 +100,7 @@ fn keeps(create: &Value) -> bool {
     let h = &create["HostConfig"];
     let stays = |path: &str| {
         let mac = ["/Users", "/Volumes", "/private", "/tmp", "/var/folders"].iter().any(|r| path.strip_prefix(r).is_some_and(|p| p.is_empty() || p.starts_with('/')));
-        let sock = path == "/var/run/docker.sock" || path == "/run/docker.sock";
+        let sock = ["/var/run/docker.sock", "/run/docker.sock", crate::mac::SSH_SOCK].contains(&path);
         !(mac || sock) || path.split('/').any(|p| p == "..")
     };
     let any = |v: &Value, f: &dyn Fn(&Value) -> bool| match v {
@@ -154,7 +157,7 @@ impl Talk {
             // More than one request at once: answers can't be told apart any more.
             return self.give_up();
         }
-        if self.create.is_some() {
+        if self.create.is_some() || self.login {
             self.buf.extend(data);
         }
         self.reading = Reading::Body(left - data.len());
@@ -163,6 +166,9 @@ impl Talk {
         }
         self.reading = Reading::Head;
         let body = std::mem::take(&mut self.buf);
+        if std::mem::take(&mut self.login) {
+            crate::mac::before_login(&body);
+        }
         if self.create.is_some() {
             let v: Value = serde_json::from_slice(&body).unwrap_or_default();
             if v["HostConfig"]["AutoRemove"] == true {
@@ -176,7 +182,7 @@ impl Talk {
 
     fn head(&mut self, all: &mut Vec<u8>, end: usize) -> bool {
         let unanswered = std::mem::replace(&mut self.asked, true);
-        (self.at_once, self.create, self.ends, self.stream) = (false, None, None, false);
+        (self.at_once, self.create, self.ends, self.stream, self.offered) = (false, None, None, false, false);
         let Some(head) = std::str::from_utf8(&all[..end]).ok().filter(|_| !unanswered) else {
             self.give_up();
             return true;
@@ -199,7 +205,10 @@ impl Talk {
         if parts.first().is_some_and(|v| v.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))) {
             parts.remove(0);
         }
-        self.stream = matches!((method, &parts[..]), ("POST", ["containers", _, "attach"] | ["exec", _, "start"]) | ("GET", ["containers", _, "logs" | "stats" | "archive" | "export"] | ["images", .., "get"]));
+        let raw = matches!((method, &parts[..]), ("POST", ["containers", _, "attach"] | ["exec", _, "start"]));
+        self.stream = raw || matches!((method, &parts[..]), ("GET", ["containers", _, "logs" | "stats" | "archive" | "export"] | ["images", .., "get"]));
+        // For these two Docker needs no `Upgrade`.
+        upgrade |= raw;
         let mut brief = BRIEF.lock().unwrap();
         let mut hold = true;
         let mut early = false;
@@ -230,7 +239,8 @@ impl Talk {
                 }
             }
             ["images", ..] => hold = method == "DELETE" || parts == ["images", "prune"],
-            ["build" | "session" | "grpc" | "events" | "exec" | "auth" | "distribution", ..] => hold = false,
+            ["auth"] => (self.login, hold) = (length <= MAX_CREATE, false),
+            ["build" | "session" | "grpc" | "events" | "exec" | "distribution", ..] => hold = false,
             _ => {}
         }
         hold &= brief.values().any(|c| c.ended.is_some());
@@ -249,6 +259,7 @@ impl Talk {
         if upgrade && !chunked {
             // What follows belongs to this request.
             self.reading = Reading::Stream;
+            self.offered = true;
         } else if chunked {
             self.give_up();
         } else {
@@ -260,6 +271,11 @@ impl Talk {
     /// Takes what Docker sends. Returns whether that may go on before everything is on disk.
     fn answer(&mut self, data: &[u8]) -> bool {
         self.asked = false;
+        if std::mem::take(&mut self.offered) && !data.starts_with(b"HTTP/1.1 101") && find(data, b"application/vnd.docker.").is_none() {
+            // Refused, or done already. What comes next is a request like any other.
+            self.reading = Reading::Head;
+            self.stream = false;
+        }
         if let Some(name) = &self.create {
             self.buf.extend(data);
             let id = find(&self.buf, b"\"Id\":\"").and_then(|at| std::str::from_utf8(self.buf.get(at + 6..at + 70)?).ok()).filter(|id| is_id(id));
@@ -382,6 +398,31 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_takes_over_the_connection() {
+        let exec = |head: &str| format!("POST /v1.47/exec/abc/start HTTP/1.1\r\n{head}Content-Length: 2\r\n\r\n{{}}").into_bytes();
+        for head in ["Upgrade: tcp\r\n", ""] {
+            let mut t = Talk::default();
+            t.ask(exec(head));
+            // A client may send input before it has seen the answer.
+            assert_eq!(t.ask(b"early".to_vec()), (b"early".to_vec(), false));
+            assert!(!t.answer(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n"));
+            assert_eq!(t.ask(b"no line end".to_vec()), (b"no line end".to_vec(), false), "input goes on at once");
+            assert!(t.answer(b"output"));
+            // Refused, or nothing to stream: the connection is used for the next request.
+            for refused in ["HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"] {
+                let mut t = Talk::default();
+                t.ask(exec(head));
+                assert!(!t.answer(refused.as_bytes()));
+                t.ask(post("/volumes/create", "{}"));
+                assert!(!t.answer(b"HTTP/1.1 201 Created\r\n\r\n") && !t.answer(b"{}"), "this has to be on disk");
+                t.ask(post("/containers/create", r#"{"HostConfig":{"AutoRemove":true}}"#));
+                assert!(t.answer(&created(&"d".repeat(64))));
+            }
+        }
+        gone(&"d".repeat(64));
+    }
+
+    #[test]
     fn requests_can_come_in_pieces() {
         let whole = post("/containers/create", r#"{"HostConfig":{"AutoRemove":true}}"#);
         let id = "c".repeat(64);
@@ -402,7 +443,7 @@ mod tests {
     fn what_stays_is_kept() {
         let k = |h: Value| keeps(&json!({"HostConfig": h}));
         assert!(!k(json!({})) && !k(json!({"Binds": null, "Mounts": [], "VolumesFrom": null})));
-        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock"]})));
+        assert!(!k(json!({"Binds": ["/Users/me:/w:ro", "/tmp/x:/x", "/var/run/docker.sock:/var/run/docker.sock", "/run/host-services/ssh-auth.sock:/agent"]})));
         assert!(k(json!({"Binds": ["data:/w"]})) && k(json!({"Binds": ["/data/x:/w"]})) && k(json!({"Binds": ["/Users/../data:/w"]})) && k(json!({"Binds": ["/Usersx:/w"]})));
         assert!(!k(json!({"Mounts": [{"Type": "bind", "Source": "/Users/me"}, {"Type": "tmpfs"}, {"Type": "volume"}]})));
         assert!(k(json!({"Mounts": [{"Type": "volume", "Source": "data"}]})) && k(json!({"Mounts": [{"Type": "cluster"}]})));

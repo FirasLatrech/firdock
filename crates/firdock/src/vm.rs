@@ -25,15 +25,20 @@ pub struct Config {
     pub repair: bool,
     /// Someone is already waiting for Docker, so it starts along with the VM.
     pub docker: bool,
+    pub docker_sock: String,
+    /// macOS has a proxy.
+    pub proxies: bool,
 }
 
 // Linux starts with 384 MB, and the guest's agent adds the rest of the VM's memory when it's needed, each
 // block with its own bookkeeping (image/kernel/patches): macOS never gets back what the VM has once used.
 // `rcu_expedited` takes about 90 ms off Docker's start, which changes the network setup a hundred times.
 // Lower numbers here are measured savings.
+// Without `hugetlb`, for which Docker has no option: containerd can't read its counters, and says so in the log
+// four times whenever something asks for a container's statistics.
 const KERNEL_ARGS: &str = "console=hvc0 root=/dev/vda rootfstype=ext4 ro rootwait=5 init=/sbin/firdock-init quiet \
 panic=1 swiotlb=noforce transparent_hugepage=madvise init_on_alloc=0 mem=384M memory_hotplug.memmap_on_memory=1 \
-dhash_entries=131072 ihash_entries=65536 thash_entries=8192 rcupdate.rcu_expedited=1 nf_conntrack.hashsize=32768";
+dhash_entries=131072 ihash_entries=65536 thash_entries=8192 rcupdate.rcu_expedited=1 nf_conntrack.hashsize=32768 cgroup_disable=hugetlb";
 
 const SEND_BUFFER: libc::c_int = 256 * 1024;
 
@@ -129,7 +134,10 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         let extra = std::env::var("FIRDOCK_KERNEL_ARGS_EXTRA").map(|e| format!(" {e}")).unwrap_or_default();
         let docker = if c.docker { " firdock.docker" } else { "" };
         let repair = if c.repair { " firdock.repair" } else { "" };
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS}{format}{repair}{docker}{extra}")));
+        // For containers that get Docker's socket by this path (crates/agent/src/macsock.rs).
+        let sock = c.docker_sock.replace('\\', "\\134").replace(' ', "\\040").replace('"', "\\042");
+        let proxies = if c.proxies { " firdock.proxies" } else { "" };
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{repair}{docker}{proxies}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);

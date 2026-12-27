@@ -16,7 +16,7 @@ use anyhow::{Context as _, anyhow};
 use block::ConcreteBlock;
 use cocoa::{
     appkit::{
-        NSApplication, NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular,
+        NSApplication, NSApplicationActivationPolicy::{NSApplicationActivationPolicyProhibited, NSApplicationActivationPolicyRegular},
         NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSOpenPanel, NSPasteboard,
         NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
         NSPasteboardTypeTIFF, NSSavePanel, NSWindow,
@@ -204,7 +204,8 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
-            pasteboard: unsafe { NSPasteboard::generalPasteboard(nil) },
+            // Firdock patch: a test run has a clipboard of its own, so it can't replace what the user copied.
+            pasteboard: unsafe { if cfg!(feature = "drive") { NSPasteboard::pasteboardWithUniqueName(nil) } else { NSPasteboard::generalPasteboard(nil) } },
             text_hash_pasteboard_type: unsafe { ns_string("zed-text-hash") },
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
@@ -1387,7 +1388,8 @@ extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
 extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        // Firdock patch: a test run stays out of the Dock and never takes the focus.
+        app.setActivationPolicy_(if cfg!(feature = "drive") { NSApplicationActivationPolicyProhibited } else { NSApplicationActivationPolicyRegular });
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];

@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio_vsock::VsockStream;
 
 // Only events that change what we show or forward. Health checks raise three `exec` events each.
-const EVENTS: &str = r#"{"type":["container","network","image","volume"],"event":["create","start","die","destroy","pause","unpause","rename","update","health_status","connect","disconnect","pull","load","import","tag","untag","delete","prune"]}"#;
+const EVENTS: &str = r#"{"type":["container","network","image","volume","service"],"event":["create","start","die","destroy","remove","pause","unpause","rename","update","health_status","connect","disconnect","pull","load","import","tag","untag","delete","prune"]}"#;
 // A safety net, in case an event is ever lost.
 const FULL_REFRESH: Duration = Duration::from_secs(600);
 const RETRY: Duration = Duration::from_secs(1);
@@ -29,6 +29,7 @@ struct Docker {
     containers: HashMap<String, Value>,
     /// The Mac folders each of them sees.
     mac: HashMap<String, BTreeSet<String>>,
+    services: Vec<Value>,
     /// Counters the Mac compares to know what to ask for again.
     changes: u64,
     images: u64,
@@ -134,7 +135,7 @@ fn shared_folders(mountinfo: &str) -> BTreeSet<String> {
 }
 
 // The kernel writes a space as \040.
-fn unescape(s: &str) -> String {
+pub fn unescape(s: &str) -> String {
     let (mut out, b, mut i) = (Vec::new(), s.as_bytes(), 0);
     while i < b.len() {
         let code = (b[i] == b'\\').then(|| s.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok())).flatten();
@@ -156,7 +157,9 @@ async fn apply(c: &Change) -> bool {
         let Some(Value::Array(list)) = docker_get(&path).await else { return false };
         fresh = Some(list);
     }
+    let services = crate::swarm::services().await;
     let mut d = DOCKER.lock().unwrap();
+    d.services = services;
     if let Some(list) = fresh {
         if everything {
             d.containers.clear();
@@ -252,12 +255,13 @@ pub fn published(proto: &str, port: u16) -> Option<std::net::SocketAddr> {
 
 fn snapshot() -> String {
     let d = DOCKER.lock().unwrap();
-    let containers: Vec<Value> = sorted(&d).iter().map(|c| json!({"Ports": c["Ports"]})).collect();
+    let containers: Vec<Value> = sorted(&d).iter().map(|c| json!({"Ports": c["Ports"]})).chain(d.services.iter().cloned()).collect();
     // A Linux machine sees them all.
     let mac: BTreeSet<&str> = d.mac.values().flatten().map(String::as_str).chain(machines::any_running().then_some("/")).collect();
     json!({
         "docker": docker_wanted(),
         "down": crate::down::why(),
+        "ip": crate::ports::address().map(|ip| ip.to_string()),
         "containers": containers,
         "mac": mac,
         "changes": d.changes,

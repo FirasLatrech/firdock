@@ -4,6 +4,7 @@
   "ip": "127.0.0.1",
   "dns": ["198.19.249.1"],
   "userland-proxy": false,
+  "min-api-version": "1.24",
   "default-runtime": "crun",
   "runtimes": { "crun": { "path": "/usr/bin/crun" } },
   "log-driver": "json-file",

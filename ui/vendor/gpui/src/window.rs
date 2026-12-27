@@ -881,11 +881,17 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    #[cfg(feature = "drive")]
+    painted_text: Vec<(String, Bounds<Pixels>)>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// Firdock patch: the focus got where it is with Tab, so whoever looks for it is using the keyboard.
+    focus_visible: bool,
+    /// Firdock patch: gets the keys while what has the focus isn't on the screen.
+    fallback_focus: Option<FocusHandle>,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
@@ -1265,11 +1271,15 @@ impl Window {
             active,
             hovered,
             needs_present,
+            #[cfg(feature = "drive")]
+            painted_text: Vec::new(),
             last_input_timestamp,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            focus_visible: false,
+            fallback_focus: None,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SubscriberSet::new(),
@@ -1436,6 +1446,7 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
+            self.set_focus_visible(true);
             self.focus(&handle)
         }
     }
@@ -1447,8 +1458,32 @@ impl Window {
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
+            self.set_focus_visible(true);
             self.focus(&handle)
         }
+    }
+
+    /// Firdock patch: keys go here while nothing has the focus, or something that isn't on the screen.
+    pub fn set_fallback_focus(&mut self, handle: &FocusHandle) {
+        self.fallback_focus = Some(handle.clone());
+    }
+
+    /// Firdock patch: whether to show where the focus is, which only helps who uses the keyboard.
+    pub fn is_focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    fn set_focus_visible(&mut self, visible: bool) {
+        if self.focus_visible != visible {
+            self.focus_visible = visible;
+            self.refresh();
+        }
+    }
+
+    /// Firdock patch: to be called while painting a dialog, before what's in it: Tab stays within that.
+    pub fn begin_modal(&mut self) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.tab_stops.begin_modal();
     }
 
     /// Accessor for the text system.
@@ -1740,7 +1775,8 @@ impl Window {
 
     /// Returns whether this window is focused by the operating system (receiving key events).
     pub fn is_window_active(&self) -> bool {
-        self.active.get()
+        // Firdock patch: a script sees the window as if it was in front.
+        cfg!(feature = "drive") || self.active.get()
     }
 
     /// Returns whether this window is considered to be the window
@@ -1754,7 +1790,7 @@ impl Window {
         )) {
             self.hovered.get()
         } else {
-            self.is_window_active()
+            self.active.get()
         }
     }
 
@@ -1938,6 +1974,8 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        #[cfg(feature = "drive")]
+        self.painted_text.clear();
 
         // Restore the previously-used input handler.
         if let Some(input_handler) = self.platform_window.take_input_handler() {
@@ -1945,7 +1983,7 @@ impl Window {
         }
         self.draw_roots(cx);
         self.dirty_views.clear();
-        self.next_frame.window_active = self.active.get();
+        self.next_frame.window_active = self.is_window_active();
 
         // Register requested input handler with the platform window.
         if let Some(input_handler) = self.next_frame.input_handlers.pop() {
@@ -2000,6 +2038,38 @@ impl Window {
         self.invalidator.wake();
 
         ArenaClearNeeded
+    }
+
+    /// Firdock patch: hands the window an event as if macOS had sent it, for tests.
+    #[cfg(feature = "drive")]
+    pub fn simulate_event(&mut self, event: PlatformInput, cx: &mut App) {
+        self.dispatch_event(event, cx);
+    }
+
+    /// Firdock patch: everything written in the last frame and where, for tests.
+    #[cfg(feature = "drive")]
+    pub fn painted_text(&self) -> &[(String, Bounds<Pixels>)] {
+        &self.painted_text
+    }
+
+    /// Notes a painted text, unless it's scrolled or cut out of sight.
+    #[cfg(feature = "drive")]
+    pub fn note_text(&mut self, text: &str, bounds: Bounds<Pixels>) {
+        let seen = bounds.intersect(&self.content_mask().bounds);
+        if seen.size.width > px(1.) && seen.size.height > px(1.) {
+            self.painted_text.push((text.to_string(), seen));
+        }
+    }
+
+    /// Firdock patch: draws the window as it is now into memory, whether it's on screen or not, for
+    /// tests. Returns the width, the height and premultiplied BGRA pixels.
+    #[cfg(feature = "drive")]
+    pub fn snapshot(&mut self, cx: &mut App) -> Option<(u32, u32, Vec<u8>)> {
+        self.refresh();
+        self.draw(cx).clear();
+        let size = self.viewport_size.to_device_pixels(self.scale_factor);
+        let pixels = self.platform_window.snapshot(&self.rendered_frame.scene, size)?;
+        Some((i32::from(size.width) as u32, i32::from(size.height) as u32, pixels))
     }
 
     fn record_entities_accessed(&mut self, cx: &mut App) {
@@ -3619,6 +3689,7 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                self.set_focus_visible(false);
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
@@ -4008,6 +4079,10 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .focusable_node_id(focus_id)
+            })
+            .or_else(|| {
+                let fallback = self.fallback_focus.as_ref()?.id;
+                self.rendered_frame.dispatch_tree.focusable_node_id(fallback)
             })
             .unwrap_or_else(|| self.rendered_frame.dispatch_tree.root_node_id())
     }
