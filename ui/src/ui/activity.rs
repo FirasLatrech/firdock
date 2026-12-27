@@ -1,5 +1,6 @@
 //! What uses the CPU, the memory, the network and the disk right now, and a way to stop it.
 use super::*;
+use crate::menu::{self, At, Item};
 use crate::usage::{self, fmt_cpu, fmt_rate, Line, Meter, Reading, Silence, Use, Who};
 
 const ROW: f32 = 36.;
@@ -67,6 +68,8 @@ pub(super) struct Activity {
     stopping: HashSet<String>,
     /// The graph under the pointer, and how far along.
     hover: Option<(SharedString, f32)>,
+    /// The page beside a list has little room.
+    pub(super) narrow: bool,
 }
 
 /// A row of the table.
@@ -97,11 +100,9 @@ fn trace(line: Option<&Line>, now: Duration, column: Column, top: f32) -> Vec<Ve
     runs
 }
 
-fn paint(runs: &[Vec<(f32, f32)>], mark: Option<(f32, f32)>, b: Bounds<Pixels>, window: &mut Window) {
+fn paint(runs: &[Vec<(f32, f32)>], b: Bounds<Pixels>, window: &mut Window) {
     let hue = Hsla::from(accent());
-    // Half a line's width stays free, or the top and the bottom would be cut off.
-    let place = |(x, y): (f32, f32)| point(b.left() + b.size.width * x, b.bottom() - px(0.75) - (b.size.height - px(1.5)) * y);
-    window.paint_quad(fill(Bounds::new(point(b.left(), b.bottom() - px(1.)), size(b.size.width, px(1.))), white(0.07)));
+    let place = |p: (f32, f32)| spot(p, b);
     for run in runs {
         let (Some(first), Some(end)) = (run.first(), run.last()) else { continue };
         // One point alone still shows.
@@ -124,15 +125,15 @@ fn paint(runs: &[Vec<(f32, f32)>], mark: Option<(f32, f32)>, b: Bounds<Pixels>, 
             window.paint_path(p, hue);
         }
     }
-    if let Some(m) = mark {
-        let at = place(m);
-        window.paint_quad(fill(Bounds::new(point(at.x - px(0.5), b.top()), size(px(1.), b.size.height)), white(0.2)));
-        window.paint_quad(fill(Bounds::centered_at(at, size(px(7.), px(7.))), accent()).corner_radii(px(3.5)));
-    }
+}
+
+/// Where a point is drawn. Half a line's width stays free, or the top and the bottom would be cut off.
+fn spot((x, y): (f32, f32), b: Bounds<Pixels>) -> Point<Pixels> {
+    point(b.left() + b.size.width * x, b.bottom() - px(0.75) - (b.size.height - px(1.5)) * y)
 }
 
 fn spark(runs: Vec<Vec<(f32, f32)>>, width: f32) -> impl IntoElement {
-    canvas(|_, _, _| (), move |b, _, window, _| paint(&runs, None, b, window)).flex_none().w(px(width)).h(px(18.))
+    canvas(|_, _, _| (), move |b, _, window, _| paint(&runs, b, window)).flex_none().w(px(width)).h(px(18.))
 }
 
 impl Root {
@@ -197,21 +198,26 @@ impl Root {
         on
     }
 
-    /// Stops a container. Asked for a second time, it's ended without waiting for it to finish.
-    fn stop_running(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        let again = ids.iter().all(|id| self.activity.stopping.contains(id));
+    fn stop_machine(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.activity.stopping.insert(name.clone()) {
+            self.machine_call("stop", name, cx);
+        }
+    }
+
+    /// Stops containers, or ends them at once, without giving them time to finish.
+    fn stop_running(&mut self, ids: Vec<String>, at_once: bool, cx: &mut Context<Self>) {
         for id in ids {
             self.activity.stopping.insert(id.clone());
-            let how = if again { "kill" } else { "stop" };
+            let how = if at_once { "kill" } else { "stop" };
             cx.spawn(async move |this, cx| {
                 let path = format!("/containers/{id}/{how}");
                 let r = cx.background_spawn(async move { data::docker("POST", &path) }).await;
                 let _ = this.update(cx, |t, cx| {
-                    // The answer to the first question comes after the second one, and then it's over anyway.
-                    if let (Err(e), false) = (r, again) {
-                        if t.activity.stopping.remove(&id) {
-                            t.show_error(e, cx);
-                        }
+                    // One that ended by itself in the meantime needn't be ended.
+                    let on = t.containers.iter().any(|c| c.id == id && c.running());
+                    if let (Err(e), true) = (r, on) {
+                        t.activity.stopping.remove(&id);
+                        t.show_error(e, cx);
                     }
                 });
             })
@@ -263,12 +269,21 @@ impl Root {
             let note = if self.activity.stopping.contains(&m.name) { "stopping…".to_string() } else { format!("{} {}", m.distro, m.release) };
             groups.push((Row { who: Who::Machine(m.name.clone()), name: m.name.clone(), note, inside: false }, Vec::new()));
         }
+        if self.search.is_empty() {
+            for (who, name) in [(Who::Brief, "Builds and short runs"), (Who::Engine, "Docker engine"), (Who::Linux, "Linux and shared files")] {
+                if who != Who::Brief || self.activity.meter.now(&who).is_some() {
+                    groups.push((Row { who, name: name.into(), note: String::new(), inside: false }, Vec::new()));
+                }
+            }
+        }
+        let own = |r: &Row| matches!(r.who, Who::Brief | Who::Engine | Who::Linux);
         let order = |a: &Row, b: &Row| {
             let by_name = a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.note.cmp(&b.note));
             let place = |r: &Row| self.activity.places.get(&r.who).copied().unwrap_or(usize::MAX);
             let held = if self.activity.pointed { place(a).cmp(&place(b)) } else { std::cmp::Ordering::Equal };
             let by_use = match self.activity.sort {
-                Column::Name => by_name,
+                // What can't be stopped or opened isn't looked for by its name.
+                Column::Name => return held.then(own(a).cmp(&own(b))).then(if self.activity.upwards { by_name.reverse() } else { by_name }),
                 _ => self.weight(&b.who).total_cmp(&self.weight(&a.who)),
             };
             held.then(if self.activity.upwards { by_use.reverse() } else { by_use }).then(by_name)
@@ -288,13 +303,6 @@ impl Root {
         }
         if !self.activity.pointed {
             self.activity.places = rows.iter().enumerate().map(|(i, r)| (r.who.clone(), i)).collect();
-        }
-        if self.search.is_empty() {
-            for (who, name) in [(Who::Brief, "Builds and short runs"), (Who::Engine, "Docker engine"), (Who::Linux, "Linux and shared files")] {
-                if who != Who::Brief || self.activity.meter.now(&who).is_some() {
-                    rows.push(Row { who, name: name.into(), note: String::new(), inside: false });
-                }
-            }
         }
         rows
     }
@@ -424,7 +432,7 @@ impl Root {
         let at = self.activity.meter.at();
         let number = |column: Column, width: f32| {
             let quiet = now.is_none_or(|u| column.of(&u) < 1.);
-            div().flex_none().w(px(width)).text_xs().text_right().text_color(if quiet { muted() } else { text() }).child(now.map_or("…".to_string(), |u| column.word(&u)))
+            div().flex_none().w(px(width)).text_xs().text_right().text_color(if quiet { faint() } else { text() }).child(now.map_or("…".to_string(), |u| column.word(&u)))
         };
         let graph = |column: Column, top: f32| spark_width.map(|w| spark(trace(line, at, column, top), w));
         let (network, disk) = (number(Column::Network, 84.), number(Column::Disk, 84.));
@@ -459,7 +467,7 @@ impl Root {
             let label = if stopping { "Still stopping. End it now".to_string() } else { label.to_string() };
             row_action(format!("{key}-stop"), if stopping { "x" } else { "stop" }, label, &group).on_click(cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
-                t.stop_running(ids.clone(), cx);
+                t.stop_running(ids.clone(), stopping, cx);
             }))
         };
         let own = div().flex().flex_none().items_center().justify_center().size(px(22.));
@@ -479,9 +487,7 @@ impl Root {
                 let n = name.clone();
                 let action = row_action(format!("{key}-stop"), "stop", if stopping { "Stopping" } else { "Stop" }, &group).on_click(cx.listener(move |t, _, _, cx| {
                     cx.stop_propagation();
-                    if t.activity.stopping.insert(n.clone()) {
-                        t.machine_call("stop", n.clone(), cx);
-                    }
+                    t.stop_machine(n.clone(), cx);
                 }));
                 (avatar(&distro, "monitor", data::distro_logo(&distro), None, 22.).into_any_element(), Some(action.into_any_element()), None)
             }
@@ -503,7 +509,7 @@ impl Root {
             .h(px(ROW))
             .items_center()
             .gap(px(8.))
-            .pl(px(if row.inside { 32. } else { 8. }))
+            .pl(px(if row.inside { 50. } else { 8. }))
             .pr_2()
             .rounded_lg()
             .when(!plain, |d| d.cursor_pointer().hover(|s| s.bg(white(0.035))))
@@ -522,8 +528,44 @@ impl Root {
             )
             .child(cells)
             .child(div().flex().flex_none().w(px(24.)).justify_end().children(action))
+            .on_mouse_down(MouseButton::Right, {
+                let row = row.clone();
+                cx.listener(move |t, e: &MouseDownEvent, window, cx| {
+                    let items = t.row_menu(&row, cx);
+                    if !items.is_empty() {
+                        menu::open(At::Point(e.position), items, window, cx);
+                    }
+                })
+            })
             .on_click(cx.listener(move |t, _, _, cx| t.open_row(&who, cx)))
             .into_any_element()
+    }
+
+    fn row_menu(&mut self, row: &Row, cx: &mut Context<Self>) -> Vec<Item> {
+        let (who, name) = (row.who.clone(), row.name.clone());
+        let ids: Vec<String> = match &row.who {
+            Who::Container(id) => vec![id.clone()],
+            Who::Project(p) => self.containers.iter().filter(|c| c.running() && c.project.as_ref() == Some(p)).map(|c| c.id.clone()).collect(),
+            Who::Machine(_) => Vec::new(),
+            _ => return Vec::new(),
+        };
+        let folded = matches!(&row.who, Who::Project(p) if self.activity.folded.contains(p));
+        let open = match &row.who {
+            Who::Project(_) if folded => "Show its containers",
+            Who::Project(_) => "Hide its containers",
+            Who::Machine(_) => "Show machine",
+            _ => "Show container",
+        };
+        let mut items = vec![Item::new(open).icon("chevron_right").on_click(cx.listener(move |t, _, _, cx| t.open_row(&who, cx))), Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))), Item::separator()];
+        if let Who::Machine(m) = &row.who {
+            let m = m.clone();
+            items.push(Item::new("Stop").icon("stop").on_click(cx.listener(move |t, _, _, cx| t.stop_machine(m.clone(), cx))));
+            return items;
+        }
+        let (again, now) = (ids.clone(), ids);
+        items.push(Item::new(if matches!(row.who, Who::Project(_)) { "Stop all" } else { "Stop" }).icon("stop").on_click(cx.listener(move |t, _, _, cx| t.stop_running(again.clone(), false, cx))));
+        items.push(Item::new("End at once").icon("x").danger().on_click(cx.listener(move |t, _, _, cx| t.stop_running(now.clone(), true, cx))));
+        items
     }
 
     /// A row leads to the page of what it's about.
@@ -556,6 +598,8 @@ impl Root {
         let label = match column {
             Column::Cpu => "CPU",
             Column::Memory => "Memory",
+            // What goes on between containers isn't in the VM's own number.
+            Column::Network if *who == Who::Vm => "Outside network",
             Column::Network => "Network",
             _ => "Disk",
         };
@@ -600,10 +644,16 @@ impl Root {
             _ => "Read ↓ and written ↑ on the VM's disk. Files in Mac folders aren't in it",
         };
         let (root, pointed) = (cx.entity(), id.clone());
+        let compact = self.activity.narrow && *who != Who::Vm;
         let graph = canvas(
             |_, _, _| (),
             move |b, _, window, _| {
-                paint(&runs, mark, b, window);
+                window.paint_quad(fill(Bounds::new(point(b.left(), b.bottom() - px(1.)), size(b.size.width, px(1.))), white(0.07)));
+                paint(&runs, b, window);
+                if let Some(at) = mark.map(|m| spot(m, b)) {
+                    window.paint_quad(fill(Bounds::new(point(at.x - px(0.5), b.top()), size(px(1.), b.size.height)), white(0.2)));
+                    window.paint_quad(fill(Bounds::centered_at(at, size(px(7.), px(7.))), accent()).corner_radii(px(3.5)));
+                }
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                     if phase != DispatchPhase::Bubble {
                         return;
@@ -619,18 +669,13 @@ impl Root {
                 });
             },
         );
-        div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(112.))
-            .p(px(10.))
-            .rounded_lg()
-            .bg(white(0.03))
-            .border_1()
-            .border_color(border())
-            .child(div().id(SharedString::from(format!("{label}-label"))).tooltip(tip(hint)).text_xs().text_color(muted()).child(label))
+        let tile = div().id(id).flex().flex_col().flex_1().min_w(px(112.)).p(px(10.)).rounded_lg().bg(white(0.03)).border_1().border_color(border());
+        let title = div().id(SharedString::from(format!("{label}-label"))).flex_none().tooltip(tip(hint)).text_xs().text_color(muted()).child(label);
+        if compact {
+            let line = div().flex().items_baseline().justify_between().gap_2().child(title).child(div().truncate().text_sm().text_color(text()).child(value));
+            return tile.min_w(px(160.)).child(line).child(graph.w_full().h(px(20.)).mt_1()).into_any_element();
+        }
+        tile.child(title)
             .child(div().truncate().text_size(px(19.)).line_height(px(26.)).text_color(text()).child(value))
             .child(div().truncate().text_xs().text_color(muted()).child(detail))
             .child(graph.w_full().h(px(34.)).mt_2())

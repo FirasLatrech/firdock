@@ -1,5 +1,6 @@
 //! Docker's networks: the list, who is on one of them and how to reach them, and the sheet that makes one.
 use super::*;
+use crate::menu::{self, At, Item};
 use crate::networks::{self, Network, Place};
 
 #[derive(Default)]
@@ -146,7 +147,7 @@ impl Root {
             }), n.subnets.first().map(|(s, _)| s.clone()), n.internal.then(|| "internal".into())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let selected = self.networks.selected.as_ref() == Some(&n.id);
             let group = SharedString::from(format!("n-{}", n.id));
-            let (pick, gone) = (n.id.clone(), n.clone());
+            let (pick, gone, this) = (n.id.clone(), n.clone(), n.clone());
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("net-{}", n.id)))
@@ -177,6 +178,10 @@ impl Root {
                             t.ask_to_delete_network(&gone, cx);
                         })))
                     })
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, window, cx| {
+                        let items = t.network_menu(&this, cx);
+                        menu::open(At::Point(e.position), items, window, cx);
+                    }))
                     .on_click(cx.listener(move |t, _, _, cx| {
                         t.networks.selected = Some(pick.clone());
                         cx.notify();
@@ -184,6 +189,21 @@ impl Root {
             );
         }
         div().flex().flex_col().flex_1().min_h_0().child(self.search_box(cx)).child(rows).into_any_element()
+    }
+
+    fn network_menu(&self, n: &Network, cx: &mut Context<Self>) -> Vec<Item> {
+        let (name, id, join, gone) = (n.name.clone(), n.id.clone(), n.id.clone(), n.clone());
+        vec![
+            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(name.clone(), cx))),
+            Item::new("Copy ID").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(id.clone(), cx))),
+            Item::separator(),
+            Item::new("Connect a container…").icon("plus").on_click(cx.listener(move |t, _, _, cx| {
+                t.networks.joining = Some(join.clone());
+                cx.notify();
+            }))
+            .enabled(n.joinable()),
+            Item::new("Delete…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_to_delete_network(&gone, cx))).enabled(!n.built_in()),
+        ]
     }
 
     /// Asks Docker for the names of the containers on this network, once.
@@ -328,6 +348,8 @@ impl Root {
         let logo = self.logos.get(&c.image).copied().flatten();
         let (open, network, id, name) = (c.id.clone(), n.id.clone(), c.id.clone(), c.label().to_string());
         let network_name = n.name.clone();
+        let key = |what: &str| format!("{what}-{}-{}", c.id, n.id);
+        let addresses: Vec<AnyElement> = [&place.address, &place.address6].into_iter().filter(|a| !a.is_empty()).enumerate().map(|(i, a)| div().flex_none().child(self.chip(key(&format!("ip{i}")), a.clone(), None, cx)).into_any_element()).collect();
         let head = div()
             .flex()
             .items_center()
@@ -352,6 +374,7 @@ impl Root {
                         cx.notify();
                     })),
             )
+            .children(addresses)
             .when(n.joinable(), |d| {
                 d.child(icon_button(format!("leave-{}", c.id), "x", 12., "Disconnect").on_click(cx.listener(move |t, _, _, cx| {
                     t.confirm = Some(Confirm {
@@ -362,13 +385,11 @@ impl Root {
                     cx.notify();
                 })))
             });
-        let line = |label: &str, chips: Vec<AnyElement>| div().flex().gap_2().child(div().flex_none().w(px(58.)).pt(px(4.)).text_xs().text_color(muted()).child(label.to_string())).child(div().flex().flex_wrap().flex_1().min_w_0().gap_1().children(chips));
-        let key = |what: &str| format!("{what}-{}-{}", c.id, n.id);
-        let addresses: Vec<AnyElement> = [&place.address, &place.address6].into_iter().filter(|a| !a.is_empty()).enumerate().map(|(i, a)| self.chip(key(&format!("ip{i}")), a.clone(), None, cx).into_any_element()).collect();
+        let line = |label: &str, chips: Vec<AnyElement>| div().flex().gap_2().child(div().flex_none().w(px(68.)).pt(px(4.)).text_xs().text_color(muted()).child(label.to_string())).child(div().flex().flex_wrap().flex_1().min_w_0().gap_1().children(chips));
         let names = self.networks.names.get(&c.id).into_iter().flatten().filter(|(id, _)| *id == n.id).flat_map(|(_, names)| names);
         let names: Vec<AnyElement> = names.enumerate().map(|(i, a)| self.chip(key(&format!("name{i}")), a.clone(), None, cx).into_any_element()).collect();
-        // A database has a name and ports too, but nothing for a browser.
-        let page = image_kind(&c.image) != "drive";
+        // Without a port, nothing answers. A database has one, but nothing for a browser.
+        let page = !c.ports.is_empty() && image_kind(&c.image) != "drive";
         let mut mac: Vec<AnyElement> = Vec::new();
         for (i, d) in std::iter::once(c.domain()).chain(c.domains.iter().cloned()).enumerate() {
             let url = page.then(|| format!("https://{d}"));
@@ -383,7 +404,6 @@ impl Root {
             .p_2()
             .gap_2()
             .child(head)
-            .when(!addresses.is_empty(), |d| d.child(line("Address", addresses)))
             .when(!names.is_empty(), |d| d.child(line("Names", names)))
             .when(running, |d| d.child(line("On the Mac", mac)))
     }

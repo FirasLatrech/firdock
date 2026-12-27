@@ -1,8 +1,9 @@
 //! The builds BuildKit remembers and the ones that run: the list, and one of them with its steps, its log and
 //! what went wrong.
 use super::*;
-use crate::builds::{self, fmt_clock, fmt_time, Build, News, Place, State, Step, Steps, Trouble};
+use crate::builds::{self, fmt_clock, fmt_so_far, fmt_time, Build, News, Place, State, Step, Steps, Trouble};
 use crate::grpc::Cord;
+use crate::menu::{self, At, Item};
 use std::sync::{Arc, Mutex};
 
 /// Lines shown under a step. The log has all of them.
@@ -206,6 +207,11 @@ impl Root {
         .detach();
     }
 
+    fn ask_to_forget_build(&mut self, b: &Build, cx: &mut Context<Self>) {
+        self.confirm = Some(Confirm { title: format!("Delete the build of {}?", b.name()), body: "Its steps and its log are gone then. What it made stays.".into(), action: Action::DeleteBuild(b.id.clone()) });
+        cx.notify();
+    }
+
     /// Follows the steps of the selected build, or reads them if it's over.
     fn open_build(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.builds.picked().map(|b| b.id.clone()) else {
@@ -316,11 +322,11 @@ impl Root {
             let selected = self.builds.selected.as_ref() == Some(&b.id);
             let group = SharedString::from(format!("b-{}", b.id));
             let sub = match state {
-                State::Running => format!("{} of {} steps · {}", b.finished, b.steps.max(b.finished), fmt_time(b.took())),
+                State::Running => format!("running · {}", fmt_so_far(b.took())),
                 State::Done => format!("{} · {}{}", data::fmt_ago(b.started as u64), fmt_time(b.took()), if b.cached > 0 { format!(" · {}% cached", b.cached * 100 / b.steps.max(1)) } else { String::new() }),
                 _ => format!("{} · {} after {}", data::fmt_ago(b.started as u64), look(state).2.to_lowercase(), fmt_time(b.took())),
             };
-            let (pick, gone, name) = (b.id.clone(), b.id.clone(), b.name());
+            let (pick, gone, this) = (b.id.clone(), b.clone(), b.clone());
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("build-{}", b.id)))
@@ -342,16 +348,26 @@ impl Root {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(div().truncate().text_sm().text_color(text()).child(name.clone()))
+                            .child(div().truncate().text_sm().text_color(text()).child(b.name()))
                             .child(div().truncate().text_xs().text_color(muted()).child(sub)),
                     )
                     .when(state != State::Running && !quiet, |d| {
                         d.child(row_action(format!("del-{}", b.id), "delete", "Delete from the history", &group).on_click(cx.listener(move |t, _, _, cx| {
                             cx.stop_propagation();
-                            t.confirm = Some(Confirm { title: format!("Delete the build of {name}?"), body: "Its log and steps are gone then. What it made stays.".into(), action: Action::DeleteBuild(gone.clone()) });
-                            cx.notify();
+                            t.ask_to_forget_build(&gone, cx);
                         })))
                     })
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |t, e: &MouseDownEvent, window, cx| {
+                        let (id, copy) = (this.id.clone(), this.name());
+                        let gone = this.clone();
+                        let items = vec![
+                            Item::new("Copy name").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(copy.clone(), cx))),
+                            Item::new("Copy ID").icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(id.clone(), cx))),
+                            Item::separator(),
+                            Item::new("Delete from the history…").icon("delete").danger().on_click(cx.listener(move |t, _, _, cx| t.ask_to_forget_build(&gone, cx))).enabled(this.ended.is_some() && !t.asleep),
+                        ];
+                        menu::open(At::Point(e.position), items, window, cx);
+                    }))
                     .on_click(cx.listener(move |t, _, _, cx| {
                         t.builds.selected = Some(pick.clone());
                         cx.notify();
@@ -479,10 +495,15 @@ impl Root {
             .gap_y_1()
             .text_xs()
             .child(div().flex_none().px_2().py(px(2.)).rounded_full().bg(Hsla::from(color).opacity(0.14)).text_color(color).child(word))
-            .child(part(fmt_time(b.took())))
-            .child(part(match b.cached {
-                0 => format!("{} steps", b.steps),
-                n => format!("{n} of {} steps cached", b.steps),
+            .child(part(if b.ended.is_some() { fmt_time(b.took()) } else { fmt_so_far(b.took()) }))
+            .child(part(match (b.ended, b.cached) {
+                // The history counts them when it's over.
+                (None, _) => {
+                    let (done, all) = self.builds.open.as_ref().map_or((0, 0), |o| o.steps.lock().unwrap().progress());
+                    format!("{done} of {all} steps")
+                }
+                (_, 0) => format!("{} steps", b.steps),
+                (_, n) => format!("{n} of {} steps cached", b.steps),
             }))
             .when(b.warnings > 0, |d| d.child(part(if b.warnings == 1 { "1 warning".into() } else { format!("{} warnings", b.warnings) })))
             .child(part(data::fmt_ago(b.started as u64)))
@@ -490,6 +511,8 @@ impl Root {
 
     fn build_steps(&mut self, b: &Build, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(o) = self.builds.open.as_ref() else { return div().into_any_element() };
+        // It takes a look at the steps itself, so it can't wait until they're in use here.
+        let summary = self.build_summary(b).into_any_element();
         let steps = o.steps.clone();
         let steps = steps.lock().unwrap();
         let order = steps.in_order();
@@ -511,7 +534,7 @@ impl Root {
         for (at, s) in &order {
             rows = rows.child(self.step_row(*at, s, &steps, (begin, end), bars, unfolded.contains(at), b.ended.is_some(), cx));
         }
-        div().id("build-steps").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p_4().child(self.build_summary(b)).children(failure).child(rows).into_any_element()
+        div().id("build-steps").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p_4().child(summary).children(failure).child(rows).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -530,6 +553,7 @@ impl Root {
             (_, None) => String::new(),
             _ => match s.moved().filter(|_| running) {
                 Some((now, all)) => format!("{} of {}", data::fmt_bytes(now), data::fmt_bytes(all)),
+                None if running => fmt_so_far(s.took()),
                 None => fmt_time(s.took()),
             },
         };
@@ -561,7 +585,7 @@ impl Root {
                 }))
             })
             .child(state)
-            .child(div().flex_1().min_w_0().truncate().text_color(if quiet { muted() } else { text() }).child(what.to_string()))
+            .child(div().flex_1().min_w_0().truncate().text_color(if quiet { muted() } else { text() }).child(what))
             .when(!tag.is_empty() && !s.internal() && bars, |d| d.child(div().flex_none().text_xs().text_color(muted()).child(tag.to_string())))
             .when(bars, |d| d.child(div().flex_none().w(px(110.)).children(bar)))
             .child(div().flex_none().min_w(px(52.)).text_xs().text_right().text_color(muted()).child(time));
@@ -658,6 +682,7 @@ impl Root {
             .border_color(border())
             .text_xs()
             .child(div().flex_1().min_w_0().truncate().text_color(muted()).child(match steps.dropped {
+                0 if count == 1 => "1 line".into(),
                 0 => format!("{count} lines"),
                 n => format!("The last {count} lines of {}", count + n),
             }))
@@ -696,6 +721,7 @@ impl Root {
         div()
             .flex()
             .flex_col()
+            .w_full()
             .font_family(MONO)
             .text_size(px(11.5))
             .line_height(px(17.))
@@ -709,7 +735,7 @@ impl Root {
                         .mb(px(2.))
                         .font_family(FONT)
                         .text_xs()
-                        .child(div().flex_1().min_w_0().truncate().text_color(accent()).child(what.to_string()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(accent()).child(what))
                         .child(div().flex_none().text_color(muted()).child(tag.to_string())),
                 )
             })
@@ -739,7 +765,11 @@ impl Root {
                             t.selected_image = Some(id.clone());
                             cx.notify();
                         })),
-                        None => d.child(div().flex_none().text_xs().text_color(muted()).child("not there any more")),
+                        None => d.child(div().flex_none().text_xs().text_color(muted()).child(match b.state() {
+                            State::Running => "not yet",
+                            State::Done => "not there any more",
+                            _ => "not made",
+                        })),
                     }),
             );
         }
@@ -758,8 +788,8 @@ impl Root {
         }
         let when = info_card()
             .child(info_row("Started", format!("{} at {}", data::fmt_date(b.started as u64), fmt_clock(b.started))))
-            .child(info_row("Took", fmt_time(b.took())))
-            .child(info_row("Steps", format!("{}, {} of them cached", b.steps, b.cached)))
+            .when(b.ended.is_some(), |d| d.child(info_row("Took", fmt_time(b.took()))))
+            .when(b.ended.is_some(), |d| d.child(info_row("Steps", format!("{}, {} of them cached", b.steps, b.cached))))
             .child(self.fact("build-id".into(), "ID", b.id.clone(), cx));
         let warnings: Vec<_> = self.builds.open.iter().flat_map(|o| o.steps.lock().unwrap().warnings.clone()).collect();
         div()
@@ -770,7 +800,7 @@ impl Root {
             .overflow_y_scroll()
             .p_4()
             .child(self.build_summary(b))
-            .when(!b.images.is_empty(), |d| d.child(section_label("Made")).child(made))
+            .when(!b.images.is_empty(), |d| d.child(section_label(if b.images.len() == 1 { "Image" } else { "Images" })).child(made))
             .child(section_label("Asked for"))
             .child(asked)
             .child(section_label("Details"))
@@ -785,8 +815,8 @@ impl Root {
                         .text_sm()
                         .text_color(text())
                         .child(match w.line {
-                            Some(l) => format!("Line {l}: {}", w.text),
-                            None => w.text,
+                            Some(l) if !w.text.contains("(line ") => format!("Line {l}: {}", w.text),
+                            _ => w.text,
                         })
                         .when(!url.is_empty(), |d| d.cursor_pointer().hover(|s| s.bg(white(0.04))).tooltip(tip("Read more in the browser")).on_click(move |_, _, _| data::open_url(&url)))
                 }));

@@ -236,6 +236,8 @@ pub struct Line {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Step {
     id: String,
+    /// The steps it needs.
+    needs: Vec<String>,
     name: String,
     pub cached: bool,
     /// Each time it was worked on.
@@ -249,11 +251,11 @@ pub struct Step {
 
 impl Step {
     /// The stage and number in front, and what it does: "2/5" and "RUN make".
-    pub fn name(&self) -> (&str, &str) {
-        match self.name.strip_prefix('[').and_then(|n| n.split_once("] ")) {
-            Some((tag, what)) => (tag, what),
-            None => ("", &self.name),
-        }
+    pub fn name(&self) -> (&str, String) {
+        let (tag, what) = self.name.strip_prefix('[').and_then(|n| n.split_once("] ")).unwrap_or(("", &self.name));
+        // An image as it's written in the Dockerfile: without where it comes from, and its long checksum.
+        let short = |w: &str| w.split('@').next().filter(|_| w.contains("@sha256:")).unwrap_or(w).replace("docker.io/library/", "").replace("docker.io/", "").replace("docker-image://", "");
+        (tag, if what.contains("docker.io/") || what.contains("@sha256:") { what.split(' ').map(short).collect::<Vec<_>>().join(" ") } else { what.to_string() })
     }
 
     /// BuildKit's own work, like reading the Dockerfile.
@@ -354,6 +356,7 @@ impl Steps {
                     let at = self.index(field(v, 1).text());
                     let s = &mut self.list[at];
                     let (mut from, mut to) = (None, None);
+                    s.needs = fields(v.bytes()).filter(|(n, _)| *n == 2).map(|(_, v)| v.text()).collect();
                     for (n, v) in fields(v.bytes()) {
                         match n {
                             3 => s.name = v.text(),
@@ -396,11 +399,23 @@ impl Steps {
         }
     }
 
-    /// In the order they were worked on, each with its place in the list. What never got its turn comes last.
+    /// In the order they were worked on, each with its place in the list. Then those that are still to come,
+    /// each after what it needs.
     pub fn in_order(&self) -> Vec<(usize, &Step)> {
-        let mut all: Vec<(usize, &Step)> = self.list.iter().enumerate().filter(|(_, s)| !s.name.is_empty()).collect();
-        all.sort_by(|a, b| a.1.started().unwrap_or(f64::MAX).total_cmp(&b.1.started().unwrap_or(f64::MAX)));
+        let named = self.list.iter().enumerate().filter(|(_, s)| !s.name.is_empty());
+        let (mut all, mut left): (Vec<_>, Vec<_>) = named.partition(|(_, s)| s.started().is_some());
+        all.sort_by(|a, b| a.1.started().unwrap_or(0.).total_cmp(&b.1.started().unwrap_or(0.)));
+        while !left.is_empty() {
+            let ready = left.iter().position(|(_, s)| s.needs.iter().all(|n| left.iter().all(|(_, l)| l.id != *n))).unwrap_or(0);
+            all.push(left.remove(ready));
+        }
         all
+    }
+
+    /// How many are done, of those that are known so far.
+    pub fn progress(&self) -> (usize, usize) {
+        let named = self.list.iter().filter(|s| !s.name.is_empty());
+        (named.clone().filter(|s| s.ended().is_some() || s.cached).count(), named.count())
     }
 
     /// What one of them wrote.
@@ -489,6 +504,9 @@ pub fn reason(b: &Build) -> Option<String> {
         };
         return Some(format!("“{}” {how}.", shorten(command, 160)));
     }
+    if let Some(helper) = message.split_once("exec: \"docker-credential-").and_then(|(_, r)| r.split_once('"')).map(|(h, _)| h).filter(|_| message.contains("not found")) {
+        return Some(format!("The docker command couldn't read your saved logins, because docker-credential-{helper} isn't there. Install it, or take “credsStore” out of ~/.docker/config.json."));
+    }
     let last = |m: &str| m.rsplit_once("failed to solve: ").map_or(m, |(_, m)| m).trim().to_string();
     let m = last(message);
     if let Some(what) = m.strip_suffix(": not found") {
@@ -544,6 +562,11 @@ pub fn fmt_time(secs: f64) -> String {
     }
 }
 
+/// The time something has taken so far, which changes once a second.
+pub fn fmt_so_far(secs: f64) -> String {
+    if secs < 10. { format!("{} s", secs.max(0.) as u64) } else { fmt_time(secs.floor()) }
+}
+
 /// "14:05:09" in local time.
 pub fn fmt_clock(t: Time) -> String {
     logs::local_time((t * 1e9) as i128)
@@ -593,20 +616,22 @@ mod tests {
     fn steps_of_a_finished_build() {
         let s = steps_of(include_bytes!("testdata/steps.bin"));
         let names: Vec<_> = s.in_order().iter().map(|(_, s)| s.name()).collect();
-        assert_eq!(names[0], ("internal", "load build definition from Dockerfile"));
-        assert!(names.contains(&("base 3/3", "RUN for i in 1 2 3; do echo \"line $i\"; sleep 0.3; done")) && names.last() == Some(&("", "exporting to image")), "{names:?}");
+        assert_eq!(names[0], ("internal", "load build definition from Dockerfile".to_string()));
+        assert!(names.contains(&("base 1/3", "FROM alpine:3.23".into())) && names.contains(&("base 3/3", "RUN for i in 1 2 3; do echo \"line $i\"; sleep 0.3; done".into())), "{names:?}");
+        assert_eq!(names.last(), Some(&("", "exporting to image".into())));
         let step = |what: &str| s.in_order().into_iter().find(|(_, s)| s.name().1.starts_with(what)).unwrap();
         let (at, lines) = step("RUN for i");
         assert_eq!(s.output_of(at).collect::<Vec<_>>(), ["line 1", "line 2", "line 3"]);
         assert!(lines.took() > 0.9 && lines.took() < 1.1 && !lines.running() && !lines.cached);
-        assert!(step("FROM docker.io").1.cached && step("load build").1.internal());
+        assert_eq!(s.progress(), (10, 10));
+        assert!(step("FROM alpine").1.cached && step("load build").1.internal());
     }
 
     #[test]
     fn a_failed_build_says_where() {
         let s = steps_of(include_bytes!("testdata/steps-failed.bin"));
         let bad: Vec<_> = s.in_order().into_iter().filter(|(_, s)| s.error.is_some()).collect();
-        assert_eq!((bad.len(), bad[0].1.name(), s.output_of(bad[0].0).next()), (1, ("3/3", "RUN echo about to fail; exit 7"), Some("about to fail")));
+        assert_eq!((bad.len(), bad[0].1.name(), s.output_of(bad[0].0).next()), (1, ("3/3", "RUN echo about to fail; exit 7".to_string()), Some("about to fail")));
         let p = parse_place(include_bytes!("testdata/error.bin")).unwrap();
         assert_eq!((p.file.as_str(), p.from, p.to, p.lines.len(), p.lines[2].as_str()), ("Dockerfile", 3, 3, 3, "RUN echo about to fail; exit 7"));
         assert!(parse_place(b"").is_none() && parse_place(&[0x1a, 0xff]).is_none());
@@ -631,6 +656,16 @@ mod tests {
     }
 
     #[test]
+    fn what_is_still_to_come_is_in_the_order_it_will_run() {
+        let step = |id: &str, needs: &[&str], from: Option<f64>| Step { id: id.into(), name: id.into(), needs: needs.iter().map(|n| n.to_string()).collect(), spans: from.map(|f| (f, None)).into_iter().collect(), ..Default::default() };
+        let s = Steps { list: vec![step("export", &["copy", "run"], None), step("run", &["copy"], None), step("copy", &["from", "make"], None), step("make", &["from"], Some(2.)), step("from", &[], Some(1.))], ..Default::default() };
+        assert_eq!(s.in_order().iter().map(|(at, s)| (*at, s.id.as_str())).collect::<Vec<_>>(), [(4, "from"), (3, "make"), (2, "copy"), (1, "run"), (0, "export")]);
+        // Two that need each other can't happen, but mustn't hang the window.
+        let s = Steps { list: vec![step("a", &["b"], None), step("b", &["a"], None)], ..Default::default() };
+        assert_eq!(s.in_order().len(), 2);
+    }
+
+    #[test]
     fn a_step_can_be_worked_on_more_than_once() {
         let s = Step { spans: vec![(5., Some(7.)), (1., Some(2.)), (1.5, Some(3.))], ..Default::default() };
         assert_eq!((s.took(), s.started(), s.ended()), (4., Some(1.), Some(7.)));
@@ -644,6 +679,7 @@ mod tests {
         assert_eq!(why("process \"/bin/sh -c make all\" did not complete successfully: exit code: 137"), "“make all” ran out of memory or was killed (exit code 137).");
         assert_eq!(why("failed to solve: failed to compute cache key: failed to calculate checksum of ref abc::def: \"/nope.txt\": not found"), "/nope.txt isn't in the folder that's built, or .dockerignore leaves it out.");
         assert_eq!(why("alpine:nope: failed to resolve source metadata for docker.io/library/alpine:nope: docker.io/library/alpine:nope: not found"), "docker.io/library/alpine:nope wasn't found.");
+        assert!(why("error getting credentials - err: exec: \"docker-credential-osxkeychain\": executable file not found in $PATH, out: ``").starts_with("The docker command couldn't read your saved logins, because docker-credential-osxkeychain isn't there."));
         assert_eq!(why("dockerfile parse error on line 3: unknown instruction: RUNN (did you mean RUN?)"), "dockerfile parse error on line 3: unknown instruction: RUNN (did you mean RUN?)");
         assert_eq!(reason(&Build { error: Some((CANCELED, "context canceled".into())), ..Default::default() }).unwrap(), "It was stopped before it finished.");
     }

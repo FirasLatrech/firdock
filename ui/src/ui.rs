@@ -759,6 +759,8 @@ impl Render for Root {
         if self.section != Section::Builds || !on {
             self.leave_builds();
         }
+        // Beside the sidebar and the list, which take 544.
+        self.activity.narrow = window.viewport_size().width < px(850.);
         let wide = (on && self.section == Section::Activity).then(|| self.render_activity(window, cx));
         let sidebar = self.render_sidebar(cx);
         let list = self.render_list(cx);
