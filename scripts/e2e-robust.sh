@@ -105,7 +105,8 @@ if part ports; then
     hold() { python3 -c 'import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",39181)); s.listen(); time.sleep(600)' & HELD=$!; sleep 0.5; }
     listens() { nc -z 127.0.0.1 39181; }
     hold
-    check "a taken port is refused, and by whom" "port 39181 is already in use on this Mac, by Python (process $HELD)" dk run --rm -p 39181:80 alpine:3.23 true
+    check "a taken port is refused, and by whom" "port 39181 is already in use on this Mac, by Python (process $HELD)" dk run --rm --name refused -p 39181:80 alpine:3.23 true
+    check "and nothing waits for that container" "exit=125 left=" sh -c 'timeout 20 docker run --rm --name refused -p 39181:80 alpine:3.23 true >/dev/null 2>&1; echo "exit=$? left=$(docker ps -aq -f name=refused)"'
     kill $HELD; sleep 0.3
     check "a free one isn't" "fine" dk run --rm -p 39181:80 alpine:3.23 echo fine
     dk run -d --name back --restart always -p 39181:80 alpine:3.23 sh -c 'while :; do echo hi | nc -l -p 80; done' >/dev/null; stop >/dev/null; hold; start >/dev/null; until_ok 20 sh -c "'$D' status | grep -q 39181"
