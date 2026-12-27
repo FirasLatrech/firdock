@@ -32,6 +32,26 @@ fn done(r: Result<(), String>) -> Value {
     }
 }
 
+// Runs a long job and passes on what it says. It keeps going if the client disconnects, so cleanup still runs.
+async fn with_progress<T, F>(s: &mut UnixStream, job: impl FnOnce(mpsc::UnboundedSender<String>) -> F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let mut job = tokio::spawn(job(tx));
+    let result = loop {
+        tokio::select! {
+            Some(m) = rx.recv() => { send(s, json!({"progress": m})).await; }
+            r = &mut job => break r,
+        }
+    };
+    while let Ok(m) = rx.try_recv() {
+        send(s, json!({"progress": m})).await;
+    }
+    result.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 pub async fn serve(mut s: UnixStream) {
     let Some(line) = crate::read_line(&mut s).await else { return };
     let Ok(req) = serde_json::from_str::<Value>(&line) else {
@@ -55,26 +75,24 @@ pub async fn serve(mut s: UnixStream) {
             Err(e) => json!({"error": e}),
         },
         "create" => {
-            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             let req2 = req.clone();
-            let mut job = tokio::spawn(async move {
+            let job = |tx: mpsc::UnboundedSender<String>| async move {
                 let mut progress = move |m: String| {
                     let _ = tx.send(m);
                 };
                 machines::create(&req2, &mut progress).await
-            });
-            // The job keeps going if the client disconnects, so cleanup still runs.
-            let result = loop {
-                tokio::select! {
-                    Some(m) = rx.recv() => { send(&mut s, json!({"progress": m})).await; }
-                    r = &mut job => break r,
-                }
             };
-            while let Ok(m) = rx.try_recv() {
-                send(&mut s, json!({"progress": m})).await;
-            }
-            done(result.unwrap_or_else(|e| Err(e.to_string())))
+            done(with_progress(&mut s, job).await)
         }
+        "k8s" => match req["do"].as_str() {
+            Some("start") => match with_progress(&mut s, crate::k8s::start).await {
+                Ok(v) => json!({"ok": v}),
+                Err(e) => json!({"error": e}),
+            },
+            Some("stop") => done(crate::k8s::stop().await),
+            Some("delete") => done(crate::k8s::delete().await),
+            _ => json!({"ok": crate::k8s::status()}),
+        },
         "start" => done(machines::start(&name).await),
         "stop" => done(machines::stop(&name).await),
         "restart" => {
@@ -93,7 +111,7 @@ pub async fn serve(mut s: UnixStream) {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
         },
-        "exec" => return exec(req, s).await,
+        "exec" | "kubectl" => return exec(req, s).await,
         "ssh" => return crate::ssh::serve(&req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
@@ -143,6 +161,9 @@ pub fn inside(name: &str, pid: i32) -> Command {
 }
 
 fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
+    if req["op"] == "kubectl" {
+        return crate::k8s::kubectl(req);
+    }
     let mut c = inside(req["name"].as_str().unwrap_or(""), pid);
     if let Some(t) = req["term"].as_str() {
         c.env("TERM", t);
@@ -225,14 +246,21 @@ async fn pump<R: AsyncRead + Unpin + Send + 'static>(mut r: R, kind: u8, tx: mps
     }
 }
 
+/// The machine a command goes to, and the user there.
+fn machine(req: &Value) -> Result<(i32, String), String> {
+    let name = req["name"].as_str().unwrap_or("");
+    let pid = machines::pid_of(name).ok_or_else(|| machines::not_running(name))?;
+    let user = req["user"].as_str().filter(|u| !u.is_empty()).map(String::from);
+    Ok((pid, user.map_or_else(|| machines::default_user(name), Ok)?))
+}
+
 async fn exec(req: Value, mut s: UnixStream) {
-    let name = req["name"].as_str().unwrap_or("").to_string();
-    let Some(pid) = machines::pid_of(&name) else {
-        send(&mut s, json!({"error": machines::not_running(&name)})).await;
-        return;
+    let target = match req["op"] == "kubectl" {
+        true => crate::k8s::wake().await.map(|_| (1, "root".into())),
+        false => machine(&req),
     };
-    let user = match req["user"].as_str().filter(|u| !u.is_empty()).map(String::from).ok_or(()).or_else(|_| machines::default_user(&name)) {
-        Ok(u) => u,
+    let (pid, user) = match target {
+        Ok(t) => t,
         Err(e) => {
             send(&mut s, json!({"error": e})).await;
             return;

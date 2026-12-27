@@ -10,6 +10,8 @@ mod daemon_json;
 mod disk;
 mod home;
 mod import;
+mod k8s;
+mod kubeconfig;
 mod lend;
 mod lists;
 mod localhost;
@@ -64,6 +66,8 @@ Usage: firdock <command>
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
   import        Copy images, volumes and containers from OrbStack or Docker Desktop
+  k8s ...       Run a Kubernetes cluster (see `firdock k8s`)
+  kubectl ...   Run kubectl in that cluster
 
   machine ...   Create and manage Linux machines (see `firdock machine`)
   shell [name]  Open a shell in a machine (-u user, -w dir)
@@ -353,6 +357,8 @@ fn main() {
         Some("reset") => reset::command(&p, &args[1..]),
         Some("ssh-proxy") => exit_with(ssh::proxy_command(&p, &args[1..])),
         Some("import") => import::command(&p, &args[1..]),
+        Some("k8s") => k8s::command(&p, &args[1..]),
+        Some("kubectl") => exit_with(k8s::kubectl(&p, &args[1..])),
         Some("machine") => machine::command(&p, &args[1..]),
         Some("shell") => exit_with(machine::shell(&p, &args[1..])),
         Some("run") => exit_with(machine::run(&p, &args[1..])),

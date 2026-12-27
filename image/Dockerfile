@@ -73,6 +73,9 @@ COPY --chmod=644 image/sshd_config /opt/firdock/ssh/sshd_config
 RUN mkdir -p /usr/libexec && mv /usr/bin/containerd-shim-runc-v2 /usr/libexec/
 COPY --chmod=755 target/guest/release/firdock-shim /usr/bin/containerd-shim-runc-v2
 RUN ln -s /opt/firdock/bin/firdock-agent /sbin/firdock-agent
+# Where Kubernetes insists on having its files (crates/agent/src/k8s.rs). They lead nowhere until there's a cluster.
+RUN ln -s /data/k8s/etc /etc/rancher && ln -s /data/k8s/kubelet /var/lib/kubelet && ln -s /run/cni /var/lib/cni \
+    && ln -s /data/k8s/cni /etc/cni && ln -s /data/k8s/cni /opt/cni
 
 FROM alpine:3.23 AS pack
 RUN apk add --no-cache e2fsprogs

@@ -227,12 +227,16 @@ fn frame(s: &Mutex<UnixStream>, kind: u8, d: &[u8]) -> std::io::Result<()> {
 
 // Returns the remote exit code.
 pub fn exec(p: &Paths, machine: &str, user: &str, cwd: &str, login: bool, argv: &[String]) -> Result<i32, String> {
+    run_there(p, json!({"op": "exec", "name": machine, "user": user, "cwd": cwd, "login": login, "argv": argv}))
+}
+
+/// Runs a command in the VM as if it ran here.
+pub fn run_there(p: &Paths, mut req: Value) -> Result<i32, String> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let (rows, cols) = window_size();
-    let req = json!({
-        "op": "exec", "name": machine, "user": user, "cwd": cwd, "login": login, "argv": argv, "tty": tty,
-        "rows": rows, "cols": cols, "term": std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
-    });
+    req["tty"] = tty.into();
+    (req["rows"], req["cols"]) = (rows.into(), cols.into());
+    req["term"] = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()).into();
     let mut r = connect(p, &req)?;
     let mut line = String::new();
     r.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -309,7 +313,7 @@ pub fn exec(p: &Paths, machine: &str, user: &str, cwd: &str, login: bool, argv: 
     Ok(code)
 }
 
-fn shared_cwd() -> String {
+pub fn shared_cwd() -> String {
     std::env::current_dir()
         .ok()
         .and_then(|d| d.to_str().map(String::from))

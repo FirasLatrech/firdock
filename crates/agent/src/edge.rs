@@ -130,6 +130,23 @@ fn host_header(head: &[u8]) -> Option<String> {
     })
 }
 
+fn path(head: &[u8]) -> &str {
+    let target = head.split(|b| *b == b' ').nth(1).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("/");
+    target.split('?').next().unwrap_or("/")
+}
+
+/// The request as the last one of its connection, because the next may have to go to another service.
+fn last_request(head: &[u8]) -> Vec<u8> {
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(head.len());
+    let text = String::from_utf8_lossy(&head[..end]);
+    let is = |l: &str, name: &str| l.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(name));
+    if text.lines().any(|l| is(l, "upgrade")) {
+        return head.to_vec();
+    }
+    let kept: Vec<&str> = text.split("\r\n").filter(|l| !is(l, "connection")).collect();
+    [kept.join("\r\n").as_bytes(), b"\r\nConnection: close", &head[end..]].concat()
+}
+
 async fn respond<S: AsyncWrite + Unpin>(s: &mut S, status: &str, body: &str) {
     let msg = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -180,10 +197,18 @@ async fn proxy<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, table: Table) {
         for m in crate::machines::list().as_array().into_iter().flatten() {
             names.push(format!("{}.{SUFFIX}", m["name"].as_str().unwrap_or("")));
         }
+        names.extend(crate::k8s::hosts());
         names.sort();
         return respond(&mut client, "200 OK", &(names.join("\n") + "\n")).await;
     }
-    let Some(route) = lookup(&table, &host) else {
+    let route = lookup(&table, &host).or_else(|| {
+        let way = crate::k8s::route(&host, path(&head))?;
+        if way.mixed {
+            head = last_request(&head);
+        }
+        Some(Route { ip: way.ip, ports: way.ports })
+    });
+    let Some(route) = route else {
         return respond(&mut client, "404 Not Found", &format!("No running container for {host}\n")).await;
     };
     for port in choose_ports(&route).await {
@@ -274,7 +299,7 @@ impl ResolvesServerCert for Certs {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name()?.to_lowercase();
         // Only real routes get a certificate, so random names can't burn CPU and memory.
-        let known = name == SUFFIX || lookup(&self.table, &name).is_some();
+        let known = name == SUFFIX || lookup(&self.table, &name).is_some() || crate::k8s::serves(&name);
         known.then(|| self.issue(&name)).flatten()
     }
 }
@@ -352,4 +377,18 @@ fn allowed(peer: IpAddr) -> bool {
     let Some(ip) = crate::address::current() else { return false };
     let (a, b) = (p.octets(), ip.octets());
     a[..3] != b[..3] || a[3] == 1 || p == ip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_can_become_the_last_one() {
+        let head = b"GET /a?b=/c HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nbody";
+        assert_eq!(path(head), "/a");
+        assert_eq!(last_request(head), b"GET /a?b=/c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nbody");
+        let socket = b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert_eq!(last_request(socket), socket);
+    }
 }

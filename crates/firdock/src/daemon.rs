@@ -118,6 +118,8 @@ struct Engine {
     asleep: AtomicBool,
     vm_pid: std::sync::OnceLock<i32>,
     watches: Arc<Watches>,
+    /// kubectl can reach the cluster.
+    k8s_port: AtomicBool,
     /// What this VM was started with.
     settings: std::sync::OnceLock<Value>,
     idle_secs: watch::Sender<u64>,
@@ -242,6 +244,7 @@ async fn idle_engine(vm: &Vm, guest: &Guest, activity: &Activity, mut idle_secs:
         }
         // Stopping would kill anything running, so ask Docker itself before believing it's idle.
         let idle = control_call(vm, "machines").await.as_deref() == Ok("0")
+            && control_call(vm, "k8s").await.as_deref() == Ok("0")
             && (g["docker"] != true || docker_get(vm, "/containers/json").await.is_some_and(|c| is_empty(&c)));
         if idle {
             return rest;
@@ -577,6 +580,58 @@ fn machine_forwards(ports: &Value) -> HashSet<Forward> {
     out
 }
 
+// The cluster's load balancers, node ports and Ingress.
+fn cluster_forwards(ports: &Value) -> HashSet<Forward> {
+    let mut out = HashSet::new();
+    for p in ports.as_array().into_iter().flatten() {
+        let (Some(proto), Some(port), Some(to)) = (p["proto"].as_str(), p["port"].as_u64(), p["to"].as_str()) else { continue };
+        for bind in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            out.insert(Forward { proto: proto.into(), bind, port: port as u16, target: format!("svc {proto} {to}"), direct: None });
+        }
+    }
+    out
+}
+
+// The cluster's API on localhost. Like Docker's socket it's there while the VM sleeps, and wakes it up.
+async fn serve_cluster(engine: Arc<Engine>, mut guest: Guest, activity: Arc<Activity>) {
+    let port = crate::channel::k8s_port();
+    let mut warned = false;
+    while guest.wait_for(|g| g["k8s"].is_object()).await.is_ok() {
+        let l = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(l) => l,
+            Err(e) => {
+                if !std::mem::replace(&mut warned, true) {
+                    eprintln!("kubectl can't reach the cluster on port {port}: {e}");
+                }
+                tokio::time::sleep(FORWARD_RETRY).await;
+                continue;
+            }
+        };
+        engine.k8s_port.store(true, Ordering::SeqCst);
+        loop {
+            tokio::select! {
+                c = l.accept() => match c {
+                    Ok((c, _)) => drop(tokio::spawn(cluster_client(c, engine.clone(), Client::new(&activity)))),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                },
+                _ = async { guest.wait_for(|g| !g["k8s"].is_object()).await.is_ok() } => break,
+            }
+        }
+        engine.k8s_port.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn cluster_client(c: TcpStream, engine: Arc<Engine>, mut client: Client) {
+    client.work();
+    let _ = c.set_nodelay(true);
+    let Some(vm) = engine.vm().await else { return };
+    engine.watches.before_connection().await;
+    let Ok(mut g) = vm.connect(PORT_DIAL).await else { return };
+    if g.write_all(b"k8s\n").await.is_ok() {
+        let _ = relay::tunnel(c, g, relay::at_once, relay::as_is).await;
+    }
+}
+
 #[derive(Default)]
 struct Forwards {
     active: HashMap<Forward, JoinHandle<()>>,
@@ -694,7 +749,11 @@ async fn watch_ports(vm: Arc<Vm>, engine: Arc<Engine>, ip: Address, mut guest: G
             Some(why) => engine.problems.found("docker", why.into()),
             None => engine.problems.solved("docker", "Docker works again"),
         }
-        reconcile(&vm, &engine, &ip, &mut f, wanted_forwards(&g["containers"], &g["direct"]), machine_forwards(&g["ports"])).await;
+        // The cluster was told to open its ports. What listens in a machine just does.
+        let mut others = cluster_forwards(&g["k8s"]["ports"]);
+        let taken: HashSet<(String, u16)> = others.iter().map(|x| (x.proto.clone(), x.port)).collect();
+        others.extend(machine_forwards(&g["ports"]).into_iter().filter(|m| !taken.contains(&(m.proto.clone(), m.port))));
+        reconcile(&vm, &engine, &ip, &mut f, wanted_forwards(&g["containers"], &g["direct"]), others).await;
         // Whatever holds a port may go away, so only failed forwards need a timer.
         let retry = async {
             match f.failed.is_empty() {
@@ -733,6 +792,8 @@ fn overview(engine: &Engine, g: &Value) -> String {
         "refused": g["refused"] == true,
         "settings": engine.settings.get(),
         "machines": g["machines"],
+        "k8s": g["k8s"],
+        "k8s_port": engine.k8s_port.load(Ordering::SeqCst),
         // The counters start over with each VM, so they only mean something together with it.
         "boot": g["boot"],
         "changes": g["changes"],
@@ -948,17 +1009,18 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let asleep = std::env::var_os(ASLEEP).is_some();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     let watches = Arc::new(Watches::new(&format!("{}/run/markers", p.home), tell));
-    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches, settings: Default::default(), idle_secs: watch::Sender::new(0), problems: Default::default(), pulse: Pulse::new().map_err(e)?, ports: Default::default() });
+    let engine = Arc::new(Engine { vm: watch::Sender::new(None), k8s_port: false.into(), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches, settings: Default::default(), idle_secs: watch::Sender::new(0), problems: Default::default(), pulse: Pulse::new().map_err(e)?, ports: Default::default() });
     if let Some(text) = comeback::news(&p.console_log) {
         engine.problems.found("crash", text);
     }
     let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
     let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
-    let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.machines().await, "boot": 0})));
+    let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.last("machines").await, "k8s": lists.last("k8s").await, "boot": 0})));
     tokio::spawn(crate::ssh::follow(p.home.clone(), guest.clone()));
     // Both sockets answer from the start. Whoever needs the VM waits for it.
     let mut serving_docker = tokio::spawn(serve_docker(engine.clone(), docker.clone(), lists.clone(), activity.clone()));
     let mut serving = tokio::spawn(serve_control(engine.clone(), control.clone(), guest.clone(), lists.clone(), activity.clone()));
+    tokio::spawn(serve_cluster(engine.clone(), guest.clone(), activity.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(e)?;
     // However this ends, the sockets go with it. Starting over keeps them, because nothing is dropped then.
     let _files = SocketFiles([p.control_sock.clone(), p.docker_sock.clone()]);

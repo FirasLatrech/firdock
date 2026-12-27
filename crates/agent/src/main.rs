@@ -7,6 +7,7 @@ mod edge;
 mod emulators;
 mod files;
 mod gateway;
+mod k8s;
 mod late;
 mod localhost;
 mod mac;
@@ -178,10 +179,15 @@ const CONTAINERD_SOCK: &str = "/run/containerd/containerd.sock";
 
 // The engine runs in a control group of its own. Docker looks there to see whether containers can be kept from
 // swapping, and the VM's top group doesn't say. Without that, `docker run -m` is no limit at all.
-fn engine_group() -> std::io::Result<std::fs::File> {
+pub fn control_group(name: &str) -> std::io::Result<std::fs::File> {
     std::fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+memory")?;
-    std::fs::create_dir_all("/sys/fs/cgroup/engine")?;
-    std::fs::OpenOptions::new().write(true).open("/sys/fs/cgroup/engine/cgroup.procs")
+    std::fs::create_dir_all(format!("/sys/fs/cgroup/{name}"))?;
+    std::fs::OpenOptions::new().write(true).open(format!("/sys/fs/cgroup/{name}/cgroup.procs"))
+}
+
+/// Puts the process that calls it into the group. "0" is whoever writes it.
+pub fn join_group(fd: i32) -> std::io::Result<()> {
+    if unsafe { libc::write(fd, c"0".as_ptr().cast(), 1) } == 1 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 // Asked each time dockerd starts, because someone may be correcting the settings that keep it from starting.
@@ -215,7 +221,7 @@ fn dockerd_args() -> Vec<String> {
 async fn supervise(name: &'static str, args: impl Fn() -> Vec<String>, pid: &AtomicI32, was_ready: impl Fn() -> bool) {
     // They hold memory for every processor they may use. Four are plenty, and save about 17 MB of twelve.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(4)).to_string();
-    let group = engine_group().inspect_err(|e| eprintln!("agent: {name} runs without a control group: {e}")).ok();
+    let group = control_group("engine").inspect_err(|e| eprintln!("agent: {name} runs without a control group: {e}")).ok();
     let mut wait = Duration::ZERO;
     loop {
         let mut daemon = Command::new(name);
@@ -230,8 +236,7 @@ async fn supervise(name: &'static str, args: impl Fn() -> Vec<String>, pid: &Ato
         }
         if let Some(group) = &group {
             let fd = group.as_raw_fd();
-            // "0" is whoever writes it.
-            unsafe { daemon.pre_exec(move || if libc::write(fd, c"0".as_ptr().cast(), 1) == 1 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) };
+            unsafe { daemon.pre_exec(move || join_group(fd)) };
         }
         let mut words = String::new();
         match daemon.spawn() {
@@ -323,7 +328,9 @@ async fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     unsafe { libc::sync() };
     rosetta::stop();
+    // The machines first. Kubernetes goes before Docker, or it would start its containers again.
     let _ = tokio::time::timeout(STOP_MACHINES, machines::stop_all()).await;
+    k8s::halt().await;
     // Docker first: it still needs containerd to stop its containers.
     stop_docker().await;
     terminate(&CONTAINERD_PID).await;
@@ -510,6 +517,7 @@ async fn control(mut s: VsockStream) {
         let mut parts = line.split(' ');
         let reply = match parts.next().unwrap_or("") {
             "machines" => u8::from(machines::any_running()).to_string(),
+            "k8s" => u8::from(k8s::busy().await).to_string(),
             "ip" => {
                 if let Some((_, folder)) = line.split_once(' ') {
                     let _ = down::CONFIG.set(folder.into());
@@ -594,6 +602,26 @@ async fn dial(mut s: VsockStream) {
                 relay::datagrams(up, s).await;
             }
         }
+        // The cluster's API. What it says waits for the disk, like what Docker says.
+        ["k8s"] => {
+            if let Some(up) = k8s::connect().await {
+                let _ = up.set_nodelay(true);
+                let _ = relay::tunnel(up, s, |_| late::on_disk(), relay::as_is).await;
+            }
+        }
+        // Not a published port, but an address in the cluster.
+        ["svc", "tcp", addr] => {
+            if let Ok(up) = TcpStream::connect(addr).await {
+                let _ = up.set_nodelay(true);
+                let _ = relay::tunnel(up, s, relay::at_once, relay::as_is).await;
+            }
+        }
+        ["svc", "udp", addr] => {
+            let Ok(up) = UdpSocket::bind("0.0.0.0:0").await else { return };
+            if up.connect(addr).await.is_ok() {
+                let _ = relay_udp(s, up).await;
+            }
+        }
         ["localhost", id] => localhost::connected(id, s),
         ["mtcp", name, port] => {
             let Ok(port) = port.parse() else { return };
@@ -666,6 +694,9 @@ async fn resolve_udp(query: &[u8]) -> Vec<u8> {
 
 async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
     let (name, end, qtype) = dns::question(query)?;
+    if k8s::is_name(&name) {
+        return Some(k8s::answer(query, &name, end, qtype, false).await.unwrap_or_else(|| servfail(query)));
+    }
     let vm = address::current()?;
     Some(match local_answer(&name, vm) {
         Some(a) => dns::answer(query, end, qtype, a.octets()),
@@ -678,6 +709,11 @@ async fn serve_dns_tcp(mut c: TcpStream) {
     let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(10), c.read_u16()).await else { return };
     let mut q = vec![0u8; n as usize];
     if c.read_exact(&mut q).await.is_err() {
+        return;
+    }
+    if let Some((name, end, qtype)) = dns::question(&q).filter(|(name, ..)| k8s::is_name(name)) {
+        let Some(r) = k8s::answer(&q, &name, end, qtype, true).await else { return };
+        let _ = c.write_all(&[&(r.len() as u16).to_be_bytes()[..], &r].concat()).await;
         return;
     }
     if dns::question(&q).is_some_and(|(name, _, _)| address::current().is_some_and(|vm| local_answer(&name, vm).is_some())) {
@@ -780,6 +816,8 @@ async fn agent() {
     std::thread::spawn(guard_memory);
     std::thread::spawn(space::begin);
     tokio::spawn(machines::start_autostart());
+    k8s::load();
+    tokio::spawn(k8s::run());
     listen(PORT_CONTROL, control);
     listen(PORT_DIAL, dial);
     listen(PORT_API, |s| async move {
@@ -816,6 +854,10 @@ fn raise_limits() {
 }
 
 fn main() {
+    if std::env::args().next().is_some_and(|name| name.ends_with("/socat")) {
+        let done = k8s::socat(&std::env::args().nth(2).unwrap_or_default());
+        std::process::exit(done.map_or(1, |_| 0));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("__run") && args.len() >= 4 {
         api::run_as_user(&args[1..]);
