@@ -1,6 +1,7 @@
 mod daemon;
 mod import;
 mod lists;
+mod localhost;
 mod machine;
 mod vm;
 mod watch;

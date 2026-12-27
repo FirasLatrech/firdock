@@ -22,7 +22,7 @@ cleanup() { docker rm -f e2e-db e2e-restart e2e-low e2e-watch e2e-web e2e-udp e2
     docker compose -p e2ecomp -f "$T/compose.yml" down -v >/dev/null 2>&1
     docker network rm e2e-net >/dev/null 2>&1; docker volume rm e2e-vol >/dev/null 2>&1
     rm -rf "$TMPD"; }
-cleanup
+cleanup; trap 'kill $(jobs -p) 2>/dev/null; [ -z "$OURS" ] || rm -f "$OURS"' EXIT
 TMPD="$(mktemp -d /tmp/firdock-e2e.XXXXXX)"
 
 echo "== engine"
@@ -138,18 +138,66 @@ check "forward released" "refused" sh -c 'curl -sS -m 3 http://127.0.0.1:18080 2
 docker run -d --name e2e-low -p 981:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 981
 check "port below 1024" "nginx" curl -sS -m 5 -I http://127.0.0.1:981
 LAN_IP="$(ipconfig getifaddr en0 || true)"
+check "low port reached from a container through the Mac" "Welcome to nginx" docker run --rm alpine:3.23 wget -qO- http://host.docker.internal:981
 if [ -n "$LAN_IP" ]; then check "low port not exposed to LAN" "closed" sh -c "curl -s -m 2 http://$LAN_IP:981 >/dev/null && echo open || echo closed"; fi
 docker rm -f e2e-low >/dev/null
 
 echo "== network"
 check "internet from container" "200" docker run --rm alpine:3.23 wget -q -S -O /dev/null https://example.com 2>&1
 check "dns from container" "Non-authoritative answer" docker run --rm alpine:3.23 nslookup example.com
-check "host.docker.internal" "$(echo "$VM_IP" | cut -d. -f1-3).1" docker run --rm alpine:3.23 nslookup host.docker.internal
+check "host.docker.internal" "Address: 198.19.249.2" docker run --rm alpine:3.23 nslookup host.docker.internal
 docker network create e2e-net >/dev/null
 docker run -d --name e2e-b --network e2e-net nginx:alpine >/dev/null; sleep 1
 check "user network name lookup" "nginx" docker run --rm --network e2e-net alpine:3.23 wget -qO- http://e2e-b
 check "user network internet" "Non-authoritative answer" docker run --rm --network e2e-net alpine:3.23 nslookup example.com
 docker rm -f e2e-b >/dev/null
+
+echo "== services on the Mac"
+# Each says its name and what it got, once the other side has finished sending. "big" gets the big file.
+cat > "$T/mac.py" <<'PY'
+import hashlib, socket, sys, threading
+big = open(sys.argv[1], "rb").read()
+def answer(name, c):
+    got = b"".join(iter(lambda: c.recv(1 << 20), b""))
+    c.sendall(big if got == b"big\n" else f"{name} got {len(got)} {hashlib.sha1(got).hexdigest()}\n".encode())
+    c.close()
+def serve(name, at, port):
+    udp = name.startswith("udp")
+    s = socket.socket(socket.AF_INET6 if ":" in at else socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((at, int(port)))
+    if not udp: s.listen(200)
+    while udp:
+        said, who = s.recvfrom(65535)
+        s.sendto(name.encode() + b" got " + said, who)
+    while True: threading.Thread(target=answer, args=(name, s.accept()[0])).start()
+for a in sys.argv[2:]: threading.Thread(target=serve, args=a.split(",")).start()
+PY
+on_mac() { python3 "$T/mac.py" "$T/big" "$@" & sleep 0.5; }
+on_mac only4,127.0.0.1,18091 only6,::1,18092 all,0.0.0.0,18093 udp4,127.0.0.1,18091 udpall,0.0.0.0,18093
+# Nobody has the last port.
+ASK='for p in 18091 18092 18093 18094; do echo hi | nc -w 5 $MAC $p 2>&1; done | sed "s/ [0-9a-f]*$//; s/.*refused/refused/" | tr "\n" " "'
+ALL="only4 got 3 only6 got 3 all got 3 refused"
+from() { docker run --rm "$@" alpine:3.23 sh -c "$ASK"; }
+for n in host.docker.internal gateway.docker.internal docker.for.mac.localhost; do check "$n leads to every service" "$ALL" from -e MAC=$n; done
+check "--add-host with host-gateway" "$ALL" from -e MAC=x --add-host x:host-gateway
+check "from the host network" "$ALL" from -e MAC=host.docker.internal --network host
+check "from a network of its own" "$ALL" from -e MAC=host.docker.internal --network e2e-net
+mkdir "$T/mac"; printf 'FROM alpine:3.23\nARG MAC\nRUN %s\n' "$ASK" > "$T/mac/Dockerfile"
+check "from a build" "$ALL" docker build --no-cache --progress plain --build-arg MAC=host.docker.internal "$T/mac"
+check "from a build with --add-host" "$ALL" docker build --no-cache --progress plain --build-arg MAC=x --add-host x:host-gateway "$T/mac"
+check "large upload to localhost intact" "only4 got 50000000 ${sum%% *}" docker run --rm -v "$T:/w:ro" alpine:3.23 sh -c 'nc host.docker.internal 18091 < /w/big'
+check "large download from localhost intact" "${sum%% *}" docker run --rm alpine:3.23 sh -c 'echo big | nc host.docker.internal 18091 | sha1sum'
+check "100 connections to localhost at once" "100" docker run --rm alpine:3.23 sh -c 'for _ in $(seq 100); do echo hi | nc -w 10 host.docker.internal 18091 & done | grep -c "only4 got 3"'
+check "UDP to localhost and to everyone's port" "udp4 got hi udpall got hi" docker run --rm alpine:3.23 sh -c 'for p in 18091 18093; do echo hi | nc -u -w 1 host.docker.internal $p; done | tr "\n" " "'
+# Looking whether a service is there must not use it up.
+(echo first | nc -l 127.0.0.1 18095) & (echo second | nc -l 18096) & sleep 0.5
+check "services that take a single connection" "first second" docker run --rm alpine:3.23 sh -c 'for p in 18095 18096; do nc -w 3 host.docker.internal $p < /dev/null; done | tr "\n" " "'
+ONE='echo hi | nc -w 5 host.docker.internal 18097 2>&1 | sed "s/ [0-9a-f]*$//; s/.*refused/refused/"'
+moves() { # from all addresses to localhost, and away
+    for at in 0.0.0.0 127.0.0.1; do on_mac "$at,$at,18097"; docker run --rm alpine:3.23 sh -c "$ONE; $ONE"; kill $!; wait $! 2>/dev/null; done | tr '\n' ' '
+    docker run --rm alpine:3.23 sh -c "$ONE"; }
+check "a service that moves to localhost, and one that ends" "0.0.0.0 got 3 0.0.0.0 got 3 127.0.0.1 got 3 127.0.0.1 got 3 refused" moves
 
 echo "== build and compose"
 printf 'FROM alpine:3.23\nRUN echo built > /b\nCMD cat /b\n' > "$T/Dockerfile"
@@ -163,11 +211,16 @@ services:
   probe:
     image: alpine:3.23
     command: sh -c "sleep 1; wget -qO- http://web; sleep 60"
+  mac:
+    image: alpine:3.23
+    extra_hosts: ["x:host-gateway"]
+    command: sh -c "echo hi | nc -w 5 x 18091; sleep 60"
 YML
 docker compose -p e2ecomp -f "$T/compose.yml" up -d >/dev/null 2>&1; wait_port 127.0.0.1 18081
 check "compose port" "nginx" curl -sS -m 5 -I http://127.0.0.1:18081
 sleep 2
 check "compose service dns" "Welcome" docker compose -p e2ecomp -f "$T/compose.yml" logs probe
+check "compose with extra_hosts" "only4 got 3" docker compose -p e2ecomp -f "$T/compose.yml" logs mac
 
 echo "== domains and HTTPS"
 firdock_ca="$T/ca.pem"; $D ca > "$firdock_ca"
@@ -185,6 +238,20 @@ check "unknown domain gives 404" "HTTP/1.1 404" c nope.firdock.local -I http://n
 check "index lists domains" "e2e-domain.firdock.local" c firdock.local http://firdock.local
 docker rm -f e2e-domain >/dev/null
 
+echo "== the VM's address"
+docker run -d --name e2e-domain -p 18083:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18083
+NET="${VM_IP%.*}"; for n in $(seq 240 252); do [ "$NET.$n" != "$VM_IP" ] && ! vm "ping -c 1 -W 1 $NET.$n" >/dev/null && break; done
+# What the VM's DHCP client does when macOS hands out this address.
+dhcp() { vm "interface=eth0 ip=$1 mask=24 router=$NET.1 dns=$NET.1 /usr/share/udhcpc/firdock.script bound"; sleep 1; }
+for ip in "$NET.$n" "$VM_IP"; do
+    dhcp "$ip"
+    check "the Mac hears about $ip" "running $ip" $D status
+    check "domains are there" "nginx" curl -sS -m 5 -I --resolve "e2e-domain.firdock.local:80:$ip" http://e2e-domain.firdock.local
+    check "published ports still work" "nginx" curl -sS -m 5 -I http://127.0.0.1:18083
+    check "containers still reach the Mac and the internet" "only4 got 3 200 OK" docker run --rm alpine:3.23 sh -c 'echo hi | nc -w 5 host.docker.internal 18091 | cut -d" " -f1-3 | tr "\n" " "; wget -q -S -O /dev/null https://example.com 2>&1 | grep -o "200 OK"'
+done
+docker rm -f e2e-domain >/dev/null
+
 echo "== lifecycle"
 docker run -d --name e2e-restart --restart unless-stopped -p 18082:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18082
 docker volume create e2e-vol >/dev/null; docker run --rm -v e2e-vol:/v alpine:3.23 sh -c 'echo survives > /v/x'
@@ -197,6 +264,20 @@ check "volume survives restart" "survives" docker run --rm -v e2e-vol:/v alpine:
 wait_port 127.0.0.1 18082
 check "restart policy and forward return" "nginx" curl -sS -m 5 -I http://127.0.0.1:18082
 docker rm -f e2e-restart >/dev/null
+
+echo "== Docker with nftables"
+OURS="${FIRDOCK_HOME:-$HOME/.firdock-dev}/config/daemon.json"
+if [ -e "$OURS" ]; then OURS=; echo "skipped: there is a daemon.json already"; else
+    $D stop >/dev/null; sed 's/^{/{ "firewall-backend": "nftables",/' image/daemon.json > "$OURS"; $D start >/dev/null
+    check "uses nftables" "nftables" docker info --format '{{json .FirewallBackend}}'
+    check "internet" "200 OK" docker run --rm alpine:3.23 wget -q -S -O /dev/null https://example.com
+    check "services on the Mac" "$ALL" from -e MAC=host.docker.internal
+    docker run -d --name e2e-b --network e2e-net -p 18084:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18084
+    check "a published port" "nginx" curl -sS -m 5 -I http://127.0.0.1:18084
+    check "between containers" "nginx" docker run --rm --network e2e-net alpine:3.23 wget -qO- http://e2e-b
+    docker rm -f e2e-b >/dev/null
+    rm -f "$OURS"; OURS=; $D stop >/dev/null; $D start >/dev/null
+fi
 
 echo "== sleep"
 status() { $D status | cut -d' ' -f1; }

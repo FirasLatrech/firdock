@@ -17,6 +17,7 @@ const SPARE: std::ops::Range<u16> = 61000..65000;
 pub type Direct = BTreeMap<u16, u16>;
 
 static CURRENT: Mutex<(String, Direct)> = Mutex::new((String::new(), Direct::new()));
+static ADDRESS: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
 
 fn plan(containers: &[&Value]) -> (String, Direct) {
     let mut targets = BTreeMap::new();
@@ -43,19 +44,54 @@ fn plan(containers: &[&Value]) -> (String, Direct) {
     (rules + "COMMIT\n", direct)
 }
 
-async fn iptables(args: &[&str]) -> bool {
-    Command::new("iptables").arg("-w").args(args).stdin(Stdio::null()).stderr(Stdio::null()).status().await.is_ok_and(|s| s.success())
+/// Loads firewall rules, all of them or none.
+pub async fn load(program: &str, args: &[&str], rules: &str) -> bool {
+    let load = async {
+        let mut c = Command::new(program).args(args).stdin(Stdio::piped()).spawn().ok()?;
+        c.stdin.take()?.write_all(rules.as_bytes()).await.ok()?;
+        c.wait().await.ok().filter(|s| s.success())
+    };
+    load.await.is_some()
 }
 
-/// Sends the chain what comes from the Mac, and only that: other VMs share its virtual network.
-pub async fn setup(vm: Ipv4Addr) -> bool {
-    let o = vm.octets();
-    let (vm, mac) = (vm.to_string(), Ipv4Addr::new(o[0], o[1], o[2], 1).to_string());
-    iptables(&["-t", "nat", "-N", CHAIN]).await
-        && iptables(&["-t", "nat", "-I", "PREROUTING", "-s", &mac, "-d", &vm, "-p", "tcp", "-j", CHAIN]).await
-        && iptables(&["-I", "FORWARD", "-s", &mac, "-m", "conntrack", "--ctstate", "DNAT", "-j", "ACCEPT"]).await
-        // The container answers on the network it was reached through, whatever its default route is.
-        && iptables(&["-t", "nat", "-A", "POSTROUTING", "-s", &mac, "-m", "conntrack", "--ctstate", "DNAT", "-j", "MASQUERADE"]).await
+// What comes to the VM's address. firdock-init leads there, and each load replaces what was in these chains.
+fn doors(vm: Ipv4Addr) -> String {
+    let mac = crate::address::mac(vm);
+    // Published ports are for the Mac only, because other VMs share its virtual network. And the container
+    // answers on the network it was reached through, whatever its default route is.
+    format!(
+        "*nat\n:FIRDOCK-IN - [0:0]\n:FIRDOCK-OUT - [0:0]\n\
+         -A FIRDOCK-IN -d {vm} -p tcp --dport 80 -j REDIRECT --to-ports {}\n\
+         -A FIRDOCK-IN -d {vm} -p tcp --dport 443 -j REDIRECT --to-ports {}\n\
+         -A FIRDOCK-IN -s {mac} -d {vm} -p tcp -j {CHAIN}\n\
+         -A FIRDOCK-OUT -s {mac} -m conntrack --ctstate DNAT -j MASQUERADE\nCOMMIT\n",
+        crate::edge::HTTP_PORT,
+        crate::edge::HTTPS_PORT
+    )
+}
+
+/// The address where they are.
+pub fn address() -> Option<Ipv4Addr> {
+    *ADDRESS.lock().unwrap()
+}
+
+/// Keeps them at the address that the VM has.
+pub async fn follow() {
+    let mut address = crate::address::changes();
+    loop {
+        let vm = *address.borrow_and_update();
+        if let Some(vm) = vm {
+            if !load("iptables-restore", &["-w", "--noflush"], &doors(vm)).await {
+                eprintln!("agent: couldn't open the VM's address for domains and direct ports");
+            }
+            // The Mac may use it from now on.
+            *ADDRESS.lock().unwrap() = Some(vm);
+            crate::state::changed();
+        }
+        if address.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Points the chain at these containers. Says which ports the Mac may use this way: none if it failed.
@@ -64,12 +100,7 @@ pub async fn publish(containers: &[Value]) -> Direct {
     if CURRENT.lock().unwrap().0 == rules {
         return direct;
     }
-    let load = async {
-        let mut c = Command::new("iptables-restore").args(["-w", "--noflush"]).stdin(Stdio::piped()).spawn().ok()?;
-        c.stdin.take()?.write_all(rules.as_bytes()).await.ok()?;
-        c.wait().await.ok().filter(|s| s.success())
-    };
-    let ok = load.await.is_some();
+    let ok = load("iptables-restore", &["-w", "--noflush"], &rules).await;
     if !ok {
         eprintln!("agent: direct ports unavailable, using vsock");
     }

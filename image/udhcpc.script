@@ -5,6 +5,10 @@ case "$1" in
         ip addr flush dev "$interface"
         ;;
     bound|renew)
+        # An old address must go first: Linux takes the ones that came after it along.
+        ip -4 -o addr show dev "$interface" | while read -r _ _ _ old _; do
+            [ "$old" = "$ip/$mask" ] || ip addr del "$old" dev "$interface"
+        done
         ip addr replace "$ip/$mask" dev "$interface"
         ip route replace default via "${router%% *}" dev "$interface"
         : > /run/resolv.conf.new

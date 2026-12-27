@@ -1,13 +1,12 @@
 // Edge proxy on the VM's IP: routes *.firdock.local HTTP and HTTPS to containers by name.
 use crate::dns::SUFFIX;
-use crate::vm_ip;
 use rcgen::{CertificateParams, CidrSubnet, DnType, GeneralSubtree, IsCa, Issuer, KeyPair, NameConstraints};
 use rustls::crypto::ring::sign::any_supported_type;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -281,18 +280,9 @@ impl ResolvesServerCert for Certs {
 }
 
 pub async fn run() {
-    let ip = loop {
-        match vm_ip() {
-            Some(ip) => break ip,
-            None => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
     let (ca_cert, ca_key) = load_or_create_ca();
     CA_PEM.set(ca_cert.clone()).ok();
     let table: Table = Default::default();
-    if !crate::ports::setup(ip).await {
-        eprintln!("agent: couldn't open direct ports, using vsock");
-    }
     let t = table.clone();
     tokio::spawn(crate::state::watch_docker(move |containers| *t.write().unwrap() = build_table(containers)));
 
@@ -305,7 +295,6 @@ pub async fn run() {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(config));
 
-    redirect(ip).await;
     let t = table.clone();
     tokio::spawn(async move {
         let http = bind_retry(HTTP_PORT).await;
@@ -317,7 +306,7 @@ pub async fn run() {
                     continue;
                 }
             };
-            if allowed(peer.ip(), ip) {
+            if allowed(peer.ip()) {
                 tokio::spawn(proxy(s, t.clone()));
             }
         }
@@ -331,7 +320,7 @@ pub async fn run() {
                 continue;
             }
         };
-        if !allowed(peer.ip(), ip) {
+        if !allowed(peer.ip()) {
             continue;
         }
         let (acceptor, t) = (acceptor.clone(), table.clone());
@@ -355,22 +344,11 @@ async fn bind_retry(port: u16) -> TcpListener {
     }
 }
 
-async fn redirect(ip: Ipv4Addr) {
-    for (from, to) in [(80, HTTP_PORT), (443, HTTPS_PORT)] {
-        let status = tokio::process::Command::new("iptables")
-            .args(["-t", "nat", "-I", "PREROUTING", "-p", "tcp", "-d", &ip.to_string(), "--dport", &from.to_string(), "-j", "REDIRECT", "--to-ports", &to.to_string()])
-            .status()
-            .await;
-        if !status.is_ok_and(|s| s.success()) {
-            eprintln!("agent: couldn't redirect port {from}");
-        }
-    }
-}
-
 // Other VMs share the Mac's virtual network. Only the Mac itself (the gateway) and this VM's own
 // containers may use domains, or a peer could reach unpublished services.
-fn allowed(peer: IpAddr, ip: Ipv4Addr) -> bool {
+fn allowed(peer: IpAddr) -> bool {
     let IpAddr::V4(p) = peer.to_canonical() else { return true };
+    let Some(ip) = crate::address::current() else { return false };
     let (a, b) = (p.octets(), ip.octets());
     a[..3] != b[..3] || a[3] == 1 || p == ip
 }

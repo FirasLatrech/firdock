@@ -243,6 +243,7 @@ fn snapshot() -> String {
     let mac: BTreeSet<&str> = d.mac.values().flatten().map(String::as_str).chain(machines::any_running().then_some("/")).collect();
     json!({
         "docker": docker_wanted(),
+        "ip": crate::ports::address().map(|ip| ip.to_string()),
         "containers": containers,
         "mac": mac,
         "changes": d.changes,

@@ -1,6 +1,6 @@
 // Background daemon: boots the VM, then serves docker.sock, port forwards, DNS and control.
 use crate::lists::Lists;
-use crate::{dns, relay};
+use crate::{dns, localhost, relay};
 use crate::vm::{self, Config, Vm};
 use crate::watch::{Batch, Watches};
 use crate::Paths;
@@ -18,8 +18,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const PORT_DOCKER: u32 = 1024;
-const PORT_DIAL: u32 = 1025;
-const PORT_CONTROL: u32 = 1026;
+pub const PORT_DIAL: u32 = 1025;
+pub const PORT_CONTROL: u32 = 1026;
 const PORT_API: u32 = 1027;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const UDP_BUF: usize = 2048;
@@ -75,9 +75,11 @@ async fn control_call(vm: &Vm, line: &str) -> Result<String, String> {
 
 /// What the guest last said about itself: Docker, its running containers, machines and their ports.
 type Guest = watch::Receiver<Arc<Value>>;
+/// The VM's address, as it is now.
+type Address = watch::Receiver<Option<Ipv4Addr>>;
 
 // The guest pushes its state whenever it changes, so an idle VM is never woken just to be asked.
-async fn follow_guest(vm: Arc<Vm>, state: watch::Sender<Arc<Value>>) {
+async fn follow_guest(vm: Arc<Vm>, engine: Arc<Engine>, state: watch::Sender<Arc<Value>>) {
     let mut warned = false;
     let boot = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     loop {
@@ -88,6 +90,9 @@ async fn follow_guest(vm: Arc<Vm>, state: watch::Sender<Arc<Value>>) {
                     match serde_json::from_str::<Value>(&line) {
                         Ok(mut v) if v.is_object() => {
                             v["boot"] = boot.into();
+                            if let Some(ip) = v["ip"].as_str().and_then(|ip| ip.parse().ok()) {
+                                engine.moved(ip);
+                            }
                             state.send_replace(Arc::new(v));
                         }
                         _ if !warned => {
@@ -110,8 +115,9 @@ fn is_empty(list: &Value) -> bool {
 /// The VM, which may be asleep. Whoever asks for it waits while it starts.
 struct Engine {
     vm: watch::Sender<Option<Arc<Vm>>>,
-    /// Known a moment after the VM is up. Most requests don't need it.
-    ip: std::sync::OnceLock<Ipv4Addr>,
+    /// The VM's address. Known a moment after the VM is up, and most requests don't need it. macOS can give the
+    /// VM another one.
+    ip: watch::Sender<Option<Ipv4Addr>>,
     wanted: tokio::sync::Notify,
     docker_wanted: AtomicBool,
     asleep: AtomicBool,
@@ -132,13 +138,17 @@ impl Engine {
     /// Waits until the VM is completely up.
     async fn ready(&self) {
         self.wanted.notify_one();
-        while self.ip.get().is_none() {
-            tokio::time::sleep(POLL_BOOT).await;
+        let _ = self.ip.subscribe().wait_for(Option::is_some).await;
+    }
+
+    fn moved(&self, ip: Ipv4Addr) {
+        if self.ip.send_if_modified(|at| at.replace(ip) != Some(ip)) {
+            eprintln!("the VM's address is now {ip}");
         }
     }
 
     fn status(&self) -> String {
-        match self.ip.get() {
+        match *self.ip.borrow() {
             Some(ip) => format!("running {ip}"),
             None if self.asleep.load(Ordering::SeqCst) => "asleep".into(),
             None => "starting".into(),
@@ -416,7 +426,8 @@ async fn connect_direct(to: SocketAddr) -> Result<Option<TcpStream>, ()> {
     }
 }
 
-async fn forward_tcp(vm: Arc<Vm>, watches: Arc<Watches>, l: TcpListener, target: String, direct: Option<SocketAddr>, loopback_only: bool) {
+async fn forward_tcp(vm: Arc<Vm>, watches: Arc<Watches>, l: TcpListener, target: String, direct: Option<(Address, u16)>, loopback_only: bool) {
+    let _ours = l.local_addr().ok().filter(|_| loopback_only).map(|a| localhost::Ours::new(a.port()));
     loop {
         let Ok((c, peer)) = l.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -425,11 +436,12 @@ async fn forward_tcp(vm: Arc<Vm>, watches: Arc<Watches>, l: TcpListener, target:
         if loopback_only && !peer.ip().to_canonical().is_loopback() {
             continue;
         }
-        let (vm, watches, target) = (vm.clone(), watches.clone(), target.clone());
+        let (vm, watches, target, mut direct) = (vm.clone(), watches.clone(), target.clone(), direct.clone());
         tokio::spawn(async move {
             let _ = c.set_nodelay(true);
+            let to = direct.as_mut().and_then(|(ip, port)| Some(SocketAddr::new((*ip.borrow_and_update())?.into(), *port)));
             let dial = async {
-                match direct {
+                match to {
                     Some(to) => connect_direct(to).await,
                     None => Err(()),
                 }
@@ -437,7 +449,12 @@ async fn forward_tcp(vm: Arc<Vm>, watches: Arc<Watches>, l: TcpListener, target:
             match tokio::join!(dial, watches.before_connection()).0 {
                 Ok(Some(g)) => {
                     let _ = g.set_nodelay(true);
-                    let _ = relay::relay(c, g, relay::at_once, relay::as_is).await;
+                    let Some((ip, _)) = &mut direct else { return };
+                    tokio::select! {
+                        _ = relay::relay(c, g, relay::at_once, relay::as_is) => {}
+                        // The VM has another address, so nothing will ever come from this one again.
+                        _ = ip.changed() => {}
+                    }
                     return;
                 }
                 Ok(None) => return,
@@ -518,9 +535,9 @@ async fn udp_flow(
 
 // macOS lets non-root bind ports below 1024 only on the wildcard address. For a loopback
 // forward we bind there and drop every peer that isn't local, which needs no helper.
-async fn open_forward(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: Ipv4Addr, f: &Forward) -> std::io::Result<JoinHandle<()>> {
+async fn open_forward(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: &Address, f: &Forward) -> std::io::Result<JoinHandle<()>> {
     let (vm, watches, target) = (vm.clone(), watches.clone(), f.target.clone());
-    let direct = f.direct.map(|p| SocketAddr::new(ip.into(), p));
+    let direct = f.direct.map(|p| (ip.clone(), p));
     let wildcard = if f.bind.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
     let binds = if f.bind.is_loopback() && f.port < 1024 {
         (SocketAddr::new(wildcard, f.port), true)
@@ -554,7 +571,7 @@ struct Forwards {
     failed: HashSet<Forward>,
 }
 
-async fn reconcile(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: Ipv4Addr, f: &mut Forwards, mut want: HashSet<Forward>, machines: HashSet<Forward>) {
+async fn reconcile(vm: &Arc<Vm>, watches: &Arc<Watches>, ip: &Address, f: &mut Forwards, mut want: HashSet<Forward>, machines: HashSet<Forward>) {
     // A container that already publishes a port wins over a machine listening on it.
     // Check against containers only: a machine's IPv4 and IPv6 forwards mustn't block each other.
     let taken: HashSet<(String, u16)> = want.iter().map(|w| (w.proto.clone(), w.port)).collect();
@@ -643,12 +660,12 @@ async fn tell_guest(vm: Arc<Vm>, watches: Arc<Watches>, mut rx: UnboundedReceive
 
 const FORWARD_RETRY: Duration = Duration::from_secs(2);
 
-async fn watch_ports(vm: Arc<Vm>, watches: Arc<Watches>, ip: Ipv4Addr, mut guest: Guest) {
+async fn watch_ports(vm: Arc<Vm>, watches: Arc<Watches>, ip: Address, mut guest: Guest) {
     let mut f = Forwards { active: HashMap::new(), failed: HashSet::new() };
     loop {
         let g = guest.borrow_and_update().clone();
         watches.update(g["mac"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect());
-        reconcile(&vm, &watches, ip, &mut f, wanted_forwards(&g["containers"], &g["direct"]), machine_forwards(&g["ports"])).await;
+        reconcile(&vm, &watches, &ip, &mut f, wanted_forwards(&g["containers"], &g["direct"]), machine_forwards(&g["ports"])).await;
         // Whatever holds a port may go away, so only failed forwards need a timer.
         let retry = async {
             match f.failed.is_empty() {
@@ -679,7 +696,7 @@ async fn follow_state(mut c: UnixStream, engine: Arc<Engine>, mut guest: Guest) 
 
 fn overview(engine: &Engine, g: &Value) -> String {
     let v = serde_json::json!({
-        "ip": engine.ip.get().map(Ipv4Addr::to_string),
+        "ip": engine.ip.borrow().map(|ip| ip.to_string()),
         "asleep": engine.asleep.load(Ordering::SeqCst),
         "vm_pid": engine.vm_pid.get(),
         "docker": g["docker"] == true,
@@ -709,12 +726,13 @@ async fn all_lists(engine: &Engine, guest: &Guest, lists: &Lists) -> Option<Valu
 }
 
 // Every name under the suffix points at the VM, where the edge proxy picks the container.
-async fn dns_server(ip: Ipv4Addr) -> std::io::Result<()> {
+async fn dns_server(ip: &Address) -> std::io::Result<()> {
     let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, crate::channel::dns_port())).await?;
     let mut buf = [0u8; 1500];
     loop {
         let (n, peer) = s.recv_from(&mut buf).await?;
-        if let Some((name, end, qtype)) = dns::question(&buf[..n]) {
+        let now = *ip.borrow();
+        if let (Some((name, end, qtype)), Some(ip)) = (dns::question(&buf[..n]), now) {
             if dns::is_local(&name) {
                 let _ = s.send_to(&dns::answer(&buf[..n], end, qtype, ip.octets()), peer).await;
             }
@@ -884,7 +902,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let asleep = std::env::var_os(ASLEEP).is_some();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     let watches = Arc::new(Watches::new(&format!("{}/run/markers", p.home), tell));
-    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: Default::default(), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches });
+    let engine = Arc::new(Engine { vm: watch::Sender::new(None), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches });
     let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
     let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
     let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.machines().await, "boot": 0})));
@@ -962,18 +980,20 @@ pub async fn run(p: Paths) -> Result<(), String> {
         let _ = engine.vm_pid.set(pid);
         engine.watches.set_vm(pid);
     }
-    let _ = engine.ip.set(ip);
+    engine.ip.send_replace(Some(ip));
     // The app shows the address.
     state.send_modify(|_| {});
     tokio::spawn(time_sync(vm.clone()));
-    tokio::spawn(follow_guest(vm.clone(), state));
+    tokio::spawn(follow_guest(vm.clone(), engine.clone(), state));
     tokio::spawn(tell_guest(vm.clone(), engine.watches.clone(), told));
-    tokio::spawn(watch_ports(vm.clone(), engine.watches.clone(), ip, guest.clone()));
+    tokio::spawn(localhost::serve(vm.clone()));
+    let ip = engine.ip.subscribe();
+    tokio::spawn(watch_ports(vm.clone(), engine.watches.clone(), ip.clone(), guest.clone()));
     // Something else may hold the port for now, so keep trying instead of losing domains until restart.
     tokio::spawn(async move {
         let mut logged = false;
         loop {
-            if let Err(e) = dns_server(ip).await {
+            if let Err(e) = dns_server(&ip).await {
                 if !logged {
                     eprintln!("DNS server: {e}");
                     logged = true;
