@@ -4,6 +4,8 @@
 #   ./scripts/build-app.sh                         Firdock Dev.app in the repo, for testing your changes
 #   FIRDOCK_CHANNEL=stable ./scripts/build-app.sh  target/stable/Firdock.app (scripts/release.sh does this)
 #
+# With scripts/docker-client.sh run before, the docker command comes along. Firdock.app isn't made without it.
+#
 #   SIGN_IDENTITY  "Developer ID Application: Name (TEAMID)" for Apple signing, "-" (default) for ad-hoc
 #   VERSION        version string (default: the firdock crate version)
 set -e
@@ -22,9 +24,18 @@ fi
 VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' crates/firdock/Cargo.toml | head -1)}"
 BUILD="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 ENT=crates/firdock/entitlements.plist
+CLIENT="${DOCKER_CLIENT:-target/docker-client}" COMMANDS="docker docker-compose docker-buildx"
 
 for f in vmlinux rootfs.img; do
     [ -f "image/out/$f" ] || { echo "Missing image/out/$f. Run scripts/build-image.sh first." >&2; exit 1; }
+done
+
+for f in $COMMANDS; do
+    [ -x "$CLIENT/$f" ] && continue
+    [ "$FIRDOCK_CHANNEL" != stable ] || { echo "Missing $CLIENT/$f. Run scripts/docker-client.sh first: it fetches the docker command from Docker, about 107 MB." >&2; exit 1; }
+    echo "Without the docker command, because $CLIENT/$f is missing (scripts/docker-client.sh fetches it)."
+    COMMANDS=""
+    break
 done
 
 CARGO_TARGET_DIR="$T" cargo build --release -p firdock
@@ -42,6 +53,14 @@ for f in vmlinux rootfs.img; do
 done
 chmod 644 "$APP/Contents/Resources/image/"*
 mkdir -p "$APP/Contents/Resources/licenses"
+# For people who have no docker command. One that's installed always comes first (crates/firdock/src/setup/client.rs).
+if [ -n "$COMMANDS" ]; then
+    mkdir -p "$APP/Contents/Resources/bin"
+    for f in $COMMANDS; do
+        cp -c "$CLIENT/$f" "$APP/Contents/Resources/bin/$f" 2>/dev/null || cp "$CLIENT/$f" "$APP/Contents/Resources/bin/$f"
+    done
+    for f in LICENSE NOTICE; do cp "scripts/docker-client/$f" "$APP/Contents/Resources/licenses/docker-$f.txt"; done
+fi
 find ui/assets ui/vendor/gpui -maxdepth 3 \( -iname '*LICENSE*' -o -iname 'OFL*' \) | while read -r l; do
     cp "$l" "$APP/Contents/Resources/licenses/$(echo "$l" | tr / _)"
 done
@@ -82,6 +101,9 @@ else
     OPTS="--options runtime --timestamp"
 fi
 # Inside out, never --deep: each binary gets its own entitlements.
+for f in $COMMANDS; do
+    codesign --force $OPTS --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/bin/$f"
+done
 codesign --force $OPTS --sign "$SIGN_IDENTITY" --entitlements "$ENT" "$T/release/firdock"
 codesign --force $OPTS --sign "$SIGN_IDENTITY" --entitlements "$ENT" "$APP/Contents/MacOS/firdock-cli"
 codesign --force $OPTS --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/Firdock"

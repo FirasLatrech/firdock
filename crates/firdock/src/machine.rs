@@ -46,7 +46,7 @@ fn connect(p: &Paths, req: &Value) -> Result<BufReader<UnixStream>, String> {
 }
 
 // Prints progress lines and returns the final `ok` value.
-fn call(p: &Paths, req: Value) -> Result<Value, String> {
+pub fn call(p: &Paths, req: Value) -> Result<Value, String> {
     let mut r = connect(p, &req)?;
     loop {
         let mut line = String::new();

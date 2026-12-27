@@ -48,6 +48,8 @@ pub async fn serve(mut s: UnixStream) {
     let reply = match op.as_str() {
         "list" => json!({"ok": machines::list()}),
         "docker_state" => json!({"ok": crate::docker_wanted()}),
+        "docker_check" => done(crate::settings::check(&name).await),
+        "docker_restart" => done(crate::settings::restart().await),
         "info" => match machines::info(&name) {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
