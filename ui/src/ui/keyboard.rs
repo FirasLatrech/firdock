@@ -82,6 +82,10 @@ impl Root {
             self.search_input.update(cx, |i, cx| i.clear(cx));
             self.list_scroll = UniformListScrollHandle::new();
             self.keep_tab();
+            // The steps say why a build failed. Its log, where one may come from, doesn't.
+            if section == Section::Builds {
+                self.tab = Tab::Steps;
+            }
             self.show_current(cx);
             // Sizes are only measured while they can be seen.
             if section == Section::Volumes {

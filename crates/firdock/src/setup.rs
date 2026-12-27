@@ -99,7 +99,7 @@ struct Setup<'a> {
 impl Setup<'_> {
     fn new(p: &Paths) -> Result<Setup<'_>, String> {
         let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| e.to_string())?;
-        p.create_dirs().map_err(|e| format!("{}: {}", p.home, mac::reason(&e)))?;
+        crate::home::prepare(p)?;
         Ok(Setup { p, mac: Mac::new()?, exe, record: Record::load(&p.home) })
     }
 

@@ -130,7 +130,7 @@ fn docker(p: &Paths, args: &[&str], json: bool) -> Result<(), String> {
 pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
     let json = args.iter().any(|a| a == "--json");
     let args: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--json").collect();
-    p.create_dirs().map_err(|e| format!("{}: {e}", p.home))?;
+    crate::home::prepare(p)?;
     let said = match args[..] {
         [] => {
             if !json {

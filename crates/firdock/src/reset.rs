@@ -67,7 +67,7 @@ pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
 }
 
 fn empty(p: &Paths) -> Result<(), String> {
-    p.create_dirs().map_err(|e| e.to_string())?;
+    crate::home::prepare(p)?;
     // Whoever runs the VM holds this, so its disk can't be taken away from under it.
     let lock = File::create(format!("{}/lock", p.home)).map_err(|e| e.to_string())?;
     let begin = Instant::now();
