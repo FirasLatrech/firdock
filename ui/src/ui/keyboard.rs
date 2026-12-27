@@ -25,7 +25,7 @@ impl Root {
         if open {
             self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus).map(|f| (f, window.is_focus_visible()));
             // In a question, a ring says which button Tab has chosen. None is yet.
-            if self.confirm.is_some() || self.actions.ask.is_some() {
+            if self.confirm.is_some() || self.actions.ask.is_some() || self.setup.question.is_some() {
                 window.set_focus_visible(false);
             }
             // The other ones have a field that takes it.

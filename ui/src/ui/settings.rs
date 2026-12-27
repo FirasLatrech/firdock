@@ -682,41 +682,41 @@ impl Root {
         let typed = self.setup.word.read(cx).value.trim().eq_ignore_ascii_case(RESET_WORD);
         let ready = q != Question::Reset || typed;
         let word = self.setup.word.clone();
-        Some(
-            overlay()
-                .child(
-                    modal_card(420.)
-                        .child(div().text_color(text()).child(title))
-                        .child(div().mt_1().text_sm().text_color(muted()).child(body))
-                        .when(q == Question::Reset, |d| {
-                            // Return in the field goes on once the word is right.
-                            let field = div().child(field(&word, None, window, cx)).on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
-                                if ready && e.keystroke.key == "enter" {
-                                    cx.stop_propagation();
-                                    t.do_it(q, cx);
-                                }
-                            }));
-                            d.child(div().mt_4().mb_1().text_xs().text_color(muted()).child(format!("Type {RESET_WORD} to go on:"))).child(field)
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap_2()
-                                .mt_4()
-                                .child(button("q-cancel", "Cancel", false).on_click(cx.listener(|t, _, _, cx| {
-                                    t.setup.question = None;
-                                    cx.notify();
-                                })))
-                                .child(button("q-go", label, true).track_focus(&self.dialog_focus).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
-                                    if ready {
-                                        t.do_it(q, cx);
-                                    }
-                                }))),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let card = modal_card(420.)
+            .child(div().text_color(text()).child(title))
+            .child(div().mt_1().text_sm().text_color(muted()).child(body))
+            .when(q == Question::Reset, |d| {
+                // Return in the field goes on once the word is right.
+                let field = div().child(field(&word, None, window, cx)).on_key_down(cx.listener(move |t, e: &KeyDownEvent, _, cx| {
+                    if ready && e.keystroke.key == "enter" {
+                        cx.stop_propagation();
+                        t.do_it(q, cx);
+                    }
+                }));
+                d.child(div().mt_4().mb_1().text_xs().text_color(muted()).child(format!("Type {RESET_WORD} to go on:"))).child(field)
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .mt_4()
+                    .child(button("q-cancel", "Cancel", false).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| {
+                        t.setup.question = None;
+                        cx.notify();
+                    })))
+                    .child(button("q-go", label, true).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                        if ready {
+                            t.do_it(q, cx);
+                        }
+                    }))),
+            );
+        let yes = move |t: &mut Root, _: &mut Window, cx: &mut Context<Root>| {
+            if ready {
+                t.do_it(q, cx);
+            }
+        };
+        Some(overlay().child(Self::question(card, yes, cx)).into_any_element())
     }
 }
 
@@ -784,10 +784,19 @@ mod tests {
     #[::core::prelude::v1::test]
     fn a_question_can_be_left() {
         asked(Question::Undo, |root, cx| {
+            cx.simulate_keystrokes("space");
+            cx.run_until_parked();
+            assert!(root.read_with(cx, |r, _| r.setup.question.is_some()), "a stray space says neither yes nor no");
             // On the button to cancel, Return means just that.
+            cx.simulate_keystrokes("tab shift-tab enter");
+            cx.run_until_parked();
+            assert!(root.read_with(cx, |r, _| r.setup.question.is_none() && r.setup.working.is_none() && !r.setup.errors.contains_key("reset")));
+        });
+        // One further it's the other button, and a test can't undo anything, which is said.
+        asked(Question::Undo, |root, cx| {
             cx.simulate_keystrokes("tab enter");
             cx.run_until_parked();
-            assert!(root.read_with(cx, |r, _| r.setup.question.is_none() && r.setup.working.is_none()));
+            assert!(root.read_with(cx, |r, _| r.setup.question.is_none() && r.setup.errors.contains_key("reset")));
         });
         asked(Question::Undo, |root, cx| {
             cx.simulate_keystrokes("escape");
