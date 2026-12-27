@@ -42,6 +42,8 @@ const NODE: &str = "firdock";
 /// An address of its own, so it doesn't matter when the VM's changes. It's on the machines' bridge, because
 /// Docker Swarm can't choose an address when lo has several.
 const API: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(198, 19, 249, 3), 6443);
+/// The agent answers DNS here for all containers.
+const DNS: &str = "198.19.249.1";
 const READY: Duration = Duration::from_secs(120);
 const STOP: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
@@ -128,7 +130,7 @@ fn kubelet() -> Value {
     json!({
         "apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration",
         "address": API.ip(),
-        "clusterDNS": ["198.19.249.1"],
+        "clusterDNS": [DNS],
         // The images are Docker's. The kubelet must never clean them up.
         "imageGCHighThresholdPercent": 100, "imageGCLowThresholdPercent": 99,
         "makeIPTablesUtilChains": false,
@@ -196,22 +198,50 @@ fn spawn() -> std::io::Result<Child> {
     k3s.spawn()
 }
 
+/// Whether pods can be made. In a new cluster that's a moment after the API answers.
+async fn usable(api: &Api) -> bool {
+    let is_ready = |node: Value| node["status"]["conditions"].as_array().is_some_and(|c| c.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"));
+    api.healthy().await
+        && api.get(&format!("/api/v1/nodes/{NODE}")).await.is_some_and(is_ready)
+        && api.get("/api/v1/namespaces/default/serviceaccounts/default").await.is_some()
+}
+
+// What other clusters come with, and manifests rely on: a class for volumes and one for Ingress, and DNS under its
+// usual name.
+async fn furnish(api: &Api) {
+    let class = json!({
+        "apiVersion": "networking.k8s.io/v1", "kind": "IngressClass", "spec": {"controller": "firdock.dev/ingress"},
+        "metadata": {"name": services::CLASS, "annotations": {"ingressclass.kubernetes.io/is-default-class": "true"}},
+    });
+    let ports = [("dns", "UDP"), ("dns-tcp", "TCP")].map(|(name, proto)| json!({"name": name, "protocol": proto, "port": 53}));
+    let dns = json!({
+        "apiVersion": "v1", "kind": "Service", "metadata": {"name": "kube-dns", "labels": {"k8s-app": "kube-dns"}},
+        "spec": {"clusterIP": "10.43.0.10", "ports": ports},
+    });
+    let dns_at = json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "ports": ports,
+        "metadata": {"name": "kube-dns", "labels": {"kubernetes.io/service-name": "kube-dns"}},
+        "endpoints": [{"addresses": [DNS], "conditions": {"ready": true}}],
+    });
+    tokio::join!(
+        api.create("/apis/storage.k8s.io/v1/storageclasses", volumes::class()),
+        api.create("/apis/networking.k8s.io/v1/ingressclasses", class),
+        api.create("/api/v1/namespaces/kube-system/services", dns),
+        api.create("/apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices", dns_at),
+    );
+}
+
 // Sees to everything k3s leaves to the agent, for as long as one k3s runs.
 async fn attend() {
     let api = loop {
         if let Some(api) = Api::new() {
-            if api.healthy().await {
+            if usable(&api).await {
                 break api;
             }
         }
         tokio::time::sleep(POLL).await;
     };
-    let class = json!({
-        "apiVersion": "networking.k8s.io/v1", "kind": "IngressClass", "spec": {"controller": "firdock.dev/ingress"},
-        "metadata": {"name": services::CLASS, "annotations": {"ingressclass.kubernetes.io/is-default-class": "true"}},
-    });
-    api.create("/apis/storage.k8s.io/v1/storageclasses", &volumes::class()).await;
-    api.create("/apis/networking.k8s.io/v1/ingressclasses", &class).await;
+    furnish(&api).await;
     set(|c| c.ready = true);
     let announce = |group: &'static str, kind: &'static str| {
         let api = api.clone();

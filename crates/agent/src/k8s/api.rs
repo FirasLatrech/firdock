@@ -82,7 +82,7 @@ impl Api {
     }
 
     /// True also if it exists already.
-    pub async fn create(&self, path: &str, object: &Value) -> bool {
+    pub async fn create(&self, path: &str, object: Value) -> bool {
         let r = self.ask("POST", path, "application/json", &object.to_string()).await;
         if let Some((status, body)) = r.as_ref().filter(|(s, _)| !matches!(s, 200..=299 | 409)) {
             eprintln!("agent: Kubernetes refused to create something in {path} ({status}): {}", String::from_utf8_lossy(body));

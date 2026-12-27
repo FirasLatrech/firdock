@@ -65,7 +65,7 @@ pub fn provide(api: &Api, claims: &Objects) {
             // Pods run as any user, and each needs to write to its volume.
             let made = std::fs::create_dir_all(&path).and_then(|_| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)));
             match made {
-                Ok(()) => drop(api.create(PATH, &v).await),
+                Ok(()) => drop(api.create(PATH, v).await),
                 Err(e) => eprintln!("agent: {}: {e}", path.display()),
             }
         });
