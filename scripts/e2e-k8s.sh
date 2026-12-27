@@ -167,6 +167,7 @@ k delete -f app.yml --wait >/dev/null 2>&1
 check "their ports are closed" "refused" sh -c 'sleep 1; nc -z 127.0.0.1 18090 || echo refused'
 
 echo "== sleep"
+until_is gone sh -c "'$D' kubectl get pods -A --no-headers 2>&1 | grep -q 'No resources' && echo gone" >/dev/null
 "$D" stop >/dev/null; "$D" start >/dev/null
 check "an empty cluster waits to be used" "asleep" "$D" k8s status
 check "and starts for whoever does" "default" api /api/v1/namespaces/default

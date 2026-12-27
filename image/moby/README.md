@@ -31,6 +31,7 @@ Nothing here remembers an answer to give it again later: what Docker says about 
 | --- | --- |
 | 01 | Reading 2 KB doesn't take a buffer of 1 MB |
 | 02 | Nothing wakes the VM while there's nothing to collect |
+| 03 | After a power cut at a bad moment, the first `docker run` works too |
 
 Each file starts with what it changes and why that's safe. Most have a test, which runs with `go test` in the package it changes.
 
