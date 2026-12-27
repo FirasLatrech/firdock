@@ -594,7 +594,7 @@ impl Root {
     /// Asks first, unless there's nothing that could be lost.
     fn ask_or_do(&mut self, q: Question, cx: &mut Context<Self>) {
         let running = self.containers.iter().any(|c| c.running()) || self.machines.iter().any(|m| m.running());
-        if !running && matches!(q, Question::Restart | Question::ApplyDocker | Question::BuiltInDocker) {
+        if !running && matches!(q, Question::Restart | Question::ApplyDocker) {
             return self.do_it(q, cx);
         }
         self.setup.word.update(cx, |w, cx| w.clear(cx));

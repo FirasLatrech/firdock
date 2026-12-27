@@ -8,7 +8,7 @@ use crate::work::State;
 use serde_json::Value;
 
 /// Stopping normally takes a moment. After this long it's worth saying that it hangs.
-const HANGS: Duration = Duration::from_secs(3);
+pub(super) const HANGS: Duration = Duration::from_secs(3);
 /// How long Docker waits before it kills a container that doesn't stop.
 const PATIENCE: u64 = 10;
 

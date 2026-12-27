@@ -471,11 +471,15 @@ impl Root {
         let group = SharedString::from(key.clone());
         let ids = self.containers_of(&row.who);
         let stopping = !ids.is_empty() && ids.iter().all(|id| self.busy.get(id) == Some(&"Stopping"));
+        // Not at once, or a double click would end what was only to be stopped.
+        let hangs = stopping && ids.iter().all(|id| self.actions.stopping.get(id).is_some_and(|since| since.elapsed() >= details::HANGS));
         let stop = |label: &str| {
-            let label = if stopping { "Still stopping. End it now".to_string() } else { label.to_string() };
-            row_action(format!("{key}-stop"), if stopping { "x" } else { "stop" }, label, &group).on_click(cx.listener(move |t, _, _, cx| {
+            let label = if hangs { "Still stopping. End it now" } else if stopping { "Stopping…" } else { label };
+            row_action(format!("{key}-stop"), if hangs { "x" } else { "stop" }, label.to_string(), &group).on_click(cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
-                t.stop_running(&ids, stopping, cx);
+                if hangs || !stopping {
+                    t.stop_running(&ids, hangs, cx);
+                }
             }))
         };
         let own = div().flex().flex_none().items_center().justify_center().size(px(22.));
