@@ -32,21 +32,24 @@ pub const USAGE: &str = "Usage: firdock machine <command>
   default [name]          Show or set the default machine
 ";
 
-fn connect(p: &Paths, req: &Value) -> Result<BufReader<UnixStream>, String> {
+/// A connection to the agent in the VM, which takes one request.
+pub fn open(p: &Paths) -> Result<UnixStream, String> {
     let mut s = UnixStream::connect(&p.control_sock).map_err(|_| "Not running. Start it with: firdock start".to_string())?;
-    s.write_all(b"agent\n").map_err(|e| e.to_string())?;
-    let mut r = BufReader::new(s);
-    let mut line = String::new();
-    r.read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.trim() != "ok" {
-        return Err("the VM isn't accepting requests".into());
+    let mut ok = [0; 3];
+    match s.write_all(b"agent\n").and_then(|_| s.read_exact(&mut ok)) {
+        Ok(()) if &ok == b"ok\n" => Ok(s),
+        _ => Err("the VM isn't accepting requests".into()),
     }
-    r.get_mut().write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
-    Ok(r)
+}
+
+fn connect(p: &Paths, req: &Value) -> Result<BufReader<UnixStream>, String> {
+    let mut s = open(p)?;
+    s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
+    Ok(BufReader::new(s))
 }
 
 // Prints progress lines and returns the final `ok` value.
-fn call(p: &Paths, req: Value) -> Result<Value, String> {
+pub fn call(p: &Paths, req: Value) -> Result<Value, String> {
     let mut r = connect(p, &req)?;
     loop {
         let mut line = String::new();
@@ -68,21 +71,19 @@ fn default_file(p: &Paths) -> String {
     format!("{}/default-machine", p.home)
 }
 
-fn default_machine(p: &Paths) -> Result<String, String> {
-    if let Ok(n) = std::fs::read_to_string(default_file(p)) {
-        let n = n.trim().to_string();
-        if call(p, json!({"op": "info", "name": n})).is_ok() {
-            return Ok(n);
-        }
-    }
-    let list = call(p, json!({"op": "list"}))?;
-    list[0]["name"]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| "No machines yet. Create one with: firdock machine create ubuntu".to_string())
+/// The machine that was chosen as the default, or else the first one.
+pub fn pick_default(p: &Paths, list: &Value) -> Option<String> {
+    let chosen = std::fs::read_to_string(default_file(p)).unwrap_or_default();
+    let names = || list.as_array().into_iter().flatten().filter_map(|m| m["name"].as_str());
+    names().find(|n| *n == chosen.trim()).or_else(|| names().next()).map(String::from)
 }
 
-fn mac_user() -> String {
+fn default_machine(p: &Paths) -> Result<String, String> {
+    let list = call(p, json!({"op": "list"}))?;
+    pick_default(p, &list).ok_or_else(|| "No machines yet. Create one with: firdock machine create ubuntu".to_string())
+}
+
+pub fn mac_user() -> String {
     std::env::var("USER").unwrap_or_else(|_| "user".into()).to_lowercase()
 }
 

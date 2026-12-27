@@ -6,6 +6,7 @@ mod files;
 mod late;
 mod machines;
 mod ports;
+mod ssh;
 mod state;
 #[path = "../../../common/dns.rs"]
 mod dns;

@@ -2,6 +2,7 @@ mod daemon;
 mod import;
 mod lists;
 mod machine;
+mod ssh;
 mod vm;
 mod watch;
 mod writers;
@@ -29,6 +30,7 @@ Usage: firdock <command>
   logs          Print the VM console log
   setup         Create the `firdock` Docker context
   setup-domains Print the commands that enable *.firdock.local
+  setup-ssh     Let ssh, scp, rsync and editors reach your machines: ssh ubuntu@firdock
   ca            Print the local HTTPS CA certificate
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
@@ -231,6 +233,8 @@ fn main() {
             .map(|s| print!("{s}"))
             .ok_or_else(|| "Not running.".to_string()),
         Some("setup") => setup(&p),
+        Some("setup-ssh") => ssh::setup(&p, &args[1..]),
+        Some("ssh-proxy") => exit_with(ssh::proxy_command(&p, &args[1..])),
         Some("import") => import::command(&p, &args[1..]),
         Some("machine") => machine::command(&p, &args[1..]),
         Some("shell") => exit_with(machine::shell(&p, &args[1..])),

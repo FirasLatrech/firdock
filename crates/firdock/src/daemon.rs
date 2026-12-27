@@ -888,6 +888,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
     let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
     let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.machines().await, "boot": 0})));
+    tokio::spawn(crate::ssh::follow(p.home.clone(), guest.clone()));
     // Both sockets answer from the start. Whoever needs the VM waits for it.
     let mut serving_docker = tokio::spawn(serve_docker(engine.clone(), docker.clone(), lists.clone(), activity.clone()));
     let mut serving = tokio::spawn(serve_control(engine.clone(), control.clone(), guest.clone(), lists.clone(), activity.clone()));

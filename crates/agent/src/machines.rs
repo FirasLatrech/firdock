@@ -1,4 +1,5 @@
 // Linux machines: full distros with their own init, each a runc container in the VM.
+use crate::ssh;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::os::unix::fs::{chown, PermissionsExt};
@@ -559,6 +560,8 @@ fn oci_config(name: &str, cfg: &Value) -> Value {
             bind("/mnt/mac/private", "/private", false),
             bind("/mnt/mac", "/mnt/mac", false),
             bind(AGENT_DIR, AGENT_DIR, true),
+            bind(ssh::DIR, ssh::DIR, true),
+            bind(ssh::KEYS, &format!("{}/keys", ssh::DIR), true),
         ],
         "linux": {
             "namespaces": [
@@ -583,6 +586,7 @@ pub async fn start(name: &str) -> Res {
     let d = dir(name);
     std::fs::create_dir_all(PIDS).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(RUNC_ROOT).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(ssh::KEYS).map_err(|e| e.to_string())?;
     let _ = run("runc", &["--root", RUNC_ROOT, "delete", "-f", name]).await;
 
     let _ = run("ip", &["netns", "del", name]).await;
@@ -797,6 +801,13 @@ pub fn info(name: &str) -> Res<Value> {
     let mut cfg = get(name)?;
     cfg["state"] = json!(if pid_of(name).is_some() { "running" } else { "stopped" });
     Ok(cfg)
+}
+
+pub fn not_running(name: &str) -> String {
+    match get(name) {
+        Ok(_) => format!("machine '{name}' is not running. Start it with: firdock machine start {name}"),
+        Err(e) => e,
+    }
 }
 
 pub fn default_user(name: &str) -> Res<String> {

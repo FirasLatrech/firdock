@@ -1,0 +1,21 @@
+Origin: Firdock.
+
+The client signs the name it sends, "ubuntu" for "ssh ubuntu@firdock", so the server has to go on using it. Only
+who logs in is somebody else: the account that the agent (crates/agent/src/ssh.rs) names.
+
+--- a/auth.c
++++ b/auth.c
+@@ -472,6 +472,13 @@
+ 	struct connection_info *ci;
+ 	u_int i;
+ 
++	/*
++	 * The name that ssh sends is the machine's: ssh ubuntu@firdock. The
++	 * agent has started this server for one account in it.
++	 */
++	if (getenv("FIRDOCK_USER") != NULL)
++		user = getenv("FIRDOCK_USER");
++
+ 	ci = server_get_connection_info(ssh, 1, options.use_dns);
+ 	ci->user = user;
+ 	ci->user_invalid = getpwnam(user) == NULL;
