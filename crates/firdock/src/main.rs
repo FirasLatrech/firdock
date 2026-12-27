@@ -5,6 +5,8 @@ mod lists;
 mod localhost;
 mod machine;
 mod macos;
+mod moves;
+mod owner;
 mod vm;
 mod watch;
 mod writers;

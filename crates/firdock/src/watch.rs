@@ -23,6 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use crate::moves::{self, Move, Renamed};
+use crate::owner;
 use crate::writers::Writers;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
@@ -47,12 +49,20 @@ pub struct Batch {
     pub done: Vec<oneshot::Sender<()>>,
 }
 
-type Changes = Vec<(String, u32)>;
+/// One report by macOS.
+struct Change {
+    path: String,
+    flags: u32,
+    /// Its place in the order.
+    id: u64,
+    /// The number of the file it's about.
+    file: u64,
+}
 
 enum Message {
     /// The Mac folders that anything in the VM can see now.
     Roots(Vec<String>),
-    Changed(Changes),
+    Changed(Vec<Change>),
     /// Don't trust any cache until everything changed before this has been reported.
     Suspend(oneshot::Sender<()>),
     /// The files that programs on this Mac have open for writing, as of the look with this number.
@@ -321,12 +331,16 @@ impl Watcher {
                     }
                 }
                 Ok(Message::Changed(mut changes)) => {
-                    let (mut paths, mut flags) = (Vec::new(), HashMap::new());
+                    let (mut paths, mut flags, mut ids, mut renamed) = (Vec::new(), HashMap::new(), HashMap::new(), Vec::new());
                     loop {
-                        for (path, f) in changes {
-                            flags.entry(path.clone()).and_modify(|x| *x |= f).or_insert_with(|| {
-                                paths.push(path);
-                                f
+                        for c in changes {
+                            if c.flags & RENAMED != 0 {
+                                renamed.push(Renamed { id: c.id, file: c.file, path: c.path.clone() });
+                            }
+                            ids.insert(c.path.clone(), c.id);
+                            flags.entry(c.path.clone()).and_modify(|x| *x |= c.flags).or_insert_with(|| {
+                                paths.push(c.path);
+                                c.flags
                             });
                         }
                         match rx.try_recv() {
@@ -337,6 +351,7 @@ impl Watcher {
                             }
                         }
                     }
+                    self.pass_on_moves(renamed, &ids, &mut paths, &mut flags, &mut lines);
                     self.pass_on(&paths, &flags, &mut lines);
                 }
                 Ok(Message::Written(files)) => self.pass_on(&files, &files.iter().map(|f| (f.clone(), 0)).collect(), &mut lines),
@@ -449,6 +464,49 @@ impl Watcher {
         }
     }
 
+    /// Passes on what was moved within the watched folders as a move, and takes it out of `paths`. Whatever isn't
+    /// certain stays there, and shows up as deleted and created.
+    fn pass_on_moves(&mut self, renamed: Vec<Renamed>, ids: &HashMap<String, u64>, paths: &mut Vec<String>, flags: &mut HashMap<String, u32>, lines: &mut Vec<String>) {
+        if renamed.len() < 2 {
+            return;
+        }
+        for m in moves::pair(renamed, |p| std::fs::symlink_metadata(p).ok().map(|m| m.ino())) {
+            let guests: Vec<(Option<String>, Option<String>)> = self.roots.iter().map(|r| (r.guest_path(&m.from), r.guest_path(&m.to))).collect();
+            // From one watched folder to another it's still a move, only with a different name for each.
+            let across = || Some((guests.iter().find_map(|g| g.0.clone())?, guests.iter().find_map(|g| g.1.clone())?));
+            let mut names: Vec<(String, String)> = guests.iter().filter_map(|(a, b)| Some((a.clone()?, b.clone()?))).collect();
+            if names.is_empty() {
+                names.extend(across());
+            }
+            names.sort();
+            names.dedup();
+            // What a container has mounted has reports of its own when it moves.
+            let mounted = self.roots.iter().any(|r| contains(&m.from, &r.mac) || contains(&m.to, &r.mac));
+            if names.is_empty() || mounted || m.from.contains('\n') || m.to.contains('\n') {
+                continue;
+            }
+            let Some((ops, now)) = self.seen.moved(&m) else { continue };
+            for (old, new) in &names {
+                lines.push(format!("R{now}\t{}:{old}{new}", old.len()));
+                lines.extend(ops.chars().map(|op| format!("{op}{now}\t{new}")));
+            }
+            let forget = |p: &String| self.roots.iter().filter_map(|r| r.guest_path(p)).map(|g| format!("X\t{g}")).collect::<Vec<_>>();
+            lines.extend(m.through.iter().flat_map(forget));
+            // Another file can have the old name by now, which is a change of its own.
+            let taken = std::fs::symlink_metadata(&m.from).is_ok_and(|f| f.ino() != m.file);
+            paths.retain(|p| *p != m.to && !m.through.contains(p) && (*p != m.from || taken));
+            // What was reported below a folder before it moved is found below its new name.
+            for p in paths.iter_mut().filter(|p| **p != m.from && contains(&m.from, p) && ids[*p] < m.id) {
+                let new = format!("{}{}", m.to, &p[m.from.len()..]);
+                let f = flags[p] | flags.get(&new).unwrap_or(&0);
+                flags.insert(new.clone(), f);
+                *p = new;
+            }
+            paths.sort();
+            paths.dedup();
+        }
+    }
+
     fn pass_on(&mut self, paths: &[String], flags: &HashMap<String, u32>, lines: &mut Vec<String>) {
         let all = flags.values().fold(0, |a, f| a | f);
         self.moved |= all & RENAMED != 0;
@@ -468,8 +526,10 @@ impl Watcher {
             }
             // While a folder was elsewhere, nobody watched what's in it.
             lost |= flags[path] & RENAMED != 0 && flags[path] & IS_DIR != 0;
-            for op in self.seen.look(path, flags[path]).chars() {
-                lines.extend(guests.iter().map(|g| format!("{op}\t{g}")));
+            let (ops, now) = self.seen.look(path, flags[path]);
+            for op in ops.chars() {
+                let now = if op == 'D' { "" } else { &now };
+                lines.extend(guests.iter().map(|g| format!("{op}{now}\t{g}")));
             }
         }
         if !lines.is_empty() {
@@ -514,6 +574,20 @@ struct Look {
     mode: u32,
 }
 
+impl Look {
+    fn of(m: &std::fs::Metadata) -> Look {
+        Look { dir: m.is_dir(), inode: m.ino(), size: m.size(), modified: (m.mtime(), m.mtime_nsec()), changed: (m.ctime(), m.ctime_nsec()), mode: m.mode() }
+    }
+
+    /// For the guest to compare with what it has cached, which can be as new as the change already: above all
+    /// when a container made it. Else it would forget all it has just done itself. `=` says that the name still
+    /// stands for the same file as before, `~` that it may not.
+    fn told(&self, same: bool) -> String {
+        let nanos = |(s, n): (i64, i64)| s.wrapping_mul(1_000_000_000).wrapping_add(n);
+        format!("{}{:x},{:x},{:x},{:x}", if same { '=' } else { '~' }, self.mode, self.size, nanos(self.modified), nanos(self.changed))
+    }
+}
+
 /// Every path looked at since watching began. macOS only says that something about a path changed, and
 /// repeats what happened to it earlier, so what it was tells what's new.
 struct Seen {
@@ -533,17 +607,40 @@ impl Seen {
         }
     }
 
-    fn look(&mut self, path: &str, flags: u32) -> &'static str {
+    /// The same for a file or folder that was moved, if the guest can know it by its old name.
+    fn moved(&mut self, m: &Move) -> Option<(&'static str, String)> {
+        let meta = std::fs::symlink_metadata(&m.to).ok().filter(|f| f.ino() == m.file)?;
+        let was = self.paths.get(&m.from).copied().filter(|w| w.inode == m.file);
+        let new = meta.created().is_ok_and(|t| t >= self.since);
+        // An empty folder can be replaced by another, and two can be exchanged. That's too rare to get right.
+        if (was.is_none() && new) || (meta.is_dir() && m.replaced) {
+            return None;
+        }
+        let now = Look::of(&meta);
+        self.paths.remove(&m.from);
+        let replaced = m.replaced | self.paths.insert(m.to.clone(), now).is_some();
+        if now.dir {
+            let below: Vec<String> = self.paths.keys().filter(|p| contains(&m.from, p)).cloned().collect();
+            for p in below {
+                let look = self.paths.remove(&p).unwrap();
+                self.paths.insert(format!("{}{}", m.to, &p[m.from.len()..]), look);
+            }
+        }
+        // How editors save, so it's told as a change of the file that was replaced, too.
+        let written = was.is_some_and(|w| (w.size, w.modified) != (now.size, now.modified));
+        let ops = match was {
+            _ if !now.dir && (replaced || written) => "M",
+            Some(w) if w.mode != now.mode => "A",
+            _ => "",
+        };
+        Some((ops, format!("{},{}", now.told(false), owner::of(&m.to, now.mode))))
+    }
+
+    /// What to tell the guest about a changed path, and how it looks now, if it's there.
+    fn look(&mut self, path: &str, flags: u32) -> (&'static str, String) {
         let meta = std::fs::symlink_metadata(path).ok();
         let new = meta.as_ref().is_some_and(|m| m.created().is_ok_and(|t| t >= self.since));
-        let now = meta.map(|m| Look {
-            dir: m.is_dir(),
-            inode: m.ino(),
-            size: m.size(),
-            modified: (m.mtime(), m.mtime_nsec()),
-            changed: (m.ctime(), m.ctime_nsec()),
-            mode: m.mode(),
-        });
+        let now = meta.as_ref().map(Look::of);
         let was = match now {
             Some(l) => {
                 if self.paths.len() >= MAX_SEEN && !self.paths.contains_key(path) {
@@ -553,7 +650,14 @@ impl Seen {
             }
             None => self.paths.remove(path),
         };
-        ops(was, now, new || flags & (CREATED | RENAMED) != 0, flags & (REMOVED | RENAMED) != 0, flags & (INODE_CHANGED | OWNER_CHANGED) != 0)
+        // What didn't come from macOS's events has no flags, so it isn't known if there was a rename as well.
+        let same = flags != 0 && flags & (REMOVED | RENAMED) == 0 && was.is_none_or(|w| now.is_some_and(|n| w.inode == n.inode));
+        let mut told = now.map(|n| n.told(same)).unwrap_or_default();
+        // Files that just had their contents changed, which are most, still have the owner they had.
+        if let Some(n) = now.filter(|n| flags & (CREATED | RENAMED | INODE_CHANGED | OWNER_CHANGED | XATTR_CHANGED) != 0 || n.mode & libc::S_ISVTX as u32 != 0) {
+            told += &format!(",{}", owner::of(path, n.mode));
+        }
+        (ops(was, now, new || flags & (CREATED | RENAMED) != 0, flags & (REMOVED | RENAMED) != 0, flags & (INODE_CHANGED | OWNER_CHANGED) != 0), told)
     }
 }
 
@@ -597,11 +701,16 @@ const REMOVED: u32 = 0x200;
 const INODE_CHANGED: u32 = 0x400;
 const RENAMED: u32 = 0x800;
 const OWNER_CHANGED: u32 = 0x4000;
+const XATTR_CHANGED: u32 = 0x8000;
 const IS_DIR: u32 = 0x2_0000;
 const NO_DEFER: u32 = 0x2;
 const WATCH_ROOT: u32 = 0x4;
 const FILE_EVENTS: u32 = 0x10;
+// With the number of the file in each report, which makes them dictionaries.
+const CF_TYPES: u32 = 0x1;
+const EXTENDED_DATA: u32 = 0x40;
 const UTF8: u32 = 0x0800_0100;
+const SINT64: isize = 4;
 
 type Ref = *mut c_void;
 
@@ -614,7 +723,7 @@ struct Context {
     describe: *const c_void,
 }
 
-type Callback = extern "C" fn(Ref, *mut c_void, usize, *const *const c_char, *const u32, *const u64);
+type Callback = extern "C" fn(Ref, *mut c_void, usize, Ref, *const u32, *const u64);
 
 #[link(name = "CoreServices", kind = "framework")]
 extern "C" {
@@ -634,17 +743,27 @@ extern "C" {
     static kCFTypeArrayCallBacks: c_void;
     fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, len: isize, encoding: u32, external: u8) -> Ref;
     fn CFArrayCreate(alloc: Ref, values: *const Ref, count: isize, callbacks: *const c_void) -> Ref;
+    fn CFArrayGetValueAtIndex(array: Ref, i: isize) -> Ref;
+    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+    fn CFStringGetCString(string: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFNumberGetValue(number: Ref, kind: isize, value: *mut i64) -> u8;
     fn CFRelease(object: Ref);
 }
 
+unsafe fn string(s: &str) -> Ref {
+    CFStringCreateWithBytes(std::ptr::null_mut(), s.as_ptr(), s.len() as isize, UTF8, 0)
+}
+
 unsafe fn array(paths: &[&str]) -> Ref {
-    let strings: Vec<Ref> = paths.iter().map(|p| CFStringCreateWithBytes(std::ptr::null_mut(), p.as_ptr(), p.len() as isize, UTF8, 0)).filter(|s| !s.is_null()).collect();
+    let strings: Vec<Ref> = paths.iter().map(|p| string(p)).filter(|s| !s.is_null()).collect();
     let array = CFArrayCreate(std::ptr::null_mut(), strings.as_ptr(), strings.len() as isize, &raw const kCFTypeArrayCallBacks);
     strings.iter().for_each(|s| CFRelease(*s));
     array
 }
 
 struct Listener {
+    /// What the path and the number of the file are called in a report.
+    keys: [Ref; 2],
     folders: Vec<String>,
     out: Sender<Message>,
     /// Older changes belong to a time when these folders weren't all watched.
@@ -658,21 +777,33 @@ struct Stream {
     queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
 }
 
-extern "C" fn on_changes(_: Ref, listener: *mut c_void, n: usize, paths: *const *const c_char, flags: *const u32, ids: *const u64) {
-    let (listener, paths, flags, ids) =
-        unsafe { (&*(listener as *const Listener), std::slice::from_raw_parts(paths, n), std::slice::from_raw_parts(flags, n), std::slice::from_raw_parts(ids, n)) };
-    let mut changes = Changes::new();
-    for ((path, &f), &id) in paths.iter().zip(flags).zip(ids) {
+/// The path in a report, unless it isn't text, and the number of the file.
+unsafe fn report<'a>(report: Ref, keys: [Ref; 2], buffer: &'a mut [c_char]) -> (Option<&'a str>, u64) {
+    let (path, number) = (CFDictionaryGetValue(report, keys[0]), CFDictionaryGetValue(report, keys[1]));
+    let mut file = 0;
+    if !number.is_null() {
+        CFNumberGetValue(number, SINT64, &mut file);
+    }
+    let text = !path.is_null() && CFStringGetCString(path, buffer.as_mut_ptr(), buffer.len() as isize, UTF8) != 0;
+    (text.then(|| CStr::from_ptr(buffer.as_ptr()).to_str().ok()).flatten(), file as u64)
+}
+
+extern "C" fn on_changes(_: Ref, listener: *mut c_void, n: usize, reports: Ref, flags: *const u32, ids: *const u64) {
+    let (listener, flags, ids) = unsafe { (&*(listener as *const Listener), std::slice::from_raw_parts(flags, n), std::slice::from_raw_parts(ids, n)) };
+    let mut changes = Vec::new();
+    let mut buffer = [0; 4096];
+    for (i, (&f, &id)) in flags.iter().zip(ids).enumerate() {
         // The special ones have no place in the order.
         let special = f & (LOST | ROOT_CHANGED | MOUNT | UNMOUNT) != 0;
         if f & HISTORY_DONE != 0 || (!special && id <= listener.after) {
             continue;
         }
-        match unsafe { CStr::from_ptr(*path) }.to_str() {
-            Ok(p) if special || listener.folders.iter().any(|r| contains(r, p)) => changes.push((p.to_string(), f)),
-            Ok(_) => {}
+        let (path, file) = unsafe { report(CFArrayGetValueAtIndex(reports, i as isize), listener.keys, &mut buffer) };
+        match path {
+            Some(p) if special || listener.folders.iter().any(|r| contains(r, p)) => changes.push(Change { path: p.to_string(), flags: f, id, file }),
+            Some(_) => {}
             // A name that isn't text can't be passed on, only that something changed.
-            Err(_) => changes.push((String::new(), LOST)),
+            None => changes.push(Change { path: String::new(), flags: LOST, id, file }),
         }
     }
     if !changes.is_empty() {
@@ -681,7 +812,8 @@ extern "C" fn on_changes(_: Ref, listener: *mut c_void, n: usize, paths: *const 
 }
 
 extern "C" fn release(listener: *const c_void) {
-    drop(unsafe { Box::from_raw(listener as *mut Listener) });
+    let listener = unsafe { Box::from_raw(listener as *mut Listener) };
+    listener.keys.iter().for_each(|k| unsafe { CFRelease(*k) });
 }
 
 impl Stream {
@@ -698,13 +830,13 @@ impl Stream {
         unsafe {
             let after = since.unwrap_or_else(|| FSEventsGetCurrentEventId());
             let paths = array(&folders.iter().map(String::as_str).collect::<Vec<_>>());
-            let listener = Box::into_raw(Box::new(Listener { folders: w.roots.iter().map(|r| r.mac.clone()).chain([w.markers.clone()]).collect(), out: w.tx.clone(), after }));
+            let listener = Box::into_raw(Box::new(Listener { keys: [string("path"), string("fileID")], folders: w.roots.iter().map(|r| r.mac.clone()).chain([w.markers.clone()]).collect(), out: w.tx.clone(), after }));
             let context = Context { version: 0, info: listener.cast(), retain: std::ptr::null(), release: Some(release), describe: std::ptr::null() };
             // From here on the stream owns the listener. No latency: macOS gathers changes for 10 ms as it is.
-            let stream = FSEventStreamCreate(std::ptr::null_mut(), on_changes, &context, paths, after, 0.0, FILE_EVENTS | NO_DEFER | WATCH_ROOT);
+            let stream = FSEventStreamCreate(std::ptr::null_mut(), on_changes, &context, paths, after, 0.0, FILE_EVENTS | NO_DEFER | WATCH_ROOT | CF_TYPES | EXTENDED_DATA);
             CFRelease(paths);
             if stream.is_null() {
-                drop(Box::from_raw(listener));
+                release(listener.cast());
                 eprintln!("couldn't watch the Mac folders of containers for changes");
                 return None;
             }
@@ -858,9 +990,10 @@ mod tests {
             }
         }
 
-        /// The same without the lines about the lease, and without what raises no event.
+        /// The same without the lines about the lease, without what raises no event, and without how the files look.
         fn changes(&mut self) -> Vec<String> {
-            self.batches().concat().into_iter().filter(|l| !l.ends_with(SHARE) && !l.starts_with('X')).map(|l| l.replace(SHARE, "")).collect()
+            let short = |l: String| format!("{}\t{}", &l[..1], l.split_once('\t').unwrap().1.replace(SHARE, ""));
+            self.batches().concat().into_iter().filter(|l| !l.ends_with(SHARE) && !l.starts_with('X')).map(short).collect()
         }
 
         fn lease(&mut self) -> String {
@@ -882,7 +1015,7 @@ mod tests {
         std::fs::write(f.0.join("new.txt"), "1").unwrap();
         let got = g.batches();
         assert!(got.iter().all(|b| b[0] == line('B')), "{got:?}");
-        assert!(got.concat().contains(&format!("C\t{SHARE}{path}/new.txt")), "{got:?}");
+        assert!(got.concat().iter().any(|l| l.starts_with("C=81a4,1,") && l.ends_with(&format!("\t{SHARE}{path}/new.txt"))), "{got:?}");
         std::fs::write(f.0.join("new.txt"), "22").unwrap();
         assert_eq!(g.changes(), [format!("M\t{path}/new.txt")]);
         // How editors save.
@@ -903,6 +1036,86 @@ mod tests {
         assert_eq!(g.lease(), "L");
         g.watches.update(Vec::new());
         assert_eq!(g.lease(), "E");
+    }
+
+    #[test]
+    fn the_guest_can_tell_its_own_changes_from_others() {
+        let f = Folder::new("same");
+        std::fs::write(f.0.join("a"), "1").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut g = Guest::new("same");
+        g.watches.update(vec![f.path()]);
+        g.batches();
+        let mut look = |name: &str| g.batches().concat().iter().rev().find(|l| l.ends_with(name)).map(|l| l.split('\t').next().unwrap()[1..].to_string()).unwrap();
+        let now = |name: &str, same| {
+            let m = std::fs::symlink_metadata(f.0.join(name)).unwrap();
+            let nanos = |s: i64, n: i64| s * 1_000_000_000 + n;
+            format!("{same}{:x},{:x},{:x},{:x},-", m.mode(), m.size(), nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()))
+        };
+        std::fs::write(f.0.join("a"), "22").unwrap();
+        assert_eq!(look("/a"), now("a", '='), "written: the name stands for the same file");
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        assert_eq!(look("/dir"), now("dir", '='));
+        std::fs::write(f.0.join("t"), "333").unwrap();
+        std::fs::rename(f.0.join("t"), f.0.join("a")).unwrap();
+        assert_eq!(look("/a"), now("a", '~'), "another file took the name");
+        std::fs::remove_file(f.0.join("a")).unwrap();
+        std::fs::write(f.0.join("a"), "4444").unwrap();
+        assert_eq!(look("/a"), now("a", '~'), "deleted and made again");
+        std::fs::remove_file(f.0.join("a")).unwrap();
+        assert_eq!(look("/a"), "", "nothing to tell of a file that's gone");
+    }
+
+    #[test]
+    fn a_move_is_told_as_one() {
+        let (f, out) = (Folder::new("move"), Folder::new("move-out"));
+        std::fs::create_dir_all(f.0.join("dir/in")).unwrap();
+        std::fs::create_dir(f.0.join("other")).unwrap();
+        for name in ["a", "b", "dir/x", "dir/in/y"] {
+            std::fs::write(f.0.join(name), name).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut g = Guest::new("move");
+        g.watches.update(vec![f.path()]);
+        g.batches();
+        let mv = |a: &str, b: &str| std::fs::rename(f.0.join(a), f.0.join(b)).unwrap();
+        // Without how the files look, and without what is only forgotten.
+        let mut told = || {
+            let lines = g.batches().concat();
+            let lost = lines.contains(&line('E'));
+            let short = |l: &String| format!("{} {}", &l[..1], l.split_once('\t').unwrap().1.replace(SHARE, "").replace(&f.path(), ""));
+            let without_length = |l: String| l.split_once(':').map(|(a, b)| format!("{} {b}", &a[..1])).unwrap_or(l);
+            let kept: Vec<String> = lines.iter().filter(|l| !l.ends_with(SHARE) && !l.starts_with('X')).map(short).map(without_length).collect();
+            (kept.join(", "), lost)
+        };
+        mv("a", "a2");
+        assert_eq!(told(), ("R /a/a2".into(), false));
+        mv("a2", "other/a3");
+        assert_eq!(told(), ("R /a2/other/a3".into(), false));
+        mv("dir", "dir2");
+        assert_eq!(told(), ("R /dir/dir2".into(), false), "what's cached of a folder that moved is still good");
+        std::fs::write(f.0.join("dir2/in/y"), "changed").unwrap();
+        assert_eq!(told(), ("M /dir2/in/y".into(), false));
+        // At once, so in the same reports. The folder inside is taken for another one then, which is safe.
+        std::fs::write(f.0.join("dir2/in/y"), "before").unwrap();
+        mv("dir2/in", "dir2/in2");
+        mv("dir2", "dir3");
+        std::fs::write(f.0.join("dir3/x"), "after").unwrap();
+        let (got, lost) = told();
+        assert!(got.contains("R /dir2/dir3") && got.contains("M /dir3/x") && !got.contains("D /dir3,") && !got.contains("D /dir3/x"), "{got}");
+        assert!(got.contains("R /dir3/in/dir3/in2") || (got.contains("C /dir3/in2") && lost), "{got}");
+        // How editors save: the new file was never there for anyone to see.
+        std::fs::write(f.0.join("b.tmp"), "new").unwrap();
+        mv("b.tmp", "b");
+        let (got, _) = told();
+        assert!(got.contains("M /b") && !got.contains("R /b.tmp"), "{got}");
+        // With a file that has been there for a while, it's a move, and the file it replaced has changed as well.
+        mv("other/a3", "b");
+        assert_eq!(told(), ("R /other/a3/b, M /b".into(), false));
+        std::fs::rename(f.0.join("b"), out.0.join("b")).unwrap();
+        assert_eq!(told(), ("D /b".into(), false), "moved out of sight");
+        std::fs::rename(out.0.join("b"), f.0.join("b")).unwrap();
+        assert_eq!(told().0, "C /b, M /b");
     }
 
     #[test]
@@ -1054,11 +1267,18 @@ mod tests {
         for i in 0..3000 {
             std::fs::write(f.0.join(format!("f{i}")), "x").unwrap();
         }
-        let got = g.batches().concat();
-        let heard: HashSet<&str> = got.iter().filter_map(|l| l.rsplit_once("/f").map(|(_, n)| n)).collect();
+        let mut got = g.batches().concat();
+        let heard = |got: &[String]| got.iter().filter_map(|l| l.rsplit_once("/f").map(|(_, n)| n.to_string())).collect::<HashSet<String>>().len();
+        // On a busy Mac they come with pauses in between.
+        for _ in 0..10 {
+            if heard(&got) == 3000 {
+                break;
+            }
+            got.extend(g.batches().concat());
+        }
         // While it works through them, the guest trusts nothing.
         assert!(got.contains(&line('S')) && got.iter().rposition(|l| *l == line('L')) > got.iter().rposition(|l| *l == line('S')), "{:?}", &got[..3]);
         // Either macOS reported each one, or it said that it lost some and the guest starts over.
-        assert!(heard.len() == 3000 || got.ends_with(&[line('L')]), "{}", heard.len());
+        assert!(heard(&got) == 3000 || got.ends_with(&[line('L')]), "{}", heard(&got));
     }
 }
