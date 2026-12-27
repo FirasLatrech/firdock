@@ -1,18 +1,22 @@
 // Guest agent: PID 1 of the VM. Supervises dockerd and serves the host over vsock.
+mod address;
 mod api;
 mod door;
 mod edge;
 mod files;
 mod late;
+mod localhost;
 mod machines;
+mod netlink;
 mod ports;
+mod queue;
 mod state;
 #[path = "../../../common/dns.rs"]
 mod dns;
 #[path = "../../../common/relay.rs"]
 mod relay;
 
-use std::net::{IpAddr, Ipv4Addr, UdpSocket as StdUdp};
+use std::net::{Ipv4Addr, UdpSocket as StdUdp};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::process::Stdio;
@@ -52,7 +56,7 @@ const MAX_DNS_IN_FLIGHT: usize = 256;
 // Docker's own socket. Containers that use Docker mount the other one, which is served here.
 pub const DOCKER_SOCK: &str = "/run/firdock/docker.sock";
 const PUBLIC_SOCK: &str = "/run/docker.sock";
-// Assigned to lo by firdock-init and set as the containers' DNS server in daemon.json.
+// Assigned to firdock0 by firdock-init and set as the containers' DNS server in daemon.json.
 const DNS_ADDR: &str = "198.19.249.1:53";
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -147,10 +151,18 @@ fn dockerd_args() -> Vec<String> {
         late::stop();
     }
     let config = format!("{RUN_DIR}/daemon.json");
-    if let Err(e) = std::fs::write(&config, s.text).and_then(|_| late::like_dockers(PUBLIC_SOCK, s.group.as_deref())) {
+    if let Err(e) = std::fs::write(&config, &s.text).and_then(|_| late::like_dockers(PUBLIC_SOCK, s.group.as_deref())) {
         eprintln!("agent: Docker's settings: {e}");
     }
     let mut args = vec!["--config-file".to_string(), config];
+    // Someone's own settings needn't say how containers find the Mac. By name, our DNS server knows, and with
+    // `--add-host name:host-gateway` Docker would lead them to the VM.
+    if !s.text.contains("\"dns\"") {
+        args.extend(["--dns", DNS_ADDR.split(':').next().unwrap_or_default()].map(String::from));
+    }
+    if !s.text.contains("\"host-gateway-ip") {
+        args.extend(["--host-gateway-ip".to_string(), localhost::ADDRESS.to_string()]);
+    }
     // Someone who names their own containerd gets it. Naming ours as well would stop dockerd starting.
     if !s.containerd {
         args.extend(["--containerd", CONTAINERD_SOCK].map(String::from));
@@ -250,20 +262,6 @@ async fn shutdown() {
         libc::sync();
         libc::reboot(libc::RB_POWER_OFF);
     }
-}
-
-pub fn vm_ip() -> Option<Ipv4Addr> {
-    let s = StdUdp::bind("0.0.0.0:0").ok()?;
-    s.connect("1.1.1.1:53").ok()?;
-    match s.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-        _ => None,
-    }
-}
-
-fn gateway(ip: Ipv4Addr) -> [u8; 4] {
-    let o = ip.octets();
-    [o[0], o[1], o[2], 1]
 }
 
 pub async fn read_line<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
@@ -417,6 +415,7 @@ async fn control(mut s: VsockStream) {
     while let Some(line) = read_line(&mut s).await {
         match line.as_str() {
             "watch" => return state::push(s).await,
+            "localhost" => return localhost::link(s).await,
             "mac" => {
                 // On its own thread, because the kernel may have to wait for the Mac.
                 let Ok(link) = unsafe { BorrowedFd::borrow_raw(s.as_raw_fd()) }.try_clone_to_owned() else { return };
@@ -432,7 +431,7 @@ async fn control(mut s: VsockStream) {
         let mut parts = line.split(' ');
         let reply = match parts.next().unwrap_or("") {
             "machines" => u8::from(machines::any_running()).to_string(),
-            "ip" => vm_ip().map(|i| i.to_string()).unwrap_or_default(),
+            "ip" => address::current().map(|i| i.to_string()).unwrap_or_default(),
             "ca" => edge::ca_pem().replace('\n', "\\n"),
             "time" => {
                 if let (Some(secs), Some(nanos)) = (parts.next().and_then(|t| t.parse().ok()), parts.next().and_then(|t| t.parse().ok())) {
@@ -485,6 +484,7 @@ async fn dial(mut s: VsockStream) {
                 let _ = relay_udp(s, up).await;
             }
         }
+        ["localhost", id] => localhost::connected(id, s),
         ["mtcp", name, port] => {
             let Ok(port) = port.parse() else { return };
             let Ok(fd) = machines::connect_inside(name, port, false).await else { return };
@@ -537,11 +537,11 @@ fn upstream_dns() -> Option<String> {
     })
 }
 
-fn local_answer(name: &str, ip: Ipv4Addr) -> Option<[u8; 4]> {
+fn local_answer(name: &str, vm: Ipv4Addr) -> Option<Ipv4Addr> {
     match name {
         "host.docker.internal" | "gateway.docker.internal" | "docker.for.mac.localhost"
-        | "docker.for.mac.host.internal" | "host.firdock.internal" => Some(gateway(ip)),
-        n if dns::is_local(n) => Some(ip.octets()),
+        | "docker.for.mac.host.internal" | "host.firdock.internal" => Some(localhost::ADDRESS),
+        n if dns::is_local(n) => Some(vm),
         _ => None,
     }
 }
@@ -579,9 +579,9 @@ async fn resolve_udp(query: &[u8]) -> Vec<u8> {
 
 async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
     let (name, end, qtype) = dns::question(query)?;
-    let ip = vm_ip()?;
-    Some(match local_answer(&name, ip) {
-        Some(a) => dns::answer(query, end, qtype, a),
+    let vm = address::current()?;
+    Some(match local_answer(&name, vm) {
+        Some(a) => dns::answer(query, end, qtype, a.octets()),
         None => resolve_udp(query).await,
     })
 }
@@ -593,7 +593,7 @@ async fn serve_dns_tcp(mut c: TcpStream) {
     if c.read_exact(&mut q).await.is_err() {
         return;
     }
-    if dns::question(&q).is_some_and(|(name, _, _)| vm_ip().is_some_and(|ip| local_answer(&name, ip).is_some())) {
+    if dns::question(&q).is_some_and(|(name, _, _)| address::current().is_some_and(|vm| local_answer(&name, vm).is_some())) {
         if let Some(r) = resolve(&q).await {
             let _ = c.write_u16(r.len() as u16).await;
             let _ = c.write_all(&r).await;
@@ -670,6 +670,16 @@ where
 async fn agent() {
     let _ = std::fs::DirBuilder::new().mode(0o700).create(RUN_DIR);
     tokio::spawn(run_engine());
+    tokio::spawn(async {
+        if let Err(e) = localhost::run().await {
+            eprintln!("agent: containers can't reach the Mac's localhost: {e}");
+        }
+    });
+    tokio::spawn(async {
+        if let Err(e) = address::follow().await {
+            eprintln!("agent: a new address of the VM will go unnoticed: {e}");
+        }
+    });
     tokio::spawn(async {
         if let Err(e) = serve_public_sock().await {
             eprintln!("agent: containers can't use Docker: {e}");

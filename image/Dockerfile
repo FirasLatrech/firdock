@@ -13,7 +13,7 @@ RUN tar -xzf /crun-1.32.tar.gz && cd /crun-1.32 && cat /crun-*.patch | patch -p1
 
 FROM alpine:3.23 AS rootfs
 # runc stays for containers that were made with it, and for machines.
-RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreutils tar iptables ip6tables e2fsprogs \
+RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreutils tar iptables ip6tables nftables e2fsprogs \
       git iproute2 util-linux ca-certificates kmod pigz xz \
     && mkdir -p /mnt/mac /mnt/firdock /mnt/rosetta /opt/firdock/bin /data /Users /Volumes /private /var/lib/docker /var/lib/containerd /etc/docker \
     && ln -s /private/var/folders /var/folders \

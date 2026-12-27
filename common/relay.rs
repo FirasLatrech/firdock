@@ -8,13 +8,17 @@
 use std::future::{ready, Future, Ready};
 use std::io::{Error, ErrorKind, Result};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
+use tokio::time::{Duration, Instant};
 
 // Most connections are small and many can be open, so a buffer starts small and grows only while the
 // data keeps filling it.
 const MIN_BUF: usize = 8 * 1024;
 const MAX_BUF: usize = 256 * 1024;
 const WINDOW: usize = 1024 * 1024;
+// UDP says nothing when it's over.
+const UDP_QUIET: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 // A frame is its kind, a length and, for DATA, that many bytes.
 const HEAD: usize = 5;
@@ -165,10 +169,73 @@ where
     }
 }
 
+/// A tunnel for a TCP connection. If it breaks, the program at this end hears about that. Otherwise it would
+/// take what has arrived so far for everything there was.
+pub async fn tunnel_tcp<L: AsyncRead + AsyncWrite>(mut c: TcpStream, link: L) {
+    let _ = c.set_nodelay(true);
+    if tunnel(&mut c, link, at_once, as_is).await.is_err() {
+        let _ = c.set_zero_linger();
+    }
+}
+
+// The next datagram, behind its length. The room for a large one is only taken here, not kept by every flow.
+fn datagram(socket: &UdpSocket) -> Result<Option<Vec<u8>>> {
+    let mut buf = [0u8; 2 + u16::MAX as usize];
+    match socket.try_recv(&mut buf[2..]) {
+        Ok(n) => {
+            buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+            Ok(Some(buf[..2 + n].to_vec()))
+        }
+        // Whoever listened there may come back.
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Joins a connected UDP socket and a link to another one, until both have been quiet for a while.
+pub async fn datagrams<L: AsyncRead + AsyncWrite>(socket: UdpSocket, link: L) {
+    let (mut lr, mut lw) = split(link);
+    let last = std::sync::Mutex::new(Instant::now());
+    let seen = || *last.lock().unwrap() = Instant::now();
+    let there = async {
+        while let Ok(n) = lr.read_u16().await {
+            let mut data = vec![0; n as usize];
+            if lr.read_exact(&mut data).await.is_err() {
+                return;
+            }
+            seen();
+            // It can get lost, like any datagram.
+            let _ = socket.send(&data).await;
+        }
+    };
+    let back = async {
+        while socket.readable().await.is_ok() {
+            match datagram(&socket) {
+                Ok(Some(data)) if lw.write_all(&data).await.is_ok() => seen(),
+                Ok(None) => {}
+                _ => return,
+            }
+        }
+    };
+    let quiet = async {
+        loop {
+            let left = UDP_QUIET.saturating_sub(last.lock().unwrap().elapsed());
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left).await;
+        }
+    };
+    tokio::select! {
+        _ = there => {}
+        _ = back => {}
+        _ = quiet => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::{duplex, DuplexStream};
     use tokio::time::timeout;
 
@@ -254,6 +321,39 @@ mod tests {
         let mut got = Vec::new();
         timeout(SOON, b.read_to_end(&mut got)).await.unwrap().unwrap();
         assert!(got == expect);
+    }
+
+    async fn udp() -> (UdpSocket, UdpSocket) {
+        let (a, b) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn datagrams_stay_whole_and_apart() {
+        let ((a, a2), (b, b2), (l, l2)) = (udp().await, udp().await, duplex(100));
+        tokio::spawn(datagrams(a2, l));
+        let end = tokio::spawn(datagrams(b2, l2));
+        let mut buf = vec![0; 70000];
+        // The largest that macOS sends by default is 9216 bytes.
+        for n in [1, 0, 1500, 9000, 3] {
+            let sent = bytes(n);
+            a.send(&sent).await.unwrap();
+            let got = timeout(SOON, b.recv(&mut buf)).await.unwrap().unwrap();
+            assert!(buf[..got] == sent, "{n} bytes became {got}");
+            b.send(&sent).await.unwrap();
+            assert_eq!(timeout(SOON, a.recv(&mut buf)).await.unwrap().unwrap(), n);
+        }
+        assert!(!end.is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_quiet_flow_ends() {
+        let ((_a, a2), (l, _wire)) = (udp().await, duplex(100));
+        let begin = Instant::now();
+        timeout(SOON, datagrams(a2, l)).await.unwrap();
+        assert!(begin.elapsed() >= UDP_QUIET);
     }
 
     #[tokio::test]

@@ -26,7 +26,6 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null && echo 4096 > /sys/kerne
 # Every driver used from here on is part of the kernel (image/kernel/firdock.config). Nothing scans for
 # hardware, so what is a module gets loaded only when something asks for it by name.
 ip link set lo up
-ip addr add 198.19.249.1/32 dev lo
 ip link set eth0 up
 # Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
 udhcpc -i eth0 -b -S -s /usr/share/udhcpc/firdock.script &
@@ -58,7 +57,12 @@ ulimit -n 1048576
 
 # Bridge for Linux machines. They get fixed addresses from dnsmasq once the data disk is up.
 ip link add firdock0 type bridge
+# Leads containers and machines to the Mac (crates/agent/src/localhost.rs).
+ip addr add 198.19.249.2/32 dev firdock0
 ip addr add 198.19.250.1/24 dev firdock0
+# The containers' DNS server. On lo it would count as an address of this machine, and `docker swarm init` couldn't
+# tell which one to use.
+ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
 # The container DNS isn't for other VMs on the Mac's virtual network.
 iptables-restore <<RULES
@@ -66,9 +70,9 @@ iptables-restore <<RULES
 -A POSTROUTING -s 198.19.250.0/24 ! -o firdock0 -j MASQUERADE
 COMMIT
 *filter
-:FORWARD DROP
--A FORWARD -i firdock0 -j ACCEPT
--A FORWARD -o firdock0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+# For other VMs this one is no way to anywhere: from there only answers, and what's meant for a published port, go
+# on. All else is allowed here, because Docker can keep its own rules in nftables, and then a packet has to pass both.
+-A FORWARD -i eth0 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP
 -A INPUT -i eth0 -d 198.19.249.1 -j DROP
 COMMIT
 RULES
