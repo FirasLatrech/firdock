@@ -27,8 +27,10 @@ mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null && echo 4096 > /sys/kerne
 # hardware, so what is a module gets loaded only when something asks for it by name.
 ip link set lo up
 ip link set eth0 up
+# Nothing else would start these two again if they ended.
+keep() { while :; do "$@"; sleep 2; done; }
 # Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
-udhcpc -i eth0 -b -S -s /usr/share/udhcpc/firdock.script &
+keep udhcpc -f -i eth0 -S -s /usr/share/udhcpc/firdock.script &
 # Compressed swap: cold memory shrinks inside the VM instead of making the VM grow, which macOS
 # never takes back. 2 GiB of swap space costs about 8 MB of tables and holds up to 768 MB compressed.
 {
@@ -88,20 +90,26 @@ RULES
 modprobe -a ip_tables ip6_tables &
 
 # Data disk: formatted on first boot, checked on every boot.
-# Data disk. Only the host may ask for a format, and only for a disk it has just created:
-# a read error here must never wipe someone's data.
+# Only the host may ask for a format, and only for a disk it has just created. It goes on asking for as long as
+# this VM lives, also after Linux has crashed and started over with data on that disk. So it must be blank too:
+# neither a disk in use nor a read error may ever wipe someone's data.
 halt_boot() {
-    echo "firdock-init: $1. Your data has not been changed." >&2
+    echo "firdock-init: $1" >&2
     sync
     poweroff -f
 }
-if grep -qw firdock.format /proc/cmdline; then
-    mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "formatting the data disk failed"
+if grep -qw firdock.format /proc/cmdline && cmp -s -n 1048576 /dev/vdb /dev/zero; then
+    mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "Docker's disk couldn't be formatted"
+elif grep -qw firdock.repair /proc/cmdline; then
+    # The first go may only get at the journal.
+    for go in 1 2 3; do e2fsck -fy /dev/vdb && break; done
+    [ $? -lt 4 ] || halt_boot "Docker's disk couldn't be repaired. The copy from before is as it was"
 else
     e2fsck -p /dev/vdb
-    [ $? -lt 4 ] || halt_boot "the data disk has errors that need manual repair"
+    [ $? -lt 4 ] || halt_boot "Docker's disk is damaged. Nothing on it has been changed. To repair it: firdock repair"
 fi
-mount -o noatime,discard,errors=remount-ro /dev/vdb /data || halt_boot "the data disk could not be mounted"
+# Without `discard`: the agent gives deleted space back to the Mac (crates/agent/src/space.rs).
+mount -o noatime,errors=remount-ro /dev/vdb /data || halt_boot "Docker's disk can't be opened. Nothing on it has been changed. To repair it: firdock repair"
 mkdir -p /data/docker /data/containerd /data/firdock/tmp /data/machines/.dhcp
 mount --bind /data/docker /var/lib/docker
 mount --bind /data/containerd /var/lib/containerd
@@ -120,7 +128,7 @@ done
 mount --bind /mnt/mac/private/tmp /tmp
 
 # In the background: it can wait a second for the bridge to settle, and only machines need it.
-dnsmasq --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
+keep dnsmasq --keep-in-foreground --interface=firdock0 --bind-interfaces --port=0 --dhcp-authoritative \
     --dhcp-range=198.19.250.0,static,255.255.255.0,1h --dhcp-hostsdir=/data/machines/.dhcp \
     --dhcp-option=3,198.19.250.1 --dhcp-option=6,198.19.249.1 --dhcp-leasefile=/run/dnsmasq.leases &
 

@@ -132,6 +132,16 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
+/// The containers that run, as far as Docker has said.
+pub fn running() -> Vec<String> {
+    DOCKER.lock().unwrap().containers.keys().cloned().collect()
+}
+
+/// Whether a container's first process is still there.
+pub fn is_alive(id: &str) -> bool {
+    init_pid(id).is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+}
+
 /// A container's first process.
 pub fn init_pid(id: &str) -> Option<String> {
     Some(std::fs::read_to_string(format!("{TASKS}/{id}/init.pid")).ok()?.trim().to_string())
@@ -205,7 +215,7 @@ async fn apply(c: &Change) -> bool {
 }
 
 async fn subscribe() -> Option<BufReader<UnixStream>> {
-    let mut s = crate::connect_docker().await?;
+    let mut s = crate::connect_docker(crate::down::Client::new(false)).await.ok()?;
     s.write_all(format!("GET /events?filters={} HTTP/1.0\r\nHost: docker\r\n\r\n", query(EVENTS)).as_bytes()).await.ok()?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
@@ -294,6 +304,7 @@ fn snapshot() -> String {
     let mac: BTreeSet<&str> = d.mac.values().flatten().map(String::as_str).chain(machines::any_running().then_some("/")).collect();
     json!({
         "docker": docker_wanted(),
+        "down": crate::down::why(),
         "ip": crate::ports::address().map(|ip| ip.to_string()),
         "refused": crate::settings::refused(),
         "containers": containers,
@@ -302,6 +313,7 @@ fn snapshot() -> String {
         "images": d.images,
         "volumes": d.volumes,
         "networks": d.networks,
+        "cuts": crate::space::CUTS.load(std::sync::atomic::Ordering::Relaxed),
         "direct": d.direct,
         "machines": machines::list(),
         "ports": machines::ports(),

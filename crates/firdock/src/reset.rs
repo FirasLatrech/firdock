@@ -57,7 +57,10 @@ pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
             return Err("nothing was deleted".into());
         }
     }
-    let running = stop(p);
+    let running = is_alive(p);
+    if running {
+        stop(p)?;
+    }
     empty(p)?;
     println!("{} is empty.", channel::name());
     if running { start(p) } else { Ok(()) }
