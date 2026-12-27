@@ -11,6 +11,8 @@ T="$PWD/target/e2e-m"; rm -rf "$T"; mkdir -p "$T"
 ok() { "$@"; echo "exit=$?"; }
 CA="$T/ca.pem"; $D ca > "$CA"
 DISTROS="${DISTROS:-ubuntu debian alpine fedora arch}"
+# ssh starts its ProxyCommand in the user's shell, and some people's startup files take seconds.
+export SHELL=/bin/sh
 # ssh is set up in a throwaway home (FIRDOCK_ROOT, see crates/firdock/src/setup/mac.rs), never in the real one.
 R="$T/root"; mkdir -p "$R/home"; FIRDOCK_ROOT="$R" FIRDOCK_HOME="$($D version | awk '$1 == "data" {print $2}')" "$D" setup ssh > "$T/setup-ssh"
 HOST="$(sed -n 's/.*ssh ubuntu@//p' "$T/setup-ssh")"; SSH="ssh -F $R/home/.ssh/config"; head -c 3000000 /dev/urandom > "$T/random"
@@ -50,6 +52,7 @@ echo "== ssh"
 check "the line in ~/.ssh/config" "Include" sed -n 2p "$R/home/.ssh/config"
 check "editors find each machine by name" "Host $first.$HOST" cat "$(sed -n 's/^Include "*\([^"]*\)"*/\1/p' "$R/home/.ssh/config")"
 check "a missing machine is named" "no machine 'nope'" $SSH root@nope@$HOST true
+check "a mistyped one too" "no machine 'nope'" $SSH nope@$HOST true
 check "a missing user is named" "no user 'nope'" $SSH nope@$first@$HOST true
 check "stdin, stdout and stderr" "out=in err=e" sh -c "o=\$(echo in | $SSH $first@$HOST 'cat; echo e >&2' 2>'$T/err'); echo out=\$o err=\$(cat '$T/err')"
 check "30 at once" "30" sh -c "for i in \$(seq 30); do $SSH $first@$HOST echo here </dev/null & done | grep -c here"
@@ -57,9 +60,10 @@ check "terminal, resized, interrupted" "size=50 120 left=130 exit=4" python3 scr
 # The Mac's web server is brought into the machine, and from there back to another port of the Mac.
 (cd "$T" && exec python3 -m http.server 18121 >/dev/null 2>&1) & web=$!
 $SSH -N -R 18121:127.0.0.1:18121 -L 18122:127.0.0.1:18121 -D 18123 $first@$HOST & tunnel=$!
-sleep 4
+for i in $(seq 50); do curl -s -m 1 -o /dev/null http://127.0.0.1:18122/ && break; sleep 0.1; done
 check "ports forwarded both ways" "BEGIN CERTIFICATE" curl -s -m 5 http://127.0.0.1:18122/ca.pem
 check "and as a proxy" "BEGIN CERTIFICATE" curl -s -m 5 --socks5-hostname 127.0.0.1:18123 http://127.0.0.1:18121/ca.pem
+sleep 3 # The VM looks for new ports every 2 seconds.
 check "a port from ssh -R doesn't go back to the Mac" "0" sh -c "grep -c 'm.*tcp $first 18121' '$(dirname "$(dirname "$(sed -n 's/^Include "*\([^"]*\)"*/\1/p' "$R/home/.ssh/config")")")/log/daemon.log'"
 kill $tunnel $web; wait $tunnel $web 2>/dev/null
 ssh-keygen -q -t ed25519 -N '' -C e2e-forwarded -f "$T/key"; eval "$(ssh-agent -a "$T/agent")" >/dev/null; ssh-add -q "$T/key" 2>/dev/null
