@@ -21,6 +21,10 @@ Nothing here remembers an answer to give it again later: what Docker says about 
 | 10 | The containers of an image share the layer with their mount points |
 | 11 | A network has one firewall rule against direct access, instead of one per container |
 | 12 | A removed container's files go within a second, with everything else that's deleted by then |
+| 13 | Rules of older Docker versions, which can't be in this VM, aren't looked for |
+| 14 | The firewall's chains are set up by one process at the start, not by a hundred |
+| 15 | The kernel is asked whether the other firewall backend left something, instead of running `nft` twice |
+| 16 | What ended while containerd was away is found, so nothing waits for it for ever |
 
 | containerd | What for |
 | --- | --- |
