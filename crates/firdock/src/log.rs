@@ -2,7 +2,7 @@
 // restarts, so it tells when each line was written. Neither grows without end.
 use std::fmt::Arguments;
 use std::fs::{File, OpenOptions};
-use std::io::Result;
+use std::io::{Result, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,10 +20,12 @@ pub fn of_daemon() {
 
 /// Every `eprintln!` of this program ends up here (main.rs).
 pub fn line(text: Arguments) {
-    match DAEMON.load(Ordering::Relaxed) {
-        true => std::eprintln!("{} {text}", now("%Y-%m-%d %H:%M:%S")),
-        false => std::eprintln!("{text}"),
-    }
+    // Not std's eprintln, which ends the program when the log can't be written, on a full disk for example.
+    let mut out = std::io::stderr();
+    let _ = match DAEMON.load(Ordering::Relaxed) {
+        true => writeln!(out, "{} {text}", now("%Y-%m-%d %H:%M:%S")),
+        false => writeln!(out, "{text}"),
+    };
 }
 
 /// The time here and now, as `strftime` words it.

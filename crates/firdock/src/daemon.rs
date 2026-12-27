@@ -940,7 +940,6 @@ pub async fn run(p: Paths) -> Result<(), String> {
     std::fs::write(format!("{}/run/daemon.pid", p.home), std::process::id().to_string()).map_err(|e| home::unusable(&p, &e))?;
     home::check_image(&p)?;
     let mut settings = Settings::load(&p.home);
-    let format_data = disk::prepare(&p.data, settings.chosen("disk_gib"), settings.number("disk_gib"))?;
 
     let (control, docker) = listeners(&p).map_err(|e| home::unusable(&p, &e))?;
     let asleep = std::env::var_os(ASLEEP).is_some();
@@ -975,6 +974,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         settings = Settings::load(&p.home);
     }
 
+    let format_data = disk::prepare(&p.data, settings.chosen("disk_gib"), settings.number("disk_gib"))?;
     let mut lender = lend::start();
     let mut cfg = Config {
         kernel: p.kernel.clone(),

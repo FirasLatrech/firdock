@@ -54,8 +54,13 @@ impl Port {
             return false;
         }
         let at = place(self.bind, self.port).0;
-        let r = if self.proto == "tcp" { std::net::TcpListener::bind(at).map(drop) } else { std::net::UdpSocket::bind(at).map(drop) };
-        r.is_err_and(|e| e.kind() == ErrorKind::AddrInUse)
+        let is_taken = |at: SocketAddr| {
+            let r = if self.proto == "tcp" { std::net::TcpListener::bind(at).map(drop) } else { std::net::UdpSocket::bind(at).map(drop) };
+            r.is_err_and(|e| e.kind() == ErrorKind::AddrInUse)
+        };
+        // macOS lets one program have a port on all addresses and another on localhost, and localhost leads there.
+        let local = if at.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
+        is_taken(at) || (at.ip().is_unspecified() && is_taken(SocketAddr::new(local, self.port)))
     }
 }
 
@@ -263,6 +268,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let p = port("tcp", "127.0.0.1", l.local_addr().unwrap().port(), 80);
         assert!(p.is_taken() && !Port { proto: "udp".into(), ..p.clone() }.is_taken());
+        assert!(port("tcp", "0.0.0.0", p.port, 80).is_taken(), "localhost would lead to the other program");
         drop(l);
         assert!(!p.is_taken());
         assert_eq!(owner("p812\ncpostgres\nf7\nf8\n", "1").as_deref(), Some("postgres (process 812)"));
