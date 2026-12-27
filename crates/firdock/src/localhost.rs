@@ -19,12 +19,14 @@ struct List {
     start: usize,
     /// Where the listed socket has what it only has when someone can connect to it.
     ready: (usize, &'static [u8]),
+    /// The last one read, and when that began, while others may want it too.
+    last: tokio::sync::Mutex<Option<(Instant, Arc<Vec<u8>>)>>,
 }
 
 // The state of a connection, "listening" (struct xtcpcb64 in netinet/tcp_var.h).
-const TCP: List = List { name: c"net.inet.tcp.pcblist64", start: 4, ready: (292, &1i32.to_ne_bytes()) };
+static TCP: List = List { name: c"net.inet.tcp.pcblist64", start: 4, ready: (292, &1i32.to_ne_bytes()), last: tokio::sync::Mutex::const_new(None) };
 // The port at the other end. A socket that has one only takes what comes from there.
-const UDP: List = List { name: c"net.inet.udp.pcblist64", start: 0, ready: (16, &[0, 0]) };
+static UDP: List = List { name: c"net.inet.udp.pcblist64", start: 0, ready: (16, &[0, 0]), last: tokio::sync::Mutex::const_new(None) };
 // In struct xinpcb64.
 const PORT: usize = 18;
 const FAMILIES: usize = 92;
@@ -59,6 +61,26 @@ fn sockets(kind: &List) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+// Questions can come by the hundred, and macOS lets nobody connect while it writes the list. So one is read at a
+// time, and it's good for everyone who asked before that began.
+async fn who_now(kind: &List, mac: Ipv4Addr, port: u16) -> Who {
+    let asked = Instant::now();
+    let mut last = kind.last.lock().await;
+    if last.as_ref().is_none_or(|l| l.0 < asked) {
+        let began = Instant::now();
+        *last = sockets(kind).map(|all| (began, Arc::new(all)));
+    }
+    let list = last.as_ref().map(|l| l.1.clone());
+    drop(last);
+    // The way it was before anyone asked.
+    let found = list.map_or(Who::Everyone, |all| who(kind, &all, mac, port));
+    // Nobody is waiting for it.
+    if let Ok(mut last) = kind.last.try_lock() {
+        *last = None;
+    }
+    found
 }
 
 // Each description begins with its length, and so does what comes before the first and after the last.
@@ -145,12 +167,10 @@ async fn answer(vm: Arc<Vm>, line: Arc<tokio::sync::Mutex<OwnedWriteHalf>>, ques
             return;
         }
     }
-    let list = if kind == "tcp" { &TCP } else { &UDP };
-    let who = match sockets(list) {
-        _ if kind == "tcp" && OURS.lock().unwrap().contains(&to.port()) => Who::Itself(Ipv4Addr::LOCALHOST.into()),
-        Some(all) => who(list, &all, *to.ip(), to.port()),
-        // The way it was before anyone asked.
-        None => Who::Everyone,
+    let ours = kind == "tcp" && OURS.lock().unwrap().contains(&to.port());
+    let who = match ours {
+        true => Who::Itself(Ipv4Addr::LOCALHOST.into()),
+        false => who_now(if kind == "tcp" { &TCP } else { &UDP }, *to.ip(), to.port()).await,
     };
     if let (Who::Itself(at), "tcp") = (&who, kind) {
         FOUND.lock().unwrap().insert(to.port(), (*at, Instant::now()));
@@ -221,6 +241,32 @@ mod tests {
         }
         for port in [a, b, c, d] {
             assert_eq!(now(&TCP, port), Who::Nobody);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_port_that_has_just_opened_is_open_however_many_ask() {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let others: Vec<_> = (0..8)
+            .map(|_| {
+                let done = done.clone();
+                tokio::spawn(async move {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        who_now(&TCP, MAC, 1).await;
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..300 {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            assert_eq!(who_now(&TCP, MAC, port).await, Who::Itself(Ipv4Addr::LOCALHOST.into()));
+            drop(l);
+            assert_eq!(who_now(&TCP, MAC, port).await, Who::Nobody);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for o in others {
+            o.await.unwrap();
         }
     }
 
