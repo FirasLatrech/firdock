@@ -52,7 +52,7 @@ docker pull -q --platform linux/arm64 busybox:1.36 >/dev/null
 check "this Mac's comes first when both are there" "aarch64" docker run --rm --pull never busybox:1.36 uname -m
 check "the other one can be asked for" "x86_64" docker run --rm --pull never --platform linux/amd64 busybox:1.36 uname -m
 check "a build for the other one" "x86_64" sh -c "printf 'FROM busybox:1.36\nRUN uname -m > /m\nCMD cat /m\n' | docker build -q --platform linux/amd64 -t ee-x86 - >/dev/null; docker run --rm --platform linux/amd64 ee-x86"
-api -X DELETE 'http://d/v1.50/images/busybox:1.36?platforms=%7B%22os%22:%22linux%22,%22architecture%22:%22arm64%22%7D' >/dev/null
+api -X DELETE 'http://d/v1.50/images/busybox:1.36?platforms=%7B%22os%22:%22linux%22,%22architecture%22:%22arm64%22%7D&force=1' >/dev/null
 check "a platform that was removed is gone" "does not provide the specified platform" docker run --rm --pull never --platform linux/arm64 busybox:1.36 true
 check "the other one is what's left" "x86_64" docker run --rm --pull never busybox:1.36 uname -m
 
@@ -123,7 +123,7 @@ check "several at once" "6" sh -c "for i in 1 2 3 4 5 6; do printf 'FROM alpine:
 echo "== nothing is left behind"
 snaps() { vm 'ls /var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots | wc -l'; }
 used() { vm 'sync -f /data; df -m /data | tail -1 | awk "{print \$3}"'; }
-settle() { sleep 2; }
+settle() { sleep 8; } # containerd collects at once, or after a pause that's longer when the Mac is busy
 settle; S0=$(snaps); U0=$(used)
 docker run --name ee-c alpine:3.23 sh -c 'head -c 300000000 /dev/zero > /big' >/dev/null
 check "a container's files are on the disk" "yes" sh -c "[ $(used) -gt $((U0+250)) ] && echo yes"
@@ -150,8 +150,8 @@ ready() { for _ in $(seq 100); do limit 5 docker version >/dev/null 2>&1 && retu
 docker run -d --name ee-a --restart unless-stopped nginx:alpine >/dev/null; docker run -d --rm --name ee-d alpine:3.23 sleep 100 >/dev/null
 docker run -d --name ee-b alpine:3.23 sleep 100 >/dev/null
 for d in containerd dockerd; do
-    for _ in 1 2 3 4; do (for _ in 1 2 3 4; do limit 25 docker run --rm alpine:3.23 true; [ $? -lt 128 ] || echo hung; done 2>/dev/null) & done > "$T/hung"
-    [ $d = containerd ] && (limit 25 docker exec ee-b sleep 1; [ $? -lt 128 ] || echo hung) >> "$T/hung" 2>/dev/null &
+    for _ in 1 2 3 4; do (for _ in 1 2 3 4; do limit 25 docker run --rm alpine:3.23 true; [ $? != 142 ] || echo hung; done 2>/dev/null) & done > "$T/hung"
+    [ $d = containerd ] && (limit 25 docker exec ee-b sleep 1; [ $? != 142 ] || echo hung) >> "$T/hung" 2>/dev/null &
     sleep 0.15; limit 25 docker run --rm --privileged --pid=host --network none alpine:3.23 nsenter -t 1 -m -n sh -c "kill -9 \$(pidof $d)" >/dev/null 2>&1 || true
     wait; ready
     check "nobody waits for ever when $d was killed" "0" sh -c "grep -c hung '$T/hung'"

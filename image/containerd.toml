@@ -21,10 +21,10 @@ disabled_plugins = [
 [debug]
   level = 'warn'
 
-# What Docker deletes is collected at once, but not more than once a second (0.5% of the time, and a collection
-# counts as 5 ms or more). While nothing is deleted nothing happens (image/moby/containerd). After an image Docker
-# asks for a collection itself, so its disk space is back when the command ends. The first one, for what was left
-# when the VM stopped, doesn't get in the way of the start.
+# What Docker deletes is collected at once, or after a pause of 50 times as long as a collection takes: a quarter of a
+# second usually, some seconds when there's a lot or the Mac is busy. While nothing is deleted nothing happens, thanks
+# to image/moby/containerd: without that patch this wakes the VM four times a second. After an image Docker asks for
+# a collection itself, so its disk space is back when the command ends. The first one, for what was left when the VM
+# stopped, doesn't get in the way of the start.
 [plugins.'io.containerd.gc.v1.scheduler']
-  pause_threshold = 0.005
   startup_delay = '3s'
