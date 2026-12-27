@@ -53,6 +53,8 @@ pub struct Container {
     pub status: String,
     pub project: Option<String>,
     pub service: Option<String>,
+    /// Where its Compose project comes from.
+    pub origin: Option<crate::compose::Origin>,
     pub ports: Vec<String>,
     pub domains: Vec<String>,
 }
@@ -108,6 +110,8 @@ pub struct Volume {
     pub in_use: bool,
     /// Unix seconds, when Docker reports it.
     pub created: Option<u64>,
+    /// The Compose project it was made for.
+    pub project: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -277,6 +281,7 @@ fn parse_containers(raw: &Value) -> Option<(Vec<Container>, HashSet<String>)> {
                 status: c["Status"].as_str().unwrap_or("").to_string(),
                 project: label("com.docker.compose.project"),
                 service: label("com.docker.compose.service"),
+                origin: crate::compose::Origin::from_labels(labels),
                 ports,
                 domains,
             })
@@ -323,6 +328,7 @@ fn parse_volumes(raw: &Value, containers: &[Container]) -> Vec<Volume> {
             Some(Volume {
                 size: v["UsageData"]["Size"].as_i64().filter(|s| *s >= 0).map(|s| s as u64),
                 in_use: containers.iter().any(|c| c.volumes.contains(&name)),
+                project: v["Labels"]["com.docker.compose.project"].as_str().map(String::from),
                 name,
                 created: v["CreatedAt"].as_str().and_then(crate::logs::parse_rfc3339).map(|n| (n / 1_000_000_000) as u64),
             })

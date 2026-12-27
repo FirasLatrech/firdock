@@ -1,5 +1,7 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
+mod compose;
 mod data;
+mod docker;
 #[cfg(feature = "drive")]
 mod drive;
 mod input;
@@ -7,10 +9,13 @@ mod keys;
 mod logos;
 mod logs;
 mod mac;
+mod pull;
+mod run;
 mod status;
 mod terminal;
 mod ui;
 mod update;
+mod work;
 #[path = "../../common/channel.rs"]
 pub mod channel;
 
@@ -34,7 +39,8 @@ macro_rules! icons {
 
 icons!(
     "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "close", "copy", "delete", "drive", "filter", "folder",
-    "globe", "layers", "loading", "logo", "monitor", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x"
+    "globe", "layers", "loading", "logo", "monitor", "note", "play", "plug", "plus", "refresh", "search", "settings", "shell", "stop", "x",
+    "clean", "download", "more", "pause", "upload"
 );
 
 impl AssetSource for Assets {

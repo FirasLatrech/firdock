@@ -4,6 +4,7 @@ use crate::input::TextInput;
 use crate::logs::{self, Level};
 use crate::terminal::TermView;
 use crate::update::{self, Status as UpdateStatus, Updater};
+use crate::work::About;
 use futures::channel::mpsc::{unbounded, UnboundedReceiver};
 use futures::future::{select, Either};
 use futures::StreamExt;
@@ -13,14 +14,18 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+mod actions;
 mod containers;
 mod files;
 mod images;
 mod importing;
+mod kit;
 mod log_view;
 mod machines;
 mod parts;
+mod pulling;
 mod resources;
+mod running;
 mod sidebar;
 mod updates;
 mod volumes;
@@ -189,6 +194,8 @@ pub struct Root {
     container_mem: Vec<(String, u64)>,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
+    /// Pulling, running, tidying: see `actions.rs`.
+    actions: actions::Actions,
 }
 
 fn watch_events() -> UnboundedReceiver<()> {
@@ -273,6 +280,7 @@ impl Root {
             resources: false,
             resources_gen: 0,
             container_mem: Vec::new(),
+            actions: actions::Actions::new(cx),
         };
         this.watch_status(cx);
         this.watch_updates(cx);
@@ -359,6 +367,7 @@ impl Root {
                         r.images = i;
                         r.volumes = v;
                         r.load_logos(cx);
+                        r.lists_changed(cx);
                         cx.notify();
                     }
                 }
@@ -577,6 +586,7 @@ impl Root {
             },
             Section::Images => match self.images.iter().find(|i| Some(&i.id) == self.selected_image.as_ref()).cloned() {
                 Some(i) => self.render_image(i, cx),
+                None if self.actions.pull.is_some_and(|id| self.actions.work.read(cx).job(id).is_some()) => self.render_pull(cx).unwrap_or_else(|| div().into_any_element()),
                 None => empty_state("layers", "Nothing selected", "Select an image to see its tags, size and what uses it.").into_any_element(),
             },
             Section::Volumes => match self.volumes.iter().find(|v| Some(&v.name) == self.selected_volume.as_ref()).cloned() {
@@ -694,6 +704,7 @@ impl Render for Root {
         let sheet = self.render_sheet(cx);
         let import = self.render_import(cx);
         let resources = self.render_resources(cx);
+        let actions = self.render_actions(window, cx);
         let toast = self.toast.clone();
         let toast_info = self.toast_info;
         let update_card = self.render_update(cx);
@@ -723,6 +734,8 @@ impl Render for Root {
                             .child(
                                 top_bar()
                                     .child(pane_title(list_title.to_string()))
+                                    .when(self.section == Section::Containers && on, |d| d.child(icon_button("run", "plus", 14., "Run an image").on_click(cx.listener(|t, _, window, cx| t.open_run("", window, cx)))))
+                                    .when(self.section == Section::Images && on, |d| d.child(icon_button("pull", "plus", 14., "Pull an image").on_click(cx.listener(|t, _, window, cx| t.open_pull(window, cx)))))
                                     .when(self.section == Section::Machines && on, |d| {
                                         d.child(icon_button("new", "plus", 14., "New machine").on_click(cx.listener(|t, _, window, cx| {
                                             if t.creating.is_none() {
@@ -740,6 +753,7 @@ impl Render for Root {
             .children(sheet)
             .children(import)
             .children(resources)
+            .children(actions)
             .child(div().absolute().bottom_4().right_4().flex().flex_col().items_end().gap_2().children(update_card).children(toast.map(|m| {
                 div().child(
                     div()

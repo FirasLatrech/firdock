@@ -28,6 +28,8 @@ pub enum Level {
 
 #[derive(Clone)]
 pub struct Line {
+    /// Nanoseconds since 1970, to put the lines of several containers in order. 0 when unknown.
+    pub at: i128,
     /// Local wall-clock time, "13:33:50".
     pub time: SharedString,
     pub text: SharedString,
@@ -45,7 +47,7 @@ impl Line {
         let text = crate::data::strip_ansi(text.trim_end_matches('\r'));
         let lower = text.to_lowercase();
         let nanos = stamp.and_then(parse_rfc3339);
-        let line = Line { time: nanos.map(local_time).unwrap_or_default().into(), level: level(&lower), lower, text: text.into(), stderr };
+        let line = Line { at: nanos.unwrap_or(0), time: nanos.map(local_time).unwrap_or_default().into(), level: level(&lower), lower, text: text.into(), stderr };
         (line, nanos)
     }
 }
@@ -103,15 +105,8 @@ fn local_time(nanos: i128) -> String {
 pub fn stream(socket: String, id: String, stop: Arc<AtomicBool>, tx: UnboundedSender<Vec<Line>>) {
     let mut last: Option<i128> = None;
     while !stop.load(Ordering::SeqCst) {
-        let since = match last {
-            Some(n) => format!("&since={}.{:09}", n / 1_000_000_000, n % 1_000_000_000),
-            None => format!("&tail={TAIL}"),
-        };
-        if let Ok(s) = UnixStream::connect(&socket) {
-            let path = format!("/containers/{id}/logs?stdout=1&stderr=1&follow=1&timestamps=1{since}");
-            if read_stream(s, &path, &stop, &tx, &mut last).is_err() {
-                return; // The window stopped listening.
-            }
+        if stream_once(&socket, &id, &stop, &tx, &mut last).is_err() {
+            return; // The window stopped listening.
         }
         // Ended: the container stopped, or Docker isn't up. Asking Docker again would keep the VM awake,
         // so the daemon says when the container runs.
@@ -125,6 +120,16 @@ pub fn stream(socket: String, id: String, stop: Arc<AtomicBool>, tx: UnboundedSe
             }
         }
     }
+}
+
+/// Streams a container's logs until it stops, from after `last` on. `Err` means the receiver is gone.
+pub fn stream_once(socket: &str, id: &str, stop: &AtomicBool, tx: &UnboundedSender<Vec<Line>>, last: &mut Option<i128>) -> Result<(), ()> {
+    let since = match *last {
+        Some(n) => format!("&since={}.{:09}", n / 1_000_000_000, n % 1_000_000_000),
+        None => format!("&tail={TAIL}"),
+    };
+    let Ok(s) = UnixStream::connect(socket) else { return Ok(()) };
+    read_stream(s, &format!("/containers/{id}/logs?stdout=1&stderr=1&follow=1&timestamps=1{since}"), stop, tx, last)
 }
 
 /// Reads one log stream to its end. `Err` means the receiver is gone.

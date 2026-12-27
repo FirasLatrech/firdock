@@ -78,6 +78,7 @@ impl Root {
                     .child(self.nav_row(Section::Volumes, "drive", "Volumes", self.volumes.len(), cx))
                     .child(self.nav_row(Section::Machines, "monitor", "Machines", machines_on, cx)),
             )
+            .children(self.work_line(cx))
             .when(on, |d| {
                 d.child(
                     div().flex_none().px_2().pb_2().child(
