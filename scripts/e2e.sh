@@ -78,8 +78,8 @@ for p in amd64 arm/v7; do # sudo needs the second, builds of small images the th
         cp /usr/bin/iconv /tmp/i; chmod 4755 /tmp/i; echo secret > /tmp/s; chmod 600 /tmp/s; su nobody -s /bin/sh -c "/tmp/i /tmp/s"'
     check "$p: runs in a root folder without /proc" "works" docker run --rm --platform "linux/$p" alpine:3.23 sh -c 'mkdir /r; cp -r /bin /lib /r; chroot /r /bin/echo works'
 done
-docker run -d --name e2e-a --platform linux/amd64 alpine:3.23 sh -c 'for i in 1 2 3; do sleep 1; done; sleep 60' >/dev/null; sleep 4
-check "x86 programs are translated only once" "/data/firdock/rosetta/translations" vm "cat /proc/$(docker inspect -f '{{.State.Pid}}' e2e-a)/task/*/children | xargs -I{} cat /proc/{}/maps"
+docker run -d --name e2e-a --platform linux/amd64 alpine:3.23 sh -c 'for i in 1 2 3; do sleep 1; done; exec sleep 60' >/dev/null; sleep 5
+check "x86 programs are translated only once" "/run/firdock/rosetta/" vm "cat /proc/$(docker inspect -f '{{.State.Pid}}' e2e-a)/maps"
 check "and nothing of that is left in the container" "No such file" docker exec e2e-a ls /root/.cache
 docker rm -f e2e-a >/dev/null
 
