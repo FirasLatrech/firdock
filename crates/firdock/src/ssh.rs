@@ -77,7 +77,7 @@ fn settings(dir: &Path, proxy: &str, host: &str, machines: &[String]) -> String 
          HostKeyAlias {host}\n  \
          StrictHostKeyChecking yes\n  \
          SendEnv COLORTERM\n  \
-         ProxyCommand {proxy} ssh-proxy '%n' '%r'\n",
+         ProxyCommand {proxy} ssh-proxy '%h' '%r'\n",
         app = channel::name(),
         key = file("id_ed25519"),
         known = file("known_hosts"),
@@ -178,7 +178,8 @@ pub fn proxy_command(p: &Paths, args: &[String]) -> std::result::Result<i32, Str
     let answer = s.write_all(format!("{req}\n").as_bytes()).and_then(|_| read_line(&mut s)).map_err(|e| e.to_string())?;
     let answer: Value = serde_json::from_str(&answer).map_err(|_| "connection to the VM was lost")?;
     if let Some(e) = answer["error"].as_str() {
-        return Err(e.into());
+        // A single name can be either.
+        return Err(if host == channel::context() && user == *name { format!("there's no machine '{name}', and {e}") } else { e.into() });
     }
     carry(s).map(|_| 0).map_err(|e| e.to_string())
 }
@@ -221,7 +222,7 @@ mod tests {
     fn paths_are_safe_in_settings() {
         let text = settings(Path::new("/a b/100%"), &format!("{} x", shell_quote("/it's/50%")), "firdock", &["ubuntu".into()]);
         assert!(text.contains("IdentityFile \"/a b/100%%/id_ed25519\"\n"));
-        assert!(text.contains("ProxyCommand '/it'\\''s/50%%' x ssh-proxy '%n' '%r'\n"));
+        assert!(text.contains("ProxyCommand '/it'\\''s/50%%' x ssh-proxy '%h' '%r'\n"));
         assert!(text.contains("\nHost ubuntu.firdock\n"));
     }
 }
