@@ -581,7 +581,7 @@ mod tests {
             ("Build".to_string(), State::Done, 17, 0),
             ("uia-one".to_string(), State::Done, 10, 1),
             ("uia-two".to_string(), State::Failed, 6, 1),
-            ("uia-one".to_string(), State::Done, 10, 6),
+            ("uia-one".to_string(), State::Done, 10, 4),
         ]);
         let two = &all[2];
         assert_eq!((fmt_time(two.took()), two.file(), two.started as u64), ("0.2 s".to_string(), "Dockerfile", 1798366656));

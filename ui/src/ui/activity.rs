@@ -269,7 +269,7 @@ impl Root {
             let held = if self.activity.pointed { place(a).cmp(&place(b)) } else { std::cmp::Ordering::Equal };
             let by_use = match self.activity.sort {
                 Column::Name => by_name,
-                _ => self.weight(b).total_cmp(&self.weight(a)),
+                _ => self.weight(&b.who).total_cmp(&self.weight(&a.who)),
             };
             held.then(if self.activity.upwards { by_use.reverse() } else { by_use }).then(by_name)
         };

@@ -536,6 +536,7 @@ pub fn pretend(what: &str) {
 mod tests {
     use super::*;
 
+    // `use gpui::*` brings gpui's own `test` macro into scope, so name the standard one.
     fn container(name: &str, project: Option<&str>, status: &str) -> data::Container {
         let labels = project.map_or(serde_json::json!({}), |p| serde_json::json!({"com.docker.compose.project": p, "com.docker.compose.service": name}));
         let state = if status.starts_with("Up") { "running" } else { "exited" };
@@ -546,7 +547,7 @@ mod tests {
         items.iter().map(|i| match i { Item::Row { title, .. } | Item::Menu { title, .. } => title.as_str(), Item::Header(t) => t, Item::Line => "-" }).collect()
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn the_menu_says_how_it_is_and_what_can_be_done() {
         let mut s = State::default();
         assert_eq!(titles(&menu(&s)), ["Stopped", "-", "Open Firdock Dev", "-", "Start Firdock Dev", "-", "Quit"]);
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!(titles(&menu(&s))[0], "Asleep · starts when needed");
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn long_lists_go_on_in_a_menu_of_their_own() {
         let all: Vec<_> = (0..12).map(|i| container(&format!("c{i:02}"), None, "Exited (0)")).collect();
         let rows = short(containers(&all));
@@ -567,14 +568,14 @@ mod tests {
         assert_eq!(titles(items), ["c08", "c09", "c10", "c11"]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn only_what_can_be_seen_counts_as_a_change() {
         let one = |status: &str| State { running: true, containers: vec![container("web", None, status)], ..Default::default() };
         assert!(one("Up 5 minutes").looks_like(&one("Up 6 minutes")));
         assert!(!one("Up 5 minutes").looks_like(&one("Up 5 minutes (unhealthy)")) && !one("Up 5 minutes").looks_like(&one("Exited (1)")));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn the_status_grows_with_what_is_known() {
         assert_eq!(status_title("2 running", None, None, None), "2 running");
         assert_eq!(status_title("2 running", Some(1_200_000_000), None, None), "2 running · 1.2 GB");

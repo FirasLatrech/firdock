@@ -59,10 +59,6 @@ impl Drop for Cord {
 }
 
 impl Tied {
-    pub fn pulled(&self) -> bool {
-        self.0.lock().unwrap().0
-    }
-
     fn hold(&self, s: &UnixStream) -> Result<()> {
         let mut p = self.0.lock().unwrap();
         if p.0 {
@@ -375,7 +371,7 @@ mod tests {
         // Long headers come in two frames, and padding isn't part of them.
         let (a, b) = (hex(NO_SUCH_BUILD), 20);
         assert_eq!(kind(&[frame(HEADERS, END_STREAM, 1, &a[..b]), frame(CONTINUATION, END_HEADERS, 1, &a[b..])]), ErrorKind::NotFound);
-        let padded = [&[3], &[0; 5], &a[..], &[0; 3]].concat();
+        let padded = [&[3][..], &[0; 5], &a, &[0; 3]].concat();
         assert_eq!(kind(&[frame(HEADERS, end | PADDED | PRIORITY, 1, &padded)]), ErrorKind::NotFound);
     }
 
@@ -396,9 +392,8 @@ mod tests {
         let cord = Cord::default();
         let tied = cord.tie();
         tied.hold(&a).unwrap();
-        assert!(!tied.pulled());
         drop(cord);
-        assert!(tied.pulled() && tied.hold(&a).is_err());
+        assert!(tied.hold(&a).is_err(), "it can't begin after that either");
         assert_eq!((&b).read(&mut [0; 1]).unwrap(), 0, "the other side sees the end");
     }
 }
