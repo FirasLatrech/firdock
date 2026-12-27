@@ -27,7 +27,7 @@ trap cleanup EXIT
 docker version --format '{{.Server.Version}}' >/dev/null || { echo "Docker isn't answering on $DOCKER_HOST"; exit 1; }
 docker ps -aq --filter name=e2e-ui- | xargs docker rm -f >/dev/null 2>&1
 
-run() { docker run -d --name "e2e-ui-$1" "${@:2}" >/dev/null || exit 1; }
+run() { docker run -d --stop-signal KILL --name "e2e-ui-$1" "${@:2}" >/dev/null || exit 1; }
 sh_in() { run "$1" "${@:3}" alpine:3.23 sh -c "$2"; }
 docker volume create e2e-ui-vol >/dev/null
 run web -p 127.0.0.1::80 -v e2e-ui-vol:/data nginx:alpine
@@ -47,12 +47,14 @@ sh_in two 'echo "from two"; sleep 600' --label com.docker.compose.project=e2e-ui
 start() {
     FIRDOCK_UI_DRIVE="$T/ui.sock" "$APP" >"$T/log" 2>&1 </dev/null &
     echo $! >"$T/pid"
+    disown
 }
+quit() { kill "$(cat "$T/pid")"; while kill -0 "$(cat "$T/pid")" 2>/dev/null; do sleep 0.1; done; }
 export T
 start
 python3 scripts/e2e-ui.py "$T/ui.sock" first; first=$?
 # What was open comes back.
-kill "$(cat "$T/pid")"; wait "$(cat "$T/pid")" 2>/dev/null
+quit
 start
 python3 scripts/e2e-ui.py "$T/ui.sock" again; again=$?
 grep -iE "panicked|error" "$T/log" && again=1

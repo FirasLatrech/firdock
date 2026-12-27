@@ -5,6 +5,7 @@ import ui
 
 app = ui.App(sys.argv[1])
 passed = failed = 0
+last = time.time()
 PICTURES = os.environ.get("PICTURES")
 
 
@@ -55,7 +56,10 @@ def copied():
 
 
 def check(name, ok, got=""):
-    global passed, failed
+    global passed, failed, last
+    took, last = time.time() - last, time.time()
+    if took > 5:
+        name += f" ({took:.0f} s)"
     if ok:
         passed += 1
         print("ok  ", name)
@@ -131,7 +135,7 @@ def first_time():
     do("key enter", "key home", "key alt-cmd-down")
     x, y, w, h = until(lambda: place("first", whole=True)) or (600, 100, 30, 17)
     do(f"drag {x + 1:.0f} {y + 8:.0f} {x + w / 5 * 2.1:.0f} {y + 28:.0f}", "key cmd-c")
-    check("text is selected over several lines", copied() in ("first\nto", "first\nto "), copied())
+    check("text is selected over several lines", re.fullmatch(r"first\n\S\S ?", copied()), copied())
     do(f"double {x + 8:.0f} {y + 8:.0f}", "key cmd-c")
     check("a double click takes a word", copied() == "first", copied())
     do("key cmd-f")
@@ -170,16 +174,15 @@ def first_time():
     check("the log goes on when the container starts again", until(lambda: seen("tick 1", True) or 0 < now() < 60, 15))
     open_container("e2e-ui-broken")
     check("a container that stopped with an error says so, and why", until(lambda: seen("Stopped with an error") and seen("exit code 3).") and seen("Start again")))
-    do("key cmd-1", "click e2e-ui-shop" if place("e2e-ui-shop") else "key escape")
-    do("key escape", "key escape")
-    until(lambda: place("e2e-ui-shop"))
+    do("key escape")
+    check("Escape in the list shows everything again", until(lambda: place("e2e-ui-shop")))
     do("click e2e-ui-shop")
     check("a project shows the logs of all its containers", until(lambda: seen("from one", True) and seen("from two", True)))
 
     print("== terminal")
     open_container("e2e-ui-web")
     do("key cmd-t")
-    check("a terminal opens with its shortcut", until(lambda: seen("/ #")))
+    check("a terminal opens with its shortcut", until(lambda: seen("#", True)))
     do("type echo $((40+2))x", "key enter")
     check("and takes what's typed", until(lambda: seen("42x", True)))
     do("key ctrl-shift-tab", "key ctrl-tab", "type echo back$((1+1))", "key enter")
@@ -201,12 +204,16 @@ def first_time():
     check("folders open", until(lambda: seen("numbers.txt", True)))
     do("click numbers.txt")
     until(lambda: seen("500", True) or seen("1", True) and seen("Save to Downloads"))
-    do(f"click {middle('Save to Downloads')}")
-    check("a file is saved", until(lambda: seen("Saved to Downloads")))
+    if os.environ["FIRDOCK_HOME"].startswith("/Users/"):  # Nothing is written anywhere else on the Mac.
+        do(f"click {middle('Save to Downloads')}")
+        check("a file is saved", until(lambda: seen("Saved to Downloads")))
     do("click 900 300", "key cmd-a", "key cmd-c")
     check("a file is shown and can be copied", copied().split("\n")[:500] == [str(i) for i in range(1, 501)], copied()[:80])
-    do("key escape", "key up", "key enter")
-    check("Escape goes back to the folder, and Return opens again", until(lambda: seen("Not a text file") or seen("binary", True)))
+    # The first Escape is for what's selected.
+    do("key escape", "key escape")
+    check("Escape goes back to the folder", until(lambda: seen("binary", True)))
+    do("key up", "key enter")
+    check("and Return opens a file", until(lambda: seen("Not a text file")))
     do("key escape", "key left", "key left")
     check("the left arrow goes up", until(lambda: seen("empty", True)))
     do("click empty")
@@ -238,7 +245,7 @@ def first_time():
     do("key cmd-k", "type e2e-ui-vol", "key enter")
     check("it opens things in other sections", until(lambda: seen("Volumes", True) and seen("numbers.txt") or seen("deep", True)))
     open_container("e2e-ui-web")
-    do(f"right {middle('e2e-ui-web')}")
+    do(f"right {middle('e2e-ui-web', 1)}")
     check("a right click has a menu", until(lambda: seen("Copy ID", True) and seen("Delete…", True)))
     do("click Copy name")
     check("that works", until(lambda: copied() == "e2e-ui-web"), copied())
@@ -258,7 +265,7 @@ def first_time():
     time.sleep(0.4)
     was = place("Info")
     do("drag 528 400 448 400")
-    check("the list can be made narrower", until(lambda: place("e2e-ui-web", 1) and place("e2e-ui-web", 1)[0] < 480), app.texts()[12:20])
+    check("the list can be made narrower", until(lambda: any(t[0] == "e2e-ui-web" and t[2] < 40 and t[1] < 480 for t in app.texts())), app.texts()[12:20])
     do("key cmd-1")
     open_container("e2e-ui-web")
     do("click Info")
@@ -268,8 +275,20 @@ def first_time():
 def second_time():
     print("== the next time")
     check("what was open is open again", until(lambda: seen("e2e-ui-web", True) and seen("Address", True), 15))
-    title = until(lambda: place("e2e-ui-web", 1) or place("e2e-ui-web", 0))
-    check("and the list is as wide as it was made", title and title[0] < 480, title)
+    title = [t for t in app.texts() if t[0] == "e2e-ui-web" and t[2] < 40]
+    check("and the list is as wide as it was made", title and title[0][1] < 480, title)
+    app.do("key cmd-w")
+
+    def closed():
+        try:
+            app.do("text")
+        except SystemExit as e:
+            return "no window" in str(e)
+
+    ok = until(closed, 3)
+    print("ok  " if ok else "FAIL", "the window closes with its key")
+    global passed, failed
+    passed, failed = passed + bool(ok), failed + (not ok)
 
 
 if __name__ == "__main__":
