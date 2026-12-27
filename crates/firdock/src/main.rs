@@ -366,10 +366,11 @@ fn main() {
                 .exec();
             Err(format!("could not run docker: {e}"))
         }
-        _ => {
+        None | Some("help" | "--help" | "-h") => {
             print!("{USAGE}");
             Ok(())
         }
+        Some(other) => Err(format!("there's no command '{other}'. `firdock help` lists them")),
     };
     if let Err(e) = result {
         eprintln!("firdock: {e}");

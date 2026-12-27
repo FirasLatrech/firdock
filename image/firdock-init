@@ -87,7 +87,8 @@ halt_boot() {
 if grep -qw firdock.format /proc/cmdline && cmp -s -n 1048576 /dev/vdb /dev/zero; then
     mkfs.ext4 -q -L firdock-data -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/vdb || halt_boot "Docker's disk couldn't be formatted"
 elif grep -qw firdock.repair /proc/cmdline; then
-    e2fsck -fy /dev/vdb
+    # The first go may only get at the journal.
+    for go in 1 2 3; do e2fsck -fy /dev/vdb && break; done
     [ $? -lt 4 ] || halt_boot "Docker's disk couldn't be repaired. The copy from before is as it was"
 else
     e2fsck -p /dev/vdb

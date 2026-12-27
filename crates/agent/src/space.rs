@@ -30,6 +30,8 @@ const SMALLEST: u64 = 64 << 10;
 
 /// What ext4 holds back for itself if nobody says anything.
 static USUAL: AtomicU64 = AtomicU64::new(0);
+/// The size of ext4's journal, in bytes.
+static JOURNAL: AtomicU64 = AtomicU64::new(0);
 
 /// How much more the file takes on the Mac than what's in it, when nothing was left to cut out.
 #[derive(Debug, PartialEq)]
@@ -57,9 +59,16 @@ fn look() -> Option<libc::statvfs> {
     }
 }
 
-/// Blocks to hold back when so many are free and the Mac has room for so many.
+/// Blocks to hold back when so many are free and the Mac has room for so many bytes.
 fn hold_back(free: u64, room: u64, usual: u64) -> u64 {
-    free.saturating_sub(room).max(usual)
+    free.saturating_sub(room / BLOCK).max(usual)
+}
+
+/// What the Mac's room is good for. `extra` is what the file takes there beyond what's in it.
+fn for_files(room: u64, journal: u64, extra: u64) -> u64 {
+    // The journal takes room on the Mac as well, the first time each part of it is written. So do ext4's tables,
+    // with a sixteenth of what small files take.
+    room.saturating_sub(journal.saturating_sub(extra)) / 16 * 15
 }
 
 impl Extra {
@@ -83,13 +92,15 @@ pub fn keep(room: u64, taken: u64) {
     let now = number(RESERVED);
     let _ = USUAL.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
     // What has been written but has no place yet counts as used here, and the Mac doesn't know about it.
-    let new = hold_back(free + number(DELAYED), room / BLOCK, USUAL.load(Ordering::Relaxed));
+    let extra_now = taken.saturating_sub((all - free) * BLOCK);
+    let room = for_files(room, JOURNAL.load(Ordering::Relaxed), extra_now);
+    let new = hold_back(free + number(DELAYED), room, USUAL.load(Ordering::Relaxed));
     if new != now {
         let _ = fs::write(RESERVED, new.to_string());
     }
     let own = (number(SIZE) * 512).saturating_sub(all * BLOCK);
     let mut extra = EXTRA.lock().unwrap();
-    if extra.is_worth_it(taken.saturating_sub((all - free) * BLOCK), own) {
+    if extra.is_worth_it(extra_now, own) {
         *extra = Extra::Cutting;
         std::thread::spawn(|| {
             cut_out();
@@ -100,11 +111,15 @@ pub fn keep(room: u64, taken: u64) {
     }
 }
 
-/// Uses all of a disk that `FIRDOCK_DISK_GIB` has made larger since the last time.
-pub fn grow() {
+/// Gets to know the disk, and uses all of it if `FIRDOCK_DISK_GIB` has made it larger since the last time.
+pub fn begin() {
     let blocks = number(SIZE) * 512 / BLOCK;
     let mut head = [0; 1024];
-    if File::open("/dev/vdb").and_then(|d| d.read_exact_at(&mut head, 1024)).is_err() || blocks <= size_in(&head) {
+    if File::open("/dev/vdb").and_then(|d| d.read_exact_at(&mut head, 1024)).is_err() {
+        return;
+    }
+    JOURNAL.store(number_in(&head, 0x14c), Ordering::Relaxed);
+    if blocks <= size_in(&head) {
         return;
     }
     let grown = File::open(DISK).map(|disk| unsafe { libc::ioctl(disk.as_raw_fd(), RESIZE as _, &blocks) });
@@ -113,10 +128,13 @@ pub fn grow() {
     }
 }
 
+fn number_in(head: &[u8; 1024], at: usize) -> u64 {
+    u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as u64
+}
+
 /// Blocks of an ext4 file system, as its first block says.
 fn size_in(head: &[u8; 1024]) -> u64 {
-    let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as u64;
-    number(4) | number(0x150) << 32
+    number_in(head, 4) | number_in(head, 0x150) << 32
 }
 
 // Returns early if the disk fails: then what's deleted here may still be there after the next start.
@@ -140,10 +158,12 @@ fn given_up(mounts: &str) -> bool {
     options.is_some_and(|o| o.split(',').any(|o| o == "ro" || o == "emergency_ro"))
 }
 
-/// Bytes that can still be saved, the size of the disk, and whether it can be written: "123 456 rw".
+/// Bytes that can still be saved, the size of the disk, whether it can be written, and whether it's the Mac that sets
+/// the limit: "123 456 rw mac".
 pub fn state() -> String {
     let (free, all) = look().map_or((0, 0), |s| (s.f_bavail as u64 * BLOCK, s.f_blocks as u64 * BLOCK));
-    format!("{free} {all} {}", if is_given_up() { "ro" } else { "rw" })
+    let limit = if number(RESERVED) > USUAL.load(Ordering::Relaxed) { "mac" } else { "own" };
+    format!("{free} {all} {} {limit}", if is_given_up() { "ro" } else { "rw" })
 }
 
 #[cfg(test)]
@@ -152,10 +172,18 @@ mod tests {
 
     #[test]
     fn only_what_the_mac_cannot_take_is_held_back() {
-        assert_eq!(hold_back(1000, 5000, 16), 16);
-        assert_eq!(hold_back(1000, 300, 16), 700);
+        assert_eq!(hold_back(1000, 5000 * BLOCK, 16), 16);
+        assert_eq!(hold_back(1000, 300 * BLOCK, 16), 700);
         assert_eq!(hold_back(1000, 0, 16), 1000);
         assert_eq!(hold_back(1000, u64::MAX, 16), 16);
+    }
+
+    #[test]
+    fn the_journal_needs_room_too() {
+        assert_eq!(for_files(1600, 0, 0), 1500);
+        assert_eq!(for_files(2600, 1000, 0), 1500);
+        assert_eq!(for_files(1700, 1000, 900), 1500, "most of it has been written before");
+        assert_eq!((for_files(1600, 1000, 5000), for_files(900, 1000, 0)), (1500, 0));
     }
 
     #[test]

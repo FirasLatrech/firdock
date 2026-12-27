@@ -740,7 +740,7 @@ async fn agent() {
         }
     });
     std::thread::spawn(guard_memory);
-    std::thread::spawn(space::grow);
+    std::thread::spawn(space::begin);
     tokio::spawn(machines::start_autostart());
     listen(PORT_CONTROL, control);
     listen(PORT_DIAL, dial);

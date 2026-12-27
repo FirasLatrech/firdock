@@ -17,6 +17,7 @@ const FRESH: Duration = Duration::from_secs(1);
 // So many beats without an answer are no coincidence.
 const SILENT: u32 = 3;
 const LITTLE: u64 = 3_000_000_000;
+const NOTHING: u64 = 20_000_000;
 const ENOUGH: u64 = 1_000_000_000;
 
 pub struct Pulse {
@@ -33,6 +34,8 @@ pub enum Ended {
     StartedOver,
     /// Linux has given Docker's disk up after an error, and there's reason to believe that it works again.
     CanBeWritten,
+    /// The drive with Firdock's folder has been unplugged.
+    DriveGone,
 }
 
 /// What the guest says about itself.
@@ -42,12 +45,14 @@ struct Guest<'a> {
     free: u64,
     all: u64,
     read_only: bool,
+    /// Not the disk's size limits it, but the room on the Mac.
+    by_mac: bool,
 }
 
 fn parse(said: &str) -> Option<Guest<'_>> {
     let mut words = said.strip_prefix("ok ")?.split(' ');
     let boot = words.next()?;
-    Some(Guest { boot, free: words.next()?.parse().ok()?, all: words.next()?.parse().ok()?, read_only: words.next()? == "ro" })
+    Some(Guest { boot, free: words.next()?.parse().ok()?, all: words.next()?.parse().ok()?, read_only: words.next()? == "ro", by_mac: words.next()? == "mac" })
 }
 
 impl Pulse {
@@ -94,6 +99,11 @@ impl Pulse {
         let mut silent = 0;
         loop {
             let room = disk::room(&p.data);
+            match &room {
+                None if !std::path::Path::new(&p.home).exists() => return Ended::DriveGone,
+                None => problems.found("deleted", format!("Docker's disk {} has been deleted, and only lives on while this VM runs. Copy what you need out of your containers and volumes before Firdock stops", p.data)),
+                Some(_) => {}
+            }
             let disk = room.as_ref().map(|r| format!(" {} {}", r.grow, r.taken)).unwrap_or_default();
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             match tell(format!("time {} {}{disk}", now.as_secs(), now.subsec_nanos())).await {
@@ -129,16 +139,16 @@ impl Pulse {
 const PRUNE: &str = "docker system prune";
 
 fn about_disks(problems: &Problems, g: &Guest, room: &Room) {
-    let mac = match room.grow {
-        _ if g.read_only => None,
-        0 => Some(format!("This Mac's disk is full: {} left, and Firdock leaves the last bit to macOS. Containers get \"no space left on device\" until there's more. Free some space on the Mac, or remove what Docker doesn't need: {PRUNE}", size(room.left))),
-        r if r < LITTLE => Some(format!("This Mac's disk is almost full: containers can save {} more. Free some space on the Mac, or remove what Docker doesn't need: {PRUNE}", size(r))),
+    let mac = match g.free {
+        _ if g.read_only || !g.by_mac => None,
+        f if f < NOTHING => Some(format!("This Mac's disk is full: {} left, and Firdock leaves the last bit to macOS. Containers get \"no space left on device\" until there's more. Free some space on the Mac, or remove what Docker doesn't need: {PRUNE}", size(room.left))),
+        f if f < LITTLE => Some(format!("This Mac's disk is almost full: containers can save {} more. Free some space on the Mac, or remove what Docker doesn't need: {PRUNE}", size(f))),
         _ => None,
     };
     // Only if it's the disk's own size that is used up.
-    let own = (mac.is_none() && !g.read_only && g.free < (g.all / 50).min(LITTLE)).then(|| {
+    let own = (!g.by_mac && !g.read_only && g.free < (g.all / 50).min(LITTLE)).then(|| {
         let gib = (g.all >> 30) + 1;
-        let how = if g.free < g.all / 1000 { "full".into() } else { format!("almost full, with {} left", size(g.free)) };
+        let how = if g.free < NOTHING { "full".into() } else { format!("almost full, with {} left", size(g.free)) };
         format!("Docker's disk of {} is {how}. Remove what you don't need ({PRUNE}), or make it larger: firdock stop; FIRDOCK_DISK_GIB={} firdock start", size(g.all), gib * 2)
     });
     let broken = g.read_only.then(|| format!("Docker's disk can't be written any more, because this Mac's disk {}. What was saved before is safe. As soon as there's room again, Docker starts again by itself", if room.grow > 0 { "had an error" } else { "is full" }));
@@ -158,24 +168,24 @@ mod tests {
     #[test]
     fn answers_from_older_guests_say_nothing() {
         assert_eq!(parse("ok"), None);
-        assert_eq!(parse("ok abc 10 20 rw"), Some(Guest { boot: "abc", free: 10, all: 20, read_only: false }));
-        assert!(parse("ok abc 10 20 ro").unwrap().read_only);
+        assert_eq!(parse("ok abc 10 20 rw mac"), Some(Guest { boot: "abc", free: 10, all: 20, read_only: false, by_mac: true }));
+        assert!(parse("ok abc 10 20 ro own").is_some_and(|g| g.read_only && !g.by_mac));
     }
 
     #[test]
     fn a_full_disk_is_told_apart() {
         let gb = 1_000_000_000;
-        let say = |free, read_only, room| {
+        let say = |free, read_only, by_mac| {
             let p = Problems::default();
-            about_disks(&p, &Guest { boot: "", free, all: 137 * gb, read_only }, &Room { grow: room, left: room + 2 * gb, taken: 0 });
+            about_disks(&p, &Guest { boot: "", free, all: 137 * gb, read_only, by_mac }, &Room { grow: free, left: free + 2 * gb, taken: 0 });
             p.list()
         };
-        assert!(say(100 * gb, false, 200 * gb).is_empty());
-        assert!(say(0, false, 0)[0].starts_with("This Mac's disk is full: 2.0 GB left"));
-        assert!(say(gb, false, gb)[0].starts_with("This Mac's disk is almost full: containers can save 1.0 GB more"));
-        assert!(say(gb, false, 200 * gb)[0].starts_with("Docker's disk of 137 GB is almost full, with 1.0 GB left"));
-        assert!(say(0, false, 200 * gb)[0].starts_with("Docker's disk of 137 GB is full. ") && say(0, false, 200 * gb)[0].contains("FIRDOCK_DISK_GIB=256 "));
-        assert_eq!(say(0, true, 0).len(), 1);
+        assert!(say(100 * gb, false, false).is_empty() && say(50 * gb, false, true).is_empty());
+        assert!(say(0, false, true)[0].starts_with("This Mac's disk is full: 2.0 GB left"));
+        assert!(say(gb, false, true)[0].starts_with("This Mac's disk is almost full: containers can save 1.0 GB more"));
+        assert!(say(gb, false, false)[0].starts_with("Docker's disk of 137 GB is almost full, with 1.0 GB left"));
+        assert!(say(0, false, false)[0].starts_with("Docker's disk of 137 GB is full. ") && say(0, false, false)[0].contains("FIRDOCK_DISK_GIB=256 "));
+        assert_eq!(say(0, true, true).len(), 1);
     }
 
     #[tokio::test]
@@ -185,7 +195,7 @@ mod tests {
         let tell = |line: String| {
             assert!(line.starts_with("time "));
             let boot = boots.lock().unwrap().pop().unwrap();
-            async move { Ok(format!("ok {boot} 100000000000 137000000000 rw")) }
+            async move { Ok(format!("ok {boot} 100000000000 137000000000 rw own")) }
         };
         let follow = pulse.follow(&p, &problems, tell);
         let ask = async {

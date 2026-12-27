@@ -23,11 +23,31 @@ pub fn prepare(p: &Paths) -> Result<(), String> {
     for d in ["image", "config", "log", "run"] {
         create_dir_all(format!("{}/{d}", p.home)).map_err(|e| unusable(p, &e))?;
     }
+    let format = format_of(&p.home);
+    if !["apfs", "hfs"].contains(&format.as_str()) {
+        return Err(format!("Firdock's folder {} is on a drive formatted as {format}, which can't hold Docker's disk and sockets. It needs one formatted as APFS.\n{ELSEWHERE}", p.home));
+    }
     // Sockets and disks here give full control of the VM, so they're for this user only.
     for d in [p.home.clone(), format!("{}/run", p.home)] {
         set_permissions(d, Permissions::from_mode(0o700)).map_err(|e| unusable(p, &e))?;
     }
     Ok(())
+}
+
+/// "apfs", "exfat", "smbfs"...
+fn format_of(path: &str) -> String {
+    let path = std::ffi::CString::new(path).unwrap_or_default();
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        libc::statfs(path.as_ptr(), &mut s);
+        std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+/// The external drive a folder is on, if it isn't connected.
+fn missing_drive(folder: &str) -> Option<&str> {
+    let drive = folder.strip_prefix("/Volumes/")?.split('/').next()?;
+    (!Path::new("/Volumes").join(drive).exists()).then_some(drive)
 }
 
 /// Two VMs on one disk would corrupt it, so only one daemon may run. The lock is held until it exits.
@@ -76,6 +96,9 @@ const ELSEWHERE: &str = "To use another folder, set FIRDOCK_HOME to it.";
 
 /// Why something in the folder can't be written.
 pub fn unusable(p: &Paths, e: &Error) -> String {
+    if let Some(drive) = missing_drive(&p.home) {
+        return format!("the drive {drive} isn't connected, and Firdock's folder {} is on it.", p.home);
+    }
     let mine = unsafe { libc::getuid() };
     let m = metadata(&p.home);
     let owner = m.as_ref().map_or(mine, |m| m.uid());
@@ -101,6 +124,13 @@ pub fn reason(e: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drives_are_told_apart() {
+        assert_eq!(format_of("/"), "apfs");
+        assert_eq!(missing_drive("/Volumes/No Such Drive/firdock"), Some("No Such Drive"));
+        assert_eq!((missing_drive("/Users/me/.firdock"), missing_drive("/Volumes")), (None, None));
+    }
 
     #[test]
     fn cut_off_files_are_noticed() {

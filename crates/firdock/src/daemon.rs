@@ -1024,10 +1024,18 @@ pub async fn run(p: Paths) -> Result<(), String> {
             ended = engine.pulse.follow(&p, &engine.problems, |line| control_call(&vm, line)) => break Some(match ended {
                 Ended::StartedOver => "Linux in the old one crashed",
                 Ended::CanBeWritten => "Docker's disk couldn't be written, and now it can",
+                Ended::DriveGone => {
+                    vm.force_stop().await;
+                    return Err(format!("the drive with Firdock's folder {} is gone, so the VM has been switched off.", p.home));
+                }
             }),
             _ = term.recv() => break None,
             _ = tokio::signal::ctrl_c() => break None,
         };
+        // Someone has deleted the disk, so all that's on it ends with this VM.
+        if !std::path::Path::new(&p.data).exists() {
+            continue;
+        }
         // From here on new clients wait in the socket's queue, for the VM that comes after this one.
         serving_docker.abort();
         let _ = (&mut serving_docker).await;
