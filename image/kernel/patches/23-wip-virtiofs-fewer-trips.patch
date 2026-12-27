@@ -71,7 +71,7 @@ index edeecb1..25c63e5 100644
  		/* Any signal may interrupt this */
  		err = wait_event_interruptible(req->waitq,
 diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
-index 0bb29ef..e2ef614 100644
+index 0bb29ef..422b0e9 100644
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
 @@ -122,6 +122,18 @@ static bool fuse_entry_time_valid(struct fuse_conn *fc, struct dentry *entry)
@@ -126,7 +126,16 @@ index 0bb29ef..e2ef614 100644
  	epoch = atomic_read(&fc->epoch);
  
  	locked = fuse_lock_inode(dir);
-@@ -795,6 +817,8 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+@@ -540,6 +562,8 @@ static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+ 
+ 	/* Set before the dentry is visible, or a racing lookup invalidates it */
+ 	entry->d_time = epoch;
++	if (inode)
++		fuse_owner_found(dir, inode);
+ 	newent = d_splice_alias(inode, entry);
+ 	err = PTR_ERR(newent);
+ 	if (IS_ERR(newent))
+@@ -795,6 +819,8 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
  
  	err = fuse_simple_idmap_request(idmap, fm, &args);
  	free_ext_value(&args);
@@ -135,7 +144,7 @@ index 0bb29ef..e2ef614 100644
  	if (err)
  		goto out_free_ff;
  
-@@ -819,7 +843,10 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+@@ -819,7 +845,10 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
  	}
  	kfree(forget);
  	entry->d_time = epoch;
@@ -147,7 +156,7 @@ index 0bb29ef..e2ef614 100644
  	fuse_change_entry_timeout(entry, &outentry);
  	fuse_dir_changed(dir);
  	err = generic_file_open(inode, file);
-@@ -869,7 +896,9 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+@@ -869,7 +898,9 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
  	if (fuse_is_bad(dir))
  		return -EIO;
  
@@ -158,7 +167,7 @@ index 0bb29ef..e2ef614 100644
  		struct dentry *res = fuse_lookup(dir, entry, 0);
  		if (res || d_really_is_positive(entry))
  			return finish_no_open(file, res);
-@@ -935,6 +964,7 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+@@ -935,6 +966,7 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
  
  	err = fuse_simple_idmap_request(idmap, fm, args);
  	free_ext_value(args);
@@ -166,7 +175,7 @@ index 0bb29ef..e2ef614 100644
  	if (err)
  		goto out_put_forget_req;
  
-@@ -951,6 +981,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
+@@ -951,6 +983,8 @@ static struct dentry *create_new_entry(struct mnt_idmap *idmap, struct fuse_moun
  		fuse_queue_forget(fm->fc, forget, outarg.nodeid, 1);
  		return ERR_PTR(-ENOMEM);
  	}
@@ -175,7 +184,7 @@ index 0bb29ef..e2ef614 100644
  	entry->d_time = epoch;
  	kfree(forget);
  
-@@ -1194,6 +1226,7 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
+@@ -1194,6 +1228,7 @@ static int fuse_rename_common(struct mnt_idmap *idmap, struct inode *olddir, str
  	args.in_args[2].size = newent->d_name.len + 1;
  	args.in_args[2].value = newent->d_name.name;
  	err = fuse_simple_idmap_request(idmap, fm, &args);
@@ -183,7 +192,7 @@ index 0bb29ef..e2ef614 100644
  	if (!err) {
  		/* ctime changes */
  		fuse_update_ctime(d_inode(oldent));
-@@ -1316,7 +1349,8 @@ static void fuse_fillattr(struct mnt_idmap *idmap, struct inode *inode,
+@@ -1316,7 +1351,8 @@ static void fuse_fillattr(struct mnt_idmap *idmap, struct inode *inode,
  
  	stat->dev = inode->i_sb->s_dev;
  	stat->ino = attr->ino;
@@ -193,7 +202,7 @@ index 0bb29ef..e2ef614 100644
  	stat->nlink = attr->nlink;
  	stat->uid = vfsuid_into_kuid(vfsuid);
  	stat->gid = vfsgid_into_kgid(vfsgid);
-@@ -1460,6 +1494,7 @@ int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
+@@ -1460,6 +1496,7 @@ int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
  			fuse_change_attributes(inode, &outarg.attr, NULL,
  					       ATTR_TIMEOUT(&outarg),
  					       attr_version);
@@ -201,7 +210,7 @@ index 0bb29ef..e2ef614 100644
  			if (stat)
  				fuse_fillattr(idmap, inode, &outarg.attr, stat);
  		}
-@@ -1510,8 +1545,9 @@ retry:
+@@ -1510,8 +1547,9 @@ retry:
  			err = fuse_do_getattr(idmap, inode, stat, file);
  		}
  	} else if (stat) {
@@ -212,7 +221,7 @@ index 0bb29ef..e2ef614 100644
  		stat->ino = fi->orig_ino;
  		stat->blksize = 1 << fi->cached_i_blkbits;
  		if (fc->caller_owner) {
-@@ -1800,6 +1836,12 @@ static int fuse_permission(struct mnt_idmap *idmap,
+@@ -1800,6 +1838,12 @@ static int fuse_permission(struct mnt_idmap *idmap,
  		}
  	}
  
@@ -225,7 +234,7 @@ index 0bb29ef..e2ef614 100644
  	if (fc->default_permissions) {
  		err = fc->caller_owner ?
  			fuse_caller_permission(idmap, inode, mask) :
-@@ -2253,7 +2295,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2253,7 +2297,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  	struct fuse_attr_out outarg;
  	bool is_truncate = false;
  	bool is_wb = fc->writeback_cache && S_ISREG(inode->i_mode);
@@ -234,7 +243,7 @@ index 0bb29ef..e2ef614 100644
  	kuid_t new_uid = INVALID_UID;
  	kgid_t new_gid = INVALID_GID;
  	loff_t oldsize;
-@@ -2262,6 +2304,9 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2262,6 +2306,9 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  	bool fault_blocked = false;
  	u64 attr_version;
  
@@ -244,7 +253,7 @@ index 0bb29ef..e2ef614 100644
  	if (!fc->default_permissions)
  		attr->ia_valid |= ATTR_FORCE;
  	else if (fc->caller_owner && !(attr->ia_valid & ATTR_FORCE)) {
-@@ -2291,6 +2336,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2291,6 +2338,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  			if (gid_valid(new_gid))
  				set_gid = true;
  		}
@@ -253,7 +262,7 @@ index 0bb29ef..e2ef614 100644
  	}
  
  	if (attr->ia_valid & ATTR_SIZE) {
-@@ -2347,6 +2394,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2347,6 +2396,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  	memset(&inarg, 0, sizeof(inarg));
  	memset(&outarg, 0, sizeof(outarg));
  	iattr_to_fattr(idmap, fc, attr, &inarg, trust_local_cmtime);
@@ -262,7 +271,7 @@ index 0bb29ef..e2ef614 100644
  	if (file) {
  		struct fuse_file *ff = file->private_data;
  		inarg.valid |= FATTR_FH;
-@@ -2440,6 +2489,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2440,6 +2491,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  				      ATTR_TIMEOUT(&outarg),
  				      fuse_get_cache_mask(inode), 0);
  	fuse_attr_check_news(fc, fi, attr_version);
@@ -270,7 +279,7 @@ index 0bb29ef..e2ef614 100644
  	oldsize = inode->i_size;
  	/* see the comment in fuse_change_attributes() */
  	if (!is_wb || is_truncate)
-@@ -2468,8 +2518,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+@@ -2468,8 +2520,8 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
  out:
  	if (fault_blocked)
  		filemap_invalidate_unlock(mapping);
@@ -281,7 +290,7 @@ index 0bb29ef..e2ef614 100644
  
  	return 0;
  
-@@ -2645,6 +2695,7 @@ void fuse_init_dir(struct inode *inode)
+@@ -2645,6 +2697,7 @@ void fuse_init_dir(struct inode *inode)
  	fi->rdc.pos = 0;
  	fi->rdc.version = 0;
  	fi->rdc.snap = NULL;
@@ -290,7 +299,7 @@ index 0bb29ef..e2ef614 100644
  
  static int fuse_symlink_read_folio(struct file *null, struct folio *folio)
 diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
-index 4afc621..850b6cf 100644
+index 4afc621..2962108 100644
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
 @@ -111,6 +111,7 @@ struct fuse_backing {
@@ -311,7 +320,7 @@ index 4afc621..850b6cf 100644
  			/* protects above fields */
  			spinlock_t lock;
  		} rdc;
-@@ -266,6 +270,18 @@ enum {
+@@ -266,6 +270,20 @@ enum {
  	FUSE_I_REPLACED,
  	/* The Mac reported a change since the cached contents were read */
  	FUSE_I_DATA_OLD,
@@ -321,7 +330,9 @@ index 4afc621..850b6cf 100644
 +	/* The owner is stored on the Mac (owner.c), or about to be */
 +	FUSE_I_OWNER_KEPT,
 +	FUSE_I_OWNER_TODO,
-+	/* The Mac has none for it, though the sticky bit is set */
++	/* The Mac may have one for it, even without the sticky bit */
++	FUSE_I_OWNER_ASK,
++	/* The Mac was asked, and has none */
 +	FUSE_I_OWNER_NONE,
 +	/* The sticky bit is set for its own sake, too */
 +	FUSE_I_OWNER_STICKY,
@@ -330,7 +341,7 @@ index 4afc621..850b6cf 100644
  };
  
  struct fuse_conn;
-@@ -452,6 +468,8 @@ struct fuse_req {
+@@ -452,6 +470,8 @@ struct fuse_req {
  #if IS_ENABLED(CONFIG_VIRTIO_FS)
  	/** virtio-fs's physically contiguous buffer for in and out args */
  	void *argbuf;
@@ -339,7 +350,7 @@ index 4afc621..850b6cf 100644
  #endif
  
  	/** fuse_mount this request belongs to */
-@@ -495,6 +513,12 @@ struct fuse_iqueue_ops {
+@@ -495,6 +515,12 @@ struct fuse_iqueue_ops {
  	 * Clean up when fuse_iqueue is destroyed
  	 */
  	void (*release)(struct fuse_iqueue *fiq);
@@ -352,7 +363,7 @@ index 4afc621..850b6cf 100644
  };
  
  /** /dev/fuse input queue operations */
-@@ -651,6 +675,12 @@ struct fuse_conn {
+@@ -651,6 +677,12 @@ struct fuse_conn {
  	bool fsevents_wanted;
  	bool fsevents_asked;
  
@@ -365,7 +376,7 @@ index 4afc621..850b6cf 100644
  	struct rcu_head rcu;
  
  	/** The user id for this mount */
-@@ -1412,7 +1442,7 @@ static inline int fuse_good_since(struct fuse_conn *fc)
+@@ -1412,7 +1444,7 @@ static inline int fuse_good_since(struct fuse_conn *fc)
  static inline bool fuse_fsevents_lease_grant(struct fuse_conn *fc)
  {
  	return (READ_ONCE(fc->fsevents_due) || fuse_fsevents_lease_active(fc)) &&
@@ -374,13 +385,14 @@ index 4afc621..850b6cf 100644
  }
  
  static inline bool fuse_attr_time_valid(struct fuse_conn *fc,
-@@ -1671,6 +1701,29 @@ void fuse_dir_snap_put(struct fuse_dir_snap *snap);
+@@ -1671,6 +1703,30 @@ void fuse_dir_snap_put(struct fuse_dir_snap *snap);
  void fuse_invalidate_dir_cache(struct inode *inode);
  bool fuse_dir_snap_leased(struct inode *inode);
  
 +/* owner.c */
 +bool fuse_owner_hidden(struct fuse_conn *fc, const char *name);
 +bool fuse_owner_due(struct inode *inode);
++void fuse_owner_found(struct inode *dir, struct inode *inode);
 +void fuse_owner_load(struct inode *inode);
 +void fuse_owner_told(struct inode *inode, const char *s);
 +umode_t fuse_owner_mode(struct fuse_inode *fi, umode_t mode);
@@ -701,10 +713,10 @@ index 0000000..43c5b2e
 +fs_initcall(fuse_names_init);
 diff --git a/fs/fuse/owner.c b/fs/fuse/owner.c
 new file mode 100644
-index 0000000..d120f72
+index 0000000..67a6a0e
 --- /dev/null
 +++ b/fs/fuse/owner.c
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,384 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Keeps the owner of a file on the Mac with the file.
@@ -719,6 +731,11 @@ index 0000000..d120f72
 + * other attributes, means nothing for a file, and stays when it's written to.
 + * Containers don't see that bit. If it was set for its own sake, the attribute
 + * ends in ":t".
++ *
++ * `cp` copies a file with the attribute but without the bit, and a folder with
++ * both. The bit is put back when the Mac reports such a file, and here for one
++ * that was copied while the VM was off: in a folder that has an owner, files are
++ * asked for theirs without the bit, too.
 + *
 + * Storing it takes two trips. Nobody waits for them: it's done a moment later,
 + * and at the latest by sync(), which is also how the VM shuts down. Where the
@@ -760,12 +777,13 @@ index 0000000..d120f72
 +	return fc->caller_owner && !strcmp(name, FUSE_OWNER_XATTR);
 +}
 +
-+/* The file has the bit, but what it stands for isn't known yet. */
++/* The file may have an owner that isn't known yet. */
 +bool fuse_owner_due(struct inode *inode)
 +{
 +	struct fuse_inode *fi = get_fuse_inode(inode);
 +
-+	return (READ_ONCE(fi->orig_i_mode) & S_ISVTX) &&
++	return ((READ_ONCE(fi->orig_i_mode) & S_ISVTX) ||
++		test_bit(FUSE_I_OWNER_ASK, &fi->state)) &&
 +	       get_fuse_conn(inode)->caller_owner &&
 +	       !(READ_ONCE(fi->state) & (BIT(FUSE_I_OWNER_KEPT) |
 +					 BIT(FUSE_I_OWNER_NONE) |
@@ -881,9 +899,41 @@ index 0000000..d120f72
 +	spin_unlock(&fi->lock);
 +}
 +
++/* `inode` was looked up in `dir`. */
++void fuse_owner_found(struct inode *dir, struct inode *inode)
++{
++	if (test_bit(FUSE_I_OWNER_KEPT, &get_fuse_inode(dir)->state) &&
++	    S_ISREG(inode->i_mode))
++		set_bit(FUSE_I_OWNER_ASK, &get_fuse_inode(inode)->state);
++}
++
++static void fuse_owner_queue(struct inode *inode)
++{
++	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_owner_todo *t;
++
++	if (test_and_set_bit(FUSE_I_OWNER_TODO, &fi->state))
++		return;
++	t = S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ?
++		kmalloc(sizeof(*t), GFP_KERNEL) : NULL;
++	if (!t) {
++		clear_bit(FUSE_I_OWNER_TODO, &fi->state);
++		fuse_chown_pin(inode);
++		return;
++	}
++	ihold(inode);
++	t->inode = inode;
++	spin_lock(&fc->owner_lock);
++	list_add_tail(&t->list, &fc->owner_todo);
++	spin_unlock(&fc->owner_lock);
++	queue_delayed_work(system_dfl_wq, &fc->owner_work, FUSE_OWNER_DELAY);
++}
++
 +/* To call before the owner of a file matters. */
 +void fuse_owner_load(struct inode *inode)
 +{
++	struct fuse_inode *fi = get_fuse_inode(inode);
 +	char s[FUSE_OWNER_LEN + 1];
 +	ssize_t n;
 +
@@ -895,6 +945,9 @@ index 0000000..d120f72
 +		return;
 +	s[max_t(ssize_t, n, 0)] = '\0';
 +	fuse_owner_told(inode, s);
++	if (test_bit(FUSE_I_OWNER_KEPT, &fi->state) &&
++	    !(READ_ONCE(fi->orig_i_mode) & S_ISVTX))
++		fuse_owner_queue(inode);
 +}
 +
 +static int fuse_owner_set_mode(struct inode *inode, umode_t mode)
@@ -1031,30 +1084,15 @@ index 0000000..d120f72
 +/* The owner was changed here. The caller has the inode locked. */
 +void fuse_owner_changed(struct inode *inode)
 +{
-+	struct fuse_conn *fc = get_fuse_conn(inode);
 +	struct fuse_inode *fi = get_fuse_inode(inode);
-+	struct fuse_owner_todo *t;
 +
 +	set_bit(FUSE_I_OWNER_HERE, &fi->state);
-+	if (test_bit(FUSE_I_OWNER_TODO, &fi->state))
-+		return;
-+	t = S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ?
-+		kmalloc(sizeof(*t), GFP_KERNEL) : NULL;
-+	if (!t) {
-+		fuse_chown_pin(inode);
-+		return;
-+	}
 +	/* A sticky bit that's there already was set for its own sake. */
-+	if (!test_bit(FUSE_I_OWNER_KEPT, &fi->state) &&
++	if (!(READ_ONCE(fi->state) & (BIT(FUSE_I_OWNER_KEPT) |
++				      BIT(FUSE_I_OWNER_TODO))) &&
 +	    (fi->orig_i_mode & S_ISVTX))
 +		set_bit(FUSE_I_OWNER_STICKY, &fi->state);
-+	set_bit(FUSE_I_OWNER_TODO, &fi->state);
-+	ihold(inode);
-+	t->inode = inode;
-+	spin_lock(&fc->owner_lock);
-+	list_add_tail(&t->list, &fc->owner_todo);
-+	spin_unlock(&fc->owner_lock);
-+	queue_delayed_work(system_dfl_wq, &fc->owner_work, FUSE_OWNER_DELAY);
++	fuse_owner_queue(inode);
 +}
 +
 +/* Everything that's left to store, now. */
@@ -1064,7 +1102,7 @@ index 0000000..d120f72
 +		flush_delayed_work(&fc->owner_work);
 +}
 diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
-index 346ec52..9296880 100644
+index 346ec52..8bc9ad3 100644
 --- a/fs/fuse/readdir.c
 +++ b/fs/fuse/readdir.c
 @@ -13,13 +13,17 @@
@@ -1086,7 +1124,15 @@ index 346ec52..9296880 100644
  		return false;
  	if (!fc->readdirplus_auto)
  		return true;
-@@ -935,8 +939,10 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
+@@ -255,6 +259,7 @@ retry:
+ 			return -ENOMEM;
+ 		}
+ 
++		fuse_owner_found(dir, inode);
+ 		dentry->d_time = epoch;
+ 		ihold(inode); /* d_splice_alias() eats a reference */
+ 		alias = d_splice_alias(inode, dentry);
+@@ -935,8 +940,10 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
  	struct fuse_inode *fi = get_fuse_inode(inode);
  	struct fuse_dir_snap *s, *old = NULL;
  	struct timespec64 mtime, cur;
@@ -1098,7 +1144,7 @@ index 346ec52..9296880 100644
  
  	/* As the directory cache did: a mtime that is not stale. */
  	if (fc->auto_inval_data) {
-@@ -957,9 +963,17 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
+@@ -957,9 +964,17 @@ static struct fuse_dir_snap *fuse_dir_snap_get(struct file *file)
  	spin_unlock(&fi->rdc.lock);
  
  	/* The stamp is what the directory was like before it was read. */
@@ -1307,10 +1353,18 @@ index 0e0608f..22ffed0 100644
  	if (!value)
  		return fuse_removexattr(inode, name);
 diff --git a/fs/notify/kiri_inject.c b/fs/notify/kiri_inject.c
-index e16f86a..f61ec4d 100644
+index e16f86a..ab0a51e 100644
 --- a/fs/notify/kiri_inject.c
 +++ b/fs/notify/kiri_inject.c
-@@ -63,6 +63,77 @@ static bool kiri_is_ascii(const struct qstr *name)
+@@ -14,6 +14,7 @@
+  *                                write and close in the VM raise)
+  *   A  PATH's attributes changed (IN_ATTRIB)
+  *   D  PATH was deleted          (IN_DELETE on its directory, IN_DELETE_SELF)
++ *   R  PATH was called OLD       (IN_MOVED_FROM and IN_MOVED_TO, IN_MOVE_SELF)
+  *   X  something about PATH      (nothing, only forgets what is cached)
+  *
+  * Nothing is written. Before lookups and events, a cached negative or
+@@ -63,6 +64,77 @@ static bool kiri_is_ascii(const struct qstr *name)
  	return true;
  }
  
@@ -1388,7 +1442,7 @@ index e16f86a..f61ec4d 100644
  /* Drop a deleted file's or a negative dentry, or expire a positive one so the
   * next lookup revalidates with the Mac without evicting struct fuse_inode
   * (keeping in-memory chown_uid/chown_gid intact when nodeid is unchanged).
-@@ -71,7 +142,8 @@ static bool kiri_is_ascii(const struct qstr *name)
+@@ -71,7 +143,8 @@ static bool kiri_is_ascii(const struct qstr *name)
   * or another one under that name, as Apple's cache timeout would, and keeps
   * it if it is still the same one. Dropping it here would unhash it under a
   * process whose working directory it is. Mount points are left alone. */
@@ -1398,7 +1452,7 @@ index e16f86a..f61ec4d 100644
  {
  	struct inode *inode = NULL;
  	bool dropped = false;
-@@ -92,7 +164,19 @@ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
+@@ -92,7 +165,19 @@ static void kiri_drop_dentry(struct dentry *dentry, bool drop, bool inval_data)
  	if (inode) {
  		if (drop && (S_ISDIR(inode->i_mode) || inode->i_nlink <= 1))
  			fuse_chown_unpin(inode);
@@ -1419,7 +1473,7 @@ index e16f86a..f61ec4d 100644
  			fuse_invalidate_entry_cache(dentry);
  			fuse_invalidate_attr(inode);
  			fuse_bump_attr_version(inode);
-@@ -166,13 +250,17 @@ static void kiri_dir_changed(struct inode *dir)
+@@ -166,13 +251,17 @@ static void kiri_dir_changed(struct inode *dir)
   * difference to the directory: the Mac's reports can be merged, and a file
   * that was there before may have been away in between. */
  static void kiri_forget(struct dentry *dir, const struct qstr *name,
@@ -1438,7 +1492,7 @@ index e16f86a..f61ec4d 100644
  
  	n = kiri_children(dir, name, found, &exact);
  	if (n > KIRI_SPELLINGS) {
-@@ -187,7 +275,7 @@ static void kiri_forget(struct dentry *dir, const struct qstr *name,
+@@ -187,7 +276,7 @@ static void kiri_forget(struct dentry *dir, const struct qstr *name,
  	for (i = 0; i < n; i++) {
  		/* The others can be files of their own, if this volume does
  		 * tell them apart. */
@@ -1447,7 +1501,7 @@ index e16f86a..f61ec4d 100644
  		dput(found[i]);
  	}
  }
-@@ -245,12 +333,13 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
+@@ -245,12 +334,13 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
  {
  	struct inode *dir = d_inode(parent);
  	struct dentry *child = try_lookup_noperm(name, parent);
@@ -1462,7 +1516,7 @@ index e16f86a..f61ec4d 100644
  	if (child && d_really_is_positive(child)) {
  		struct inode *inode = d_inode(child);
  		__u32 mask = FS_DELETE;
-@@ -275,7 +364,8 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
+@@ -275,7 +365,8 @@ static int kiri_deleted(struct dentry *parent, struct qstr *name)
  }
  
  /* One change. `rel` is PATH below the share: no leading or trailing '/'. */
@@ -1472,7 +1526,7 @@ index e16f86a..f61ec4d 100644
  {
  	char *slash = strrchr(rel, '/');
  	struct path parent, target;
-@@ -290,7 +380,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -290,7 +381,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  		cached = kiri_cached_dir(share->dentry, rel, &name);
  		if (cached) {
  			err = kiri_deleted(cached, &name);
@@ -1481,7 +1535,7 @@ index e16f86a..f61ec4d 100644
  			dput(cached);
  			return err;
  		}
-@@ -311,7 +401,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -311,7 +402,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  
  	if (op == 'D') {
  		err = kiri_deleted(parent.dentry, &name);
@@ -1490,7 +1544,7 @@ index e16f86a..f61ec4d 100644
  		goto out;
  	}
  	/* Forget before looking up, so a replacement or in-place change brings
-@@ -321,7 +411,7 @@ static int kiri_event(struct path *share, char op, char *rel)
+@@ -321,7 +412,7 @@ static int kiri_event(struct path *share, char op, char *rel)
  	cached = try_lookup_noperm(&name, parent.dentry);
  	if (IS_ERR(cached))
  		cached = NULL;
@@ -1499,18 +1553,119 @@ index e16f86a..f61ec4d 100644
  	err = vfs_path_lookup(share->dentry, share->mnt, rel, KIRI_SCOPED, &target);
  	dput(cached);
  	if (err)
-@@ -362,14 +452,39 @@ static char *kiri_relative(char *path)
+@@ -348,6 +439,98 @@ out:
+ 	return err;
+ }
+ 
++/* The directory that `rel` is in, asking the Mac if it isn't cached, and its name
++ * there. */
++static struct dentry *kiri_dir(struct path *share, char *rel, struct qstr *name)
++{
++	struct dentry *dir = kiri_cached_dir(share->dentry, rel, name);
++	char *slash = strrchr(rel, '/');
++	struct path path;
++	int err;
++
++	if (dir)
++		return dir;
++	if (!slash)
++		return ERR_PTR(-ENOENT);
++	*slash = '\0';
++	err = vfs_path_lookup(share->dentry, share->mnt, rel,
++			      KIRI_SCOPED | LOOKUP_DIRECTORY, &path);
++	*slash = '/';
++	if (err)
++		return ERR_PTR(err);
++	dir = dget(path.dentry);
++	path_put(&path);
++	*name = (struct qstr)QSTR_INIT(slash + 1, strlen(slash + 1));
++	return dir;
++}
++
++/* The file or directory `old` is called `new` now. If it's cached, it's looked
++ * up under its new name, for two reasons: what is reported about that name from
++ * now on has to reach whoever has the file open or is in the directory, and the
++ * VFS takes all that is cached below a directory along to where it finds it. */
++static int kiri_moved(struct path *share, char *old, char *new,
++		      const struct kiri_look *look)
++{
++	bool watched = fsnotify_sb_has_watchers(share->dentry->d_sb);
++	const struct kiri_look gone = {};
++	struct dentry *from, *to, *child;
++	struct qstr from_name, to_name;
++	struct inode *source = NULL;
++	struct path target;
++	int err;
++
++	from = watched ? kiri_dir(share, old, &from_name) :
++			 kiri_cached_dir(share->dentry, old, &from_name);
++	if (IS_ERR(from))
++		from = NULL;
++	if (from) {
++		child = try_lookup_noperm(&from_name, from);
++		if (!IS_ERR_OR_NULL(child)) {
++			if (d_really_is_positive(child))
++				source = igrab(d_inode(child));
++			dput(child);
++		}
++		kiri_forget(from, &from_name, false, false, &gone);
++	}
++	to = kiri_cached_dir(share->dentry, new, &to_name);
++	if (to) {
++		kiri_forget(to, &to_name, false, true, &gone);
++		dput(to);
++	}
++	err = 0;
++	if (!source && !watched)
++		goto out;
++
++	err = vfs_path_lookup(share->dentry, share->mnt, new, KIRI_SCOPED, &target);
++	if (source && S_ISDIR(source->i_mode) &&
++	    (err || d_inode(target.dentry) != source)) {
++		/* What's cached below it stayed where it was, and nothing will
++		 * be heard about it there. */
++		struct fuse_conn *fc = get_fuse_conn(source);
++
++		fuse_fsevents_news(fc);
++		atomic_set(&fc->fsevents_floor, atomic_read(&fc->epoch));
++	}
++	if (err)
++		goto out;
++	if (d_really_is_positive(target.dentry)) {
++		if (look->owner[0])
++			fuse_owner_told(d_inode(target.dentry), look->owner);
++		if (watched && from) {
++			to = dget_parent(target.dentry);
++			fsnotify_move(d_inode(from), d_inode(to), &from_name,
++				      d_is_dir(target.dentry), NULL,
++				      target.dentry);
++			dput(to);
++		}
++	}
++	path_put(&target);
++out:
++	iput(source);
++	dput(from);
++	return err;
++}
++
+ /* PATH below the share, or NULL if the line names anything else. */
+ static char *kiri_relative(char *path)
+ {
+@@ -362,14 +545,53 @@ static char *kiri_relative(char *path)
  	return rel;
  }
  
 +/* What a line says about a path: "OP\tPATH", or with how it looks on the Mac now
 + * "OP=MODE,SIZE,MTIME,CTIME\tPATH", in hexadecimal and nanoseconds. "~" instead
 + * of "=" says that the name may stand for another file than before. ",UID:GID"
-+ * at the end is its owner (fs/fuse/owner.c), and ",-" says that it has none. */
-+static char *kiri_parse(char *line, struct kiri_look *look)
++ * at the end is its owner (fs/fuse/owner.c), and ",-" says that it has none.
++ * For a move there are two, "R=...\tLENGTH:OLDNEW" with the length of OLD. */
++static char *kiri_parse(char *line, struct kiri_look *look, char **old)
 +{
 +	char *tab = strchr(line, '\t');
 +
++	*old = NULL;
 +	memset(look, 0, sizeof(*look));
 +	if (!tab)
 +		return NULL;
@@ -1524,6 +1679,18 @@ index e16f86a..f61ec4d 100644
 +		look->told = true;
 +		look->same = line[1] == '=';
 +	}
++	if (line[0] == 'R') {
++		char *path;
++		size_t len = simple_strtoul(tab + 1, &path, 10);
++
++		if (*path != ':' || len >= strlen(path + 1))
++			return NULL;
++		/* Make room for the end of OLD. */
++		memmove(path, path + 1, len);
++		path[len] = '\0';
++		*old = kiri_relative(path);
++		return *old ? kiri_relative(path + 1 + len) : NULL;
++	}
 +	return kiri_relative(tab + 1);
 +}
 +
@@ -1531,26 +1698,34 @@ index e16f86a..f61ec4d 100644
  			  size_t count, loff_t *ppos)
  {
  	struct path share;
- 	char *buf, *line, *next, *rel;
+-	char *buf, *line, *next, *rel;
++	char *buf, *line, *next, *rel, *old;
 +	struct kiri_look look;
  	int err = 0;
  
 -	if (count == 0 || count > PATH_MAX + 4)
-+	if (count == 0 || count > PATH_MAX + 128)
++	if (count == 0 || count > 2 * PATH_MAX + 128)
  		return -EINVAL;
  	if (kern_path(KIRI_SHARE, 0, &share))
  		return -ENOENT;
-@@ -423,7 +538,8 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
+@@ -423,10 +645,15 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  				continue;
  			}
  		}
 -		if (line[1] != '\t' || !(rel = kiri_relative(line + 2))) {
-+		rel = kiri_parse(line, &look);
++		rel = kiri_parse(line, &look, &old);
 +		if (!rel) {
  			err = -EINVAL;
  			continue;
  		}
-@@ -441,12 +557,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
++		if (old) {
++			err = kiri_moved(&share, old, rel, &look);
++			continue;
++		}
+ 		/* Without a watcher there is no one to tell: walk cached
+ 		 * dentries only so a batch costs no requests to the Mac. */
+ 		if (line[0] == 'X' ||
+@@ -441,12 +668,12 @@ static ssize_t kiri_write(struct file *file, const char __user *ubuf,
  			dir = kiri_cached_dir(share.dentry, rel, &name);
  			if (dir) {
  				kiri_forget(dir, &name, line[0] == 'D',

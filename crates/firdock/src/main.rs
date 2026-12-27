@@ -2,6 +2,7 @@ mod daemon;
 mod import;
 mod lists;
 mod machine;
+mod moves;
 mod owner;
 mod vm;
 mod watch;
