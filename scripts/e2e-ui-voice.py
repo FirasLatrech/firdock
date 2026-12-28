@@ -98,9 +98,9 @@ sections = [t for t in told() if t.role == "RadioButton/TabButton" and t.depth =
 check("the sections are tabs, and one is on", len(sections) >= 9 and [t.value for t in sections].count("1") == 1, sections)
 web = until(lambda: find("e2e-ui-web", "Group"))
 check("a container says its name and that it runs", web and web.name == "e2e-ui-web, running, nginx:alpine", web)
-texts = {t[0]: t[1:] for t in app.texts()}
-x, y, w, h = texts["e2e-ui-web"]
-check("it's where it's seen", web and web.x <= x and web.y <= y and x + w <= web.x + web.w and y + h <= web.y + web.h, (web, texts["e2e-ui-web"]))
+# Its name is also the title of its page, further to the right.
+x, y, w, h = min(t[1:] for t in app.texts() if t[0] == "e2e-ui-web")
+check("it's where it's seen", web and web.x <= x and web.y <= y and x + w <= web.x + web.w and y + h <= web.y + web.h, (web, x, y, w, h))
 hit = json.loads(voice(f"at {x + 5} {y + 5}"))
 check("what's under the pointer is found", hit[1] == web.name, hit)
 plain, custom = json.loads(voice(f'actions "{web.name}"'))
@@ -147,16 +147,16 @@ until(lambda: find("e2e-ui-web", "Group"))
 
 print("== dialogs")
 voice("news")
-press("e2e-ui-broken")
+press("e2e-ui-tty")
 app.do("key cmd-backspace")
 dialog = until(lambda: find("Delete", "Group/Dialog"))
 check("a question is a dialog, named by what it asks", dialog, told())
 check("nothing behind it can be reached", not find("Sections", "TabGroup"))
-heard = said("e2e-ui-broken")
+heard = said("e2e-ui-tty")
 check("it's said out loud", heard is True, heard)
 check("the keyboard is on Cancel, and that's told", focused().name == "Cancel", focused())
 app.do("key enter")
-check("so Return doesn't delete anything", until(lambda: not find("Delete", "Group/Dialog")) and find("e2e-ui-broken", "Group"), told())
+check("so Return doesn't delete anything", until(lambda: not find("Delete", "Group/Dialog")) and find("e2e-ui-tty", "Group"), told())
 voice("news")
 app.do("key cmd-k")
 check("the palette has a field and its results", until(lambda: find("Results", "List")) and focused().role == "TextField", focused())
@@ -169,7 +169,7 @@ check("a menu has the keyboard on what the arrows are on", until(lambda: find("n
 app.do("key escape")
 
 print("== everywhere")
-for section in ["Containers", "Images", "Volumes", "Networks", "Builds", "Machines", "Activity", "Clean up", "Settings"]:
+for section in ["Containers", "Images", "Volumes", "Networks", "Builds", "Machines", "Kubernetes", "Activity", "Clean up", "Settings"]:
     press(section, "RadioButton/TabButton")
     until(lambda: find(section, "RadioButton/TabButton").value == "1")
     time.sleep(0.5)
@@ -191,7 +191,7 @@ for name in ["New machine", "New network"]:
 
 press("Containers", "RadioButton/TabButton")
 app.do("key escape")
-press("e2e-ui-broken")
+press("e2e-ui-tty")
 press("Info", "RadioButton/TabButton")
 until(lambda: find("Copy", "Button"))
 time.sleep(1)

@@ -364,13 +364,16 @@ impl AccessTree {
                     }
                 }
                 AccessOp::Modal => {
-                    tree.roots.clear();
-                    for at in &open {
-                        tree.nodes[*at].children.clear();
+                    // Only what it's in stays.
+                    tree.roots = open.first().copied().into_iter().collect();
+                    for (i, at) in open.iter().enumerate() {
+                        tree.nodes[*at].children = open.get(i + 1).copied().into_iter().collect();
                     }
+                    before = None;
                 }
             }
         }
+        tree.roots = tree.in_reach(&tree.roots);
         for at in tree.roots.clone() {
             tree.reach(at);
         }
@@ -476,15 +479,20 @@ impl AccessTree {
         siblings.extend(children);
     }
 
-    /// Notes a node that a tool can come to, and leaves out what can't be scrolled into sight.
+    /// Leaves out what's cut off and can't be scrolled into sight either.
+    fn in_reach(&self, nodes: &[usize]) -> Vec<usize> {
+        let can = |n: &AccessNode| !n.is_out_of_sight() || n.scroller.is_some() || !n.children.is_empty();
+        nodes.iter().copied().filter(|n| can(&self.nodes[*n])).collect()
+    }
+
+    /// Notes a node that a tool can come to, and what's in it.
     fn reach(&mut self, at: usize) {
         let node = &self.nodes[at];
         self.index.insert(node.id, at);
         if node.access.role == AccessRole::Dialog {
             self.dialog = Some(at);
         }
-        let mut children = node.children.clone();
-        children.retain(|c| !self.nodes[*c].is_out_of_sight() || self.nodes[*c].scroller.is_some() || !self.nodes[*c].children.is_empty());
+        let children = self.in_reach(&node.children);
         for c in &children {
             self.reach(*c);
         }
@@ -579,7 +587,7 @@ impl Window {
         let is_card = access.as_ref().is_some_and(|a| a.role == AccessRole::Dialog);
         let clicks = if is_card { Vec::new() } else { element.click_listeners.clone() };
         let node = AccessNode {
-            id: id.map_or_else(|| hash(&(self.next_frame.access.len(), "nameless")), hash),
+            id: id.map_or_else(|| hash(&(&self.element_id_stack, "nameless")), hash),
             plain: access.is_none(),
             access: access.map_or_else(Default::default, |a| *a),
             clicks,

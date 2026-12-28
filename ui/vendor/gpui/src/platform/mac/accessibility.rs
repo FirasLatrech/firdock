@@ -269,7 +269,8 @@ fn compare(old: &AccessTree, new: &AccessTree, told: &[u64]) -> Vec<News> {
 
 /// What to say out loud: a dialog that has opened, and texts that weren't there before.
 fn to_say(old: &AccessTree, new: &AccessTree) -> Vec<(u64, SharedString, bool)> {
-    let dialog = |t: &AccessTree| t.dialog.map(|at| t.nodes[at].id);
+    // One dialog may take the place of another.
+    let dialog = |t: &AccessTree| t.dialog.map(|at| (t.nodes[at].id, t.nodes[at].access.label.clone()));
     let opened = new.dialog.filter(|_| dialog(old) != dialog(new)).map(|at| (new.nodes[at].id, new.words_in(at), true));
     let fresh = new.said.iter().filter(|(n, text, _)| !old.said.iter().any(|(o, t, _)| o == n && t == text)).cloned();
     // The row of a container that has stopped, for one.
@@ -285,9 +286,14 @@ fn to_say(old: &AccessTree, new: &AccessTree) -> Vec<(u64, SharedString, bool)> 
 }
 
 unsafe fn post(view: id, news: &News, urgent: bool) {
-    #[cfg(feature = "drive")]
-    note(view, news, urgent);
     unsafe {
+        // It may have been closed meanwhile.
+        let window: id = msg_send![view, window];
+        if window == nil {
+            return;
+        }
+        #[cfg(feature = "drive")]
+        note(view, news, urgent);
         let element = |n: &u64| element(&*view, *n);
         match news {
             News::Layout => NSAccessibilityPostNotification(NSAccessibilityUnignoredAncestor(view), NSAccessibilityLayoutChangedNotification),
@@ -302,7 +308,6 @@ unsafe fn post(view: id, news: &News, urgent: bool) {
                 let objects = NSArray::arrayWithObjects(nil, &[ns_string(text), priority]);
                 let keys = NSArray::arrayWithObjects(nil, &[NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey]);
                 let info = NSDictionary::dictionaryWithObjects_forKeys_(nil, objects, keys);
-                let window: id = msg_send![view, window];
                 NSAccessibilityPostNotificationWithUserInfo(window, NSAccessibilityAnnouncementRequestedNotification, info);
             }
         }
