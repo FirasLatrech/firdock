@@ -148,10 +148,12 @@ where
         }
     };
     let deliver = async {
-        let mut taken = 0;
+        let (mut taken, mut wanted) = (0, true);
         while let Some(data) = rx.recv().await {
             taken += data.len();
-            pw.write_all(&told(data).await?).await?;
+            let data = told(data).await?;
+            // Who takes no more may still have something to say: an error, before all of an upload has arrived.
+            wanted = wanted && pw.write_all(&data).await.is_ok();
             // Often enough that a busy sender never waits, without answering every small message.
             if taken >= WINDOW / 4 {
                 // The other side may have finished and gone. The rest of its data still has to arrive.
@@ -159,7 +161,7 @@ where
                 taken = 0;
             }
         }
-        let r = pw.shutdown().await;
+        let r = if wanted { pw.shutdown().await } else { Ok(()) };
         delivered.notify_one();
         r
     };
@@ -274,6 +276,24 @@ mod tests {
         timeout(SOON, a.read_to_end(&mut reply)).await.unwrap().unwrap();
         assert_eq!(reply, b"thanks");
         assert!(reader.await.unwrap() == expect);
+    }
+
+    #[tokio::test]
+    async fn an_answer_arrives_though_nobody_read_the_question() {
+        for size in [5, 3_000_000] {
+            let (mut a, mut b) = pair(4096);
+            tokio::spawn(async move {
+                b.write_all(&bytes(2000)).await.unwrap();
+                // Closed, with all of the question unread.
+            });
+            let (mut r, mut w) = split(&mut a);
+            let ask = async {
+                let _ = w.write_all(&vec![1; size]).await;
+            };
+            let mut answer = Vec::new();
+            let (_, read) = timeout(SOON, async { tokio::join!(ask, r.read_to_end(&mut answer)) }).await.unwrap();
+            assert!(read.is_ok() && answer == bytes(2000), "{size}: {} bytes of the answer", answer.len());
+        }
     }
 
     #[tokio::test]

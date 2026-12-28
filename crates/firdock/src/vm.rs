@@ -5,6 +5,7 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSFileHandle, NSString, NSURL};
+use crate::network::{self, Network};
 use objc2_virtualization::*;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ pub struct Config {
     pub docker_sock: String,
     /// macOS has a proxy.
     pub proxies: bool,
+    /// Its own network, if it has one.
+    pub network: Option<Network>,
 }
 
 // Linux starts with 384 MB, and the guest's agent adds the rest of the VM's memory when it's needed, each
@@ -151,7 +154,8 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
         // For containers that get Docker's socket by this path (crates/agent/src/macsock.rs).
         let sock = c.docker_sock.replace('\\', "\\134").replace(' ', "\\040").replace('"', "\\042");
         let proxies = if c.proxies { " firdock.proxies" } else { "" };
-        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{repair}{docker}{proxies}{extra}")));
+        let own = c.network.as_ref().map(|n| format!(" firdock.net={}", n.vm())).unwrap_or_default();
+        boot.setCommandLine(&NSString::from_str(&format!("{KERNEL_ARGS} firdock.sock={sock}{format}{repair}{docker}{proxies}{own}{extra}")));
         cfg.setBootLoader(Some(&boot));
         cfg.setCPUCount(c.cpus);
         cfg.setMemorySize(c.memory);
@@ -182,7 +186,7 @@ fn configuration(c: &Config) -> Result<Retained<VZVirtualMachineConfiguration>, 
 
         let mac = VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(&c.mac)).ok_or("invalid MAC address")?;
         let net = VZVirtioNetworkDeviceConfiguration::new();
-        net.setAttachment(Some(&VZNATNetworkDeviceAttachment::new()));
+        net.setAttachment(Some(&network::attachment(c.network.as_ref())));
         net.setMACAddress(&mac);
         cfg.setNetworkDevices(&NSArray::from_retained_slice(&[net.into_super()]));
 

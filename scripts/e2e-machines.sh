@@ -110,6 +110,11 @@ check "limits create" "Created" "$D" machine create --memory 1 --cpus 1 alpine e
 check "memory limit applied" "1073741824" "$D" run -m e2e-limit cat /sys/fs/cgroup/memory.max
 check "cpu limit applied" "100000 100000" "$D" run -m e2e-limit cat /sys/fs/cgroup/cpu.max
 check "commands run inside the machine's cgroup" "firdock-exec" "$D" run -m e2e-limit cat /proc/self/cgroup
+check "300 short commands, 8 at a time, all with their output and status" "300 100000 100000 0" python3 -c '
+import collections, concurrent.futures, subprocess, sys
+one = lambda _: subprocess.run([sys.argv[1], "run", "-m", "e2e-limit", "cat", "/sys/fs/cgroup/cpu.max"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+with concurrent.futures.ThreadPoolExecutor(8) as pool: seen = collections.Counter((r.stdout.strip(), r.returncode) for r in pool.map(one, range(300)))
+for (out, code), n in seen.items(): print(n, out, code)' "$D"
 # A tmpfs write is charged to the cgroup, so going past 1 GiB must fail.
 check "commands obey machine memory limit" "over-limit" sh -c "$D run -m e2e-limit -u root sh -c 'dd if=/dev/zero of=/tmp/fill bs=1M count=2048 2>/dev/null' || echo over-limit"
 "$D" machine delete e2e-limit

@@ -20,6 +20,8 @@ const STDIN_EOF: u8 = 4;
 const EXIT: u8 = 5;
 const TIOCGPTPEER: libc::c_ulong = 0x5441;
 const DRAIN_IDLE: Duration = Duration::from_millis(200);
+/// Whoever has heard how it ended hangs up at once.
+const FAREWELL: Duration = Duration::from_secs(5);
 
 pub async fn send(s: &mut UnixStream, v: Value) -> bool {
     s.write_all(format!("{v}\n").as_bytes()).await.is_ok()
@@ -272,7 +274,7 @@ async fn exec(req: Value, mut s: UnixStream) {
     if !send(&mut s, json!({"ok": true})).await {
         return;
     }
-    let (rd, mut wr) = tokio::io::split(s);
+    let (mut rd, mut wr) = tokio::io::split(s);
     let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(8);
     let writer = tokio::spawn(async move {
         while let Some((k, d)) = rx.recv().await {
@@ -284,13 +286,17 @@ async fn exec(req: Value, mut s: UnixStream) {
         let _ = wr.shutdown().await;
     });
     let code = if req["tty"] == true {
-        exec_tty(&req, pid, &user, rd, tx.clone()).await
+        exec_tty(&req, pid, &user, &mut rd, tx.clone()).await
     } else {
-        exec_pipes(&req, pid, &user, rd, tx.clone()).await
+        exec_pipes(&req, pid, &user, &mut rd, tx.clone()).await
     };
     let _ = tx.send((EXIT, code.to_be_bytes().to_vec())).await;
     drop(tx);
     let _ = writer.await;
+    // A short command ends before all of its input is here. If that stayed unread, closing the connection would take
+    // the output along.
+    let mut rest = [0; 4096];
+    let _ = tokio::time::timeout(FAREWELL, async { while rd.read(&mut rest).await.is_ok_and(|n| n > 0) {} }).await;
 }
 
 async fn exec_tty<R: AsyncRead + Unpin>(req: &Value, pid: i32, user: &str, mut rd: R, tx: mpsc::Sender<(u8, Vec<u8>)>) -> i32 {

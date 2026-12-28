@@ -137,7 +137,17 @@ fn sorted(d: &Docker) -> Vec<&Value> {
     v
 }
 
-/// The containers that run, as far as Docker has said.
+/// Tells whenever anything of it changes.
+pub fn changes() -> watch::Receiver<u64> {
+    CHANGED.subscribe()
+}
+
+/// The containers that run, newest first. Those of pods are Kubernetes' business.
+pub fn containers() -> Vec<Value> {
+    sorted(&DOCKER.lock().unwrap()).into_iter().filter(|c| !is_pods(c)).cloned().collect()
+}
+
+/// The IDs of all containers that run, as far as Docker has said.
 pub fn running_ids() -> Vec<String> {
     DOCKER.lock().unwrap().containers.keys().cloned().collect()
 }
@@ -286,7 +296,7 @@ pub async fn watch_docker(on_change: impl Fn(&[Value])) {
             }
             let mut change = Change::all();
             while apply(&change).await {
-                let containers: Vec<Value> = sorted(&DOCKER.lock().unwrap()).into_iter().filter(|c| !is_pods(c)).cloned().collect();
+                let containers = containers();
                 on_change(&containers);
                 // The way in must be open before the Mac hears about the port.
                 let direct = crate::ports::publish(&containers).await;
@@ -347,6 +357,7 @@ fn snapshot() -> String {
         "machines": machines::list(),
         "ports": machines::ports(),
         "k8s": k8s::summary(d.containers.values()),
+        "domains": crate::own::domains(),
     })
     .to_string()
 }

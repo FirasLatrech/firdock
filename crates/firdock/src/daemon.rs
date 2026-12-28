@@ -4,6 +4,7 @@ use crate::ports::{self, Ports};
 use crate::problems::Problems;
 use crate::pulse::{Ended, Pulse};
 use crate::settings::Settings;
+use crate::network::Network;
 use crate::{comeback, disk, dns, home, lend, localhost, relay};
 use crate::vm::{self, Config, Vm};
 use crate::watch::{Batch, Watches};
@@ -820,8 +821,25 @@ async fn all_lists(engine: &Engine, guest: &Guest, lists: &Lists) -> Option<Valu
     lists.get(Some(&vm), &g, &kinds).await
 }
 
-// Every name under the suffix points at the VM, where the edge proxy picks the container.
-async fn dns_server(ip: &Address) -> std::io::Result<()> {
+/// The address that a container or machine has here itself (crates/agent/src/own.rs). An exact name comes first, then
+/// wildcards from the most specific one down.
+fn own_address(domains: &Value, name: &str) -> Option<Ipv4Addr> {
+    let find = |d: &str| domains[d].as_str()?.parse().ok();
+    find(name).or_else(|| {
+        let mut rest = name;
+        while let Some((_, parent)) = rest.split_once('.') {
+            if let Some(ip) = find(&format!("*.{parent}")) {
+                return Some(ip);
+            }
+            rest = parent;
+        }
+        None
+    })
+}
+
+// Every name under the suffix leads to the VM, where the edge proxy picks the container, unless it's one of a container
+// that has an address of its own.
+async fn dns_server(ip: &Address, guest: &Guest) -> std::io::Result<()> {
     let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, crate::channel::dns_port())).await?;
     let mut buf = [0u8; 1500];
     loop {
@@ -829,6 +847,7 @@ async fn dns_server(ip: &Address) -> std::io::Result<()> {
         let now = *ip.borrow();
         if let (Some((name, end, qtype)), Some(ip)) = (dns::question(&buf[..n]), now) {
             if dns::is_local(&name) {
+                let ip = own_address(&guest.borrow()["domains"], &name).unwrap_or(ip);
                 let _ = s.send_to(&dns::answer(&buf[..n], end, qtype, ip.octets()), peer).await;
             }
         }
@@ -1057,6 +1076,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
         docker: engine.docker_wanted.load(Ordering::SeqCst),
         docker_sock: p.docker_sock.clone(),
         proxies: lender.proxies(),
+        network: if settings.is("network", "shared") { None } else { Network::make(&p.home, settings.chosen_network()) },
     };
     // What the last VM said stays, because it may tell why it ended.
     let _ = std::fs::rename(&p.console_log, crate::log::old(&p.console_log));
@@ -1131,11 +1151,12 @@ pub async fn run(p: Paths) -> Result<(), String> {
     tokio::spawn(localhost::serve(vm.clone()));
     let ip = engine.ip.subscribe();
     tokio::spawn(watch_ports(vm.clone(), engine.clone(), ip.clone(), guest.clone()));
+    let names = guest.clone();
     // Something else may hold the port for now, so keep trying instead of losing domains until restart.
     tokio::spawn(async move {
         let mut logged = false;
         loop {
-            if let Err(e) = dns_server(&ip).await {
+            if let Err(e) = dns_server(&ip, &names).await {
                 if !logged {
                     eprintln!("DNS server: {e}");
                     logged = true;
@@ -1289,6 +1310,14 @@ mod tests {
         assert_eq!(request_path(b"POST /v1.47/containers/create HTTP/1.1\r\n"), None);
         assert_eq!(request_path(b"\xff\xfe"), None);
         assert_eq!(request_path(b"GET"), None);
+    }
+
+    #[test]
+    fn names_lead_to_the_container_that_has_them() {
+        let domains = serde_json::json!({"db.firdock.local": "192.168.215.9", "*.firdock.local": "192.168.215.10", "*.db.firdock.local": "192.168.215.11"});
+        let to = |name: &str| own_address(&domains, name).map(|ip| ip.octets()[3]);
+        assert_eq!([to("db.firdock.local"), to("web.firdock.local"), to("a.b.db.firdock.local"), to("firdock.local")], [Some(9), Some(10), Some(11), None]);
+        assert_eq!(own_address(&Value::Null, "db.firdock.local"), None, "the VM has no network of its own");
     }
 
     #[test]

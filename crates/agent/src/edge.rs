@@ -56,9 +56,6 @@ fn build_table(containers: &[Value]) -> HashMap<String, Route> {
     for c in containers {
         let labels = &c["Labels"];
         let label = |k: &str| labels[k].as_str();
-        if label("com.docker.compose.oneoff") == Some("True") {
-            continue;
-        }
         // Host-network containers listen in the VM's own namespace.
         let host_network = c["HostConfig"]["NetworkMode"] == "host";
         let ip = c["NetworkSettings"]["Networks"].as_object().and_then(|n| {
@@ -78,30 +75,31 @@ fn build_table(containers: &[Value]) -> HashMap<String, Route> {
             Some(p) => vec![p],
             None => ordered_ports(exposed),
         };
-        let mut add = |name: String, ports: Vec<u16>| {
-            table.insert(name.to_lowercase(), Route { ip: ip.clone(), ports });
-        };
-        match (label("com.docker.compose.project"), label("com.docker.compose.service")) {
-            (Some(project), Some(service)) => add(format!("{service}.{project}.{SUFFIX}"), ports.clone()),
-            _ => {
-                if let Some(name) = c["Names"][0].as_str() {
-                    add(format!("{}.{SUFFIX}", name.trim_start_matches('/')), ports.clone());
-                }
-            }
-        }
-        for d in label("dev.firdock.domains").unwrap_or("").split([',', '\n']).map(str::trim) {
-            match d.split_once('@') {
-                Some((name, port)) => {
-                    if let Ok(p) = port.parse() {
-                        add(name.to_string(), vec![p]);
-                    }
-                }
-                None if !d.is_empty() => add(d.to_string(), ports.clone()),
-                None => {}
-            }
+        for (name, port) in domains(c) {
+            table.insert(name.to_lowercase(), Route { ip: ip.clone(), ports: port.map_or(ports.clone(), |p| vec![p]) });
         }
     }
     table
+}
+
+/// The domains of a container, some with a port of their own.
+pub fn domains(c: &Value) -> Vec<(String, Option<u16>)> {
+    let label = |k: &str| c["Labels"][k].as_str();
+    if label("com.docker.compose.oneoff") == Some("True") {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    match (label("com.docker.compose.project"), label("com.docker.compose.service")) {
+        (Some(project), Some(service)) => all.push((format!("{service}.{project}.{SUFFIX}"), None)),
+        _ => all.extend(c["Names"][0].as_str().map(|name| (format!("{}.{SUFFIX}", name.trim_start_matches('/')), None))),
+    }
+    for d in label("dev.firdock.domains").unwrap_or("").split([',', '\n']).map(str::trim).filter(|d| !d.is_empty()) {
+        match d.split_once('@') {
+            Some((name, port)) => all.extend(port.parse().ok().map(|p| (name.to_string(), Some(p)))),
+            None => all.push((d.to_string(), None)),
+        }
+    }
+    all
 }
 
 // Exact match first, then wildcards from the most specific parent down.
@@ -383,6 +381,16 @@ fn allowed(peer: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_add_domains() {
+        let c = serde_json::json!({"Names": ["/Web"], "Labels": {"dev.firdock.domains": "a.firdock.local, *.b.firdock.local,\nc.firdock.local@8080,d@x"}});
+        let all: Vec<_> = domains(&c).into_iter().map(|(d, p)| format!("{d} {}", p.unwrap_or(0))).collect();
+        assert_eq!(all, ["Web.firdock.local 0", "a.firdock.local 0", "*.b.firdock.local 0", "c.firdock.local 8080"]);
+        let service = serde_json::json!({"Names": ["/shop-db-1"], "Labels": {"com.docker.compose.project": "shop", "com.docker.compose.service": "db"}});
+        assert_eq!(domains(&service), [("db.shop.firdock.local".to_string(), None)]);
+        assert!(domains(&serde_json::json!({"Names": ["/x"], "Labels": {"com.docker.compose.oneoff": "True"}})).is_empty());
+    }
 
     #[test]
     fn a_request_can_become_the_last_one() {

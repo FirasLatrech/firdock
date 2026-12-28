@@ -19,6 +19,7 @@ mod log;
 mod machine;
 mod macos;
 mod moves;
+mod network;
 mod owner;
 mod reset;
 mod settings;

@@ -29,8 +29,20 @@ ip link set lo up
 ip link set eth0 up
 # Nothing else would start these two again if they ended.
 keep() { while :; do "$@"; sleep 2; done; }
-# Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
-keep udhcpc -f -i eth0 -S -s /usr/share/udhcpc/firdock.script &
+# With a network of its own (crates/firdock/src/network.rs) the VM knows its address. The Mac sees 254 of them there.
+# Here it's just the two of us, and all others lead inwards, so this VM answers for them. Where each of them goes is up
+# to the agent (crates/agent/src/own.rs).
+own=$(sed -n 's/.*firdock\.net=\([0-9.]*\).*/\1/p' /proc/cmdline)
+if [ -n "$own" ]; then
+    ip addr add "$own/30" dev eth0
+    ip route add default via "${own%.*}.1" dev eth0
+    echo "nameserver ${own%.*}.1" > /run/resolv.conf
+    echo 0 > /proc/sys/net/ipv4/neigh/eth0/proxy_delay
+    echo 1 > /proc/sys/net/ipv4/conf/eth0/proxy_arp
+else
+    # Everything that needs the VM's address waits for it by itself, so the rest needn't wait here.
+    keep udhcpc -f -i eth0 -S -s /usr/share/udhcpc/firdock.script &
+fi
 # Compressed swap: cold memory shrinks inside the VM instead of making the VM grow, which macOS
 # never takes back. 2 GiB of swap space costs about 8 MB of tables and holds up to 768 MB compressed.
 {
@@ -66,6 +78,7 @@ ip addr add 198.19.250.1/24 dev firdock0
 # tell which one to use.
 ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
+[ -z "$own" ] || ip route add "${own%.*}.0/24" dev firdock0
 # FIRDOCK-GATEWAY is for containers only
 # (crates/agent/src/gateway.rs).
 iptables-restore <<RULES

@@ -14,6 +14,7 @@ mod mac;
 mod machines;
 mod macsock;
 mod netlink;
+mod own;
 mod ports;
 mod queue;
 mod proxy;
@@ -208,6 +209,10 @@ fn dockerd_args() -> Vec<String> {
     }
     if !s.text.contains("\"host-gateway-ip") {
         args.extend(["--host-gateway-ip".to_string(), localhost::ADDRESS.to_string()]);
+    }
+    // The rules of own.rs count for iptables only.
+    if s.text.contains("nftables") && !s.text.contains("\"bridge-accept-fwmark\"") {
+        args.extend(["--bridge-accept-fwmark".to_string(), format!("{:#x}", own::MARK)]);
     }
     // Someone who names their own containerd gets it. Naming ours as well would stop dockerd starting.
     if !s.containerd {
@@ -816,6 +821,7 @@ async fn agent() {
     std::thread::spawn(guard_memory);
     std::thread::spawn(space::begin);
     tokio::spawn(machines::start_autostart());
+    tokio::spawn(own::follow());
     k8s::load();
     tokio::spawn(k8s::run());
     listen(PORT_CONTROL, control);

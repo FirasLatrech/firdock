@@ -3,6 +3,7 @@
 // Each can also be given for one start as a variable, FIRDOCK_MEMORY_GIB for memory_gib, and that one wins. A
 // value that can't be right never keeps the VM from starting: the next best takes its place, and that's reported.
 use serde_json::{json, Map, Value};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "config.json";
@@ -13,6 +14,7 @@ enum Kind {
     /// The first one is the default, and the one that's safe.
     Choice(&'static [&'static str]),
     Switch,
+    Network,
 }
 
 pub struct Setting {
@@ -21,12 +23,13 @@ pub struct Setting {
     kind: Kind,
 }
 
-pub const ALL: [Setting; 6] = [
+pub const ALL: [Setting; 7] = [
     Setting { name: "memory_gib", about: "The most memory the VM may take, in GiB", kind: Kind::Number(1, memory, || (memory() / 2).clamp(1, 8)) },
     Setting { name: "cpus", about: "How many processors it may use", kind: Kind::Number(1, processors, processors) },
     Setting { name: "idle_secs", about: "After how many seconds with nothing running it sleeps, 0 for never", kind: Kind::Number(0, || 604_800, || 90) },
     Setting { name: "disk_gib", about: "How big its disk may get, in GiB. It can be made bigger later, but not smaller", kind: Kind::Number(8, || 16_384, || 128) },
     Setting { name: "disk_sync", about: "full keeps every write through a power cut, fsync is faster and may lose the last ones", kind: Kind::Choice(&["full", "fsync"]) },
+    Setting { name: "network", about: "The VM's network: auto for one of its own, addresses like 192.168.77.0 to choose them, or shared for the one of all VMs. An older macOS than 26 only has that one", kind: Kind::Network },
     Setting { name: "check_updates", about: "Whether the app looks for updates by itself", kind: Kind::Switch },
 ];
 
@@ -54,6 +57,7 @@ impl Setting {
             Kind::Number(_, _, default) => json!(default()),
             Kind::Choice(all) => json!(all[0]),
             Kind::Switch => json!(true),
+            Kind::Network => json!("auto"),
         }
     }
 
@@ -62,6 +66,7 @@ impl Setting {
             Kind::Number(least, most, _) => format!("a whole number from {least} to {}", most()),
             Kind::Choice(all) => all.join(" or "),
             Kind::Switch => "on or off".into(),
+            Kind::Network => "auto, shared, or a private network that ends in .0, like 192.168.77.0".into(),
         }
     }
 
@@ -70,7 +75,7 @@ impl Setting {
         let text = text.trim();
         self.check(&match self.kind {
             Kind::Number(..) => json!(text.parse::<u64>().ok()?),
-            Kind::Choice(_) => json!(text),
+            Kind::Choice(_) | Kind::Network => json!(text.trim_end_matches("/24")),
             Kind::Switch => json!(match text {
                 "on" | "true" | "yes" | "1" => true,
                 "off" | "false" | "no" | "0" => false,
@@ -84,6 +89,7 @@ impl Setting {
             Kind::Number(least, most, _) => v.as_u64().is_some_and(|n| (least..=most()).contains(&n)),
             Kind::Choice(all) => v.as_str().is_some_and(|c| all.contains(&c)),
             Kind::Switch => v.is_boolean(),
+            Kind::Network => v.as_str().is_some_and(|n| matches!(n, "auto" | "shared") || n.parse().is_ok_and(|n: Ipv4Addr| n.is_private() && n.octets()[3] == 0)),
         };
         fine.then(|| v.clone())
     }
@@ -93,7 +99,7 @@ impl Setting {
         match self.kind {
             Kind::Number(least, most, _) => (v["least"], v["most"]) = (json!(least), json!(most())),
             Kind::Choice(all) => v["choices"] = json!(all),
-            Kind::Switch => {}
+            Kind::Switch | Kind::Network => {}
         }
         v
     }
@@ -189,13 +195,18 @@ impl Settings {
         self.values[name] == value
     }
 
+    /// The network that someone has chosen for the VM.
+    pub fn chosen_network(&self) -> Option<Ipv4Addr> {
+        self.values["network"].as_str()?.parse().ok()
+    }
+
     pub fn get(&self, name: &str) -> &Value {
         &self.values[name]
     }
 
     /// What a VM was started with, so it can be told what a restart would change.
     pub fn of_vm(&self) -> Value {
-        json!({"memory_gib": self.get("memory_gib"), "cpus": self.get("cpus"), "disk_sync": self.get("disk_sync"), "refused": self.refused})
+        json!({"memory_gib": self.get("memory_gib"), "cpus": self.get("cpus"), "disk_sync": self.get("disk_sync"), "network": self.get("network"), "refused": self.refused})
     }
 
     pub fn list(&self) -> Value {
@@ -317,6 +328,9 @@ mod tests {
             assert_eq!(x.read(&word(&x.default())), Some(x.default()), "{}", x.name);
         }
         assert_eq!(find("memory_gib").unwrap().read("6GB"), None);
+        let network = |s: &str| find("network").unwrap().read(s);
+        assert_eq!((network("10.7.0.0/24"), network("shared")), (Some(json!("10.7.0.0")), Some(json!("shared"))));
+        assert!(["8.8.8.0", "192.168.1.1", "192.168.1", "mine", ""].iter().all(|n| network(n).is_none()));
         assert_eq!(find("check_updates").unwrap().read("off"), Some(json!(false)));
     }
 }
