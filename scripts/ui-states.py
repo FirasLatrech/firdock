@@ -66,7 +66,7 @@ def use_some(e):
 
 
 def activity(a, e):
-    a.do("key cmd-7")
+    a.do("key cmd-8")
     a.says("activity with nothing running", "Docker engine", "Containers and machines show up here", sizes=True)
     e.containers = [container("web", "nginx:alpine", ip="172.17.0.2", ports=[(8080, 80)])]
     e.uses[e.containers[0]["Id"]] = (34, 90 << 20, 1e5, 8e5)
@@ -96,14 +96,14 @@ def activity(a, e):
     a.wait("ubuntu 26.04")
     a.do("click ubuntu")
     a.says("machine page", "of 12 cores", "26.04", sizes=True)
-    a.do("key cmd-7")
+    a.do("key cmd-8")
     a.do("key cmd-f")
     a.do("type loose-3")
     time.sleep(0.5)
     # The first one is what was typed.
     a.do('click "loose-3" 2')
     a.says("container page", "of 12 cores", "no limit", "Status", sizes=True)
-    a.do("key cmd-7")
+    a.do("key cmd-8")
     asked = len(e.asked)
     a.do("key cmd-2")
     time.sleep(3)
@@ -114,7 +114,7 @@ def activity(a, e):
     e.containers, e.machines = [container("web", "nginx:alpine", ip="172.17.0.2")], []
     e.changed()
     time.sleep(8)
-    a.do("key cmd-7")
+    a.do("key cmd-8")
     a.says("activity while measuring", "…", "web")
     e.slow.clear()
     e.old = True

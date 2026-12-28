@@ -186,6 +186,7 @@ impl Root {
             Section::Machines => self.machine_items(id, cx),
             Section::Networks => self.network_menu(id, cx),
             Section::Builds => self.build_items(id, cx),
+            Section::Kubernetes => self.cluster_menu(id, cx),
             _ => Vec::new(),
         }
     }

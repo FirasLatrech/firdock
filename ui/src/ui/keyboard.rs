@@ -152,7 +152,8 @@ impl Root {
             (Section::Volumes, _) => &[(Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Machines, _) => &[(Tab::Terminal, "Terminal"), (Tab::Files, "Files"), (Tab::Info, "Info")],
             (Section::Builds, _) => &[(Tab::Steps, "Steps"), (Tab::Logs, "Log"), (Tab::Info, "Info")],
-            (Section::Images | Section::Networks | Section::Activity | Section::Settings | Section::CleanUp, _) => &[],
+            (Section::Kubernetes, Some(Row::Kube(key))) if self.is_pod(&key) => &[(Tab::Logs, "Logs"), (Tab::Info, "Info")],
+            (Section::Kubernetes | Section::Images | Section::Networks | Section::Activity | Section::Settings | Section::CleanUp, _) => &[],
         }
     }
 
@@ -231,7 +232,11 @@ impl Root {
     }
 
     pub(super) fn shows_logs(&self) -> bool {
-        self.engine == Engine::Running && self.section == Section::Containers && self.tab == Tab::Logs && self.current().is_some()
+        let with_log = match self.current() {
+            Some(Row::Kube(key)) => self.is_pod(&key),
+            row => self.section == Section::Containers && row.is_some(),
+        };
+        self.engine == Engine::Running && self.tab == Tab::Logs && with_log
     }
 
     fn refresh_all(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -272,6 +277,8 @@ impl Root {
     fn open_in_browser(&mut self, _: &OpenInBrowser, _: &mut Window, _: &mut Context<Self>) {
         if let Some(c) = self.current_container() {
             crate::mac::open(&details::front_door(c));
+        } else if let Some(door) = self.cluster_door() {
+            crate::mac::open(&door);
         }
     }
 
@@ -324,7 +331,7 @@ impl Root {
             .when(runs.is_some(), |d| d.on_action(cx.listener(Self::start_stop)))
             .when(runs == Some(true), |d| d.on_action(cx.listener(Self::restart)))
             .when(shell, |d| d.on_action(cx.listener(|t, _: &OpenShell, window, cx| t.show_tab(Tab::Terminal, window, cx))))
-            .when(runs == Some(true) && self.current_container().is_some(), |d| d.on_action(cx.listener(Self::open_in_browser)))
+            .when(runs == Some(true) && self.current_container().is_some() || on && self.cluster_door().is_some(), |d| d.on_action(cx.listener(Self::open_in_browser)))
             .when(logs, |d| {
                 d.on_action(cx.listener(|t, _: &ToggleWrap, _, cx| t.logs.update(cx, |l, cx| l.toggle_wrap(cx))))
                     .on_action(cx.listener(|t, _: &ToggleTimes, _, cx| t.logs.update(cx, |l, cx| l.toggle_clock(cx))))
@@ -350,6 +357,7 @@ impl Root {
                 self.confirm = Some(Confirm { title: format!("Delete the machine {m}?"), body: "Everything in it is deleted for good. Files in your Mac folders stay.".into(), action: Action::DeleteMachine(m.clone()) });
             }
             Row::Network(id) => return self.ask_to_delete_network(id, cx),
+            Row::Kube(key) => return self.ask_delete_pod(key, cx),
             Row::Build(id) => {
                 if let Some(b) = self.builds.get(id).filter(|b| b.ended.is_some()) {
                     self.confirm = Some(Confirm { title: format!("Delete the build of {} from the history?", b.name()), body: "Its steps and its log are deleted. What it made stays.".into(), action: Action::DeleteBuild(id.clone()) });

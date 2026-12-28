@@ -24,6 +24,7 @@ use std::time::Duration;
 mod actions;
 mod activity;
 mod builds;
+mod cluster;
 mod containers;
 mod controls;
 mod details;
@@ -71,6 +72,7 @@ const ERROR_FOR: Duration = Duration::from_secs(12);
 const IMPORT_MARGIN: u64 = 5_000_000_000;
 const DISTROS: [&str; 12] = ["ubuntu", "debian", "fedora", "alpine", "arch", "rocky", "alma", "opensuse", "kali", "void", "devuan", "gentoo"];
 
+/// In the order they're remembered in, so a new one comes last.
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
     Containers,
@@ -82,16 +84,18 @@ enum Section {
     Activity,
     CleanUp,
     Settings,
+    Kubernetes,
 }
 
-/// The sections in the order of the sidebar, which is also the order of their keys, ⌘1 to ⌘9.
-const SECTIONS: [(Section, &str, &str); 9] = [
+/// The sections in the order of the sidebar, which is also the order of their keys, ⌘1 to ⌘9. The settings have ⌘,.
+const SECTIONS: [(Section, &str, &str); 10] = [
     (Section::Containers, "box", "Containers"),
     (Section::Images, "layers", "Images"),
     (Section::Volumes, "drive", "Volumes"),
     (Section::Networks, "network", "Networks"),
     (Section::Builds, "hammer", "Builds"),
     (Section::Machines, "monitor", "Machines"),
+    (Section::Kubernetes, "wheel", "Kubernetes"),
     (Section::Activity, "activity", "Activity"),
     (Section::CleanUp, "clean", "Clean up"),
     (Section::Settings, "settings", "Settings"),
@@ -164,6 +168,7 @@ enum Action {
     LeaveNetwork(String, String),
     DeleteBuild(String),
     DeleteBuildCache,
+    DeletePod(String),
 }
 
 impl Action {
@@ -285,6 +290,7 @@ pub struct Root {
     activity: activity::Activity,
     networks: networks::Networks,
     builds: builds::Builds,
+    cluster: cluster::Cluster,
     /// Brand logos by image: None while unknown or when there is none.
     logos: HashMap<String, Option<&'static str>>,
     setup: settings::State,
@@ -375,7 +381,7 @@ impl Root {
             dialog_focus: cx.focus_handle().tab_stop(true),
             dialog_open: false,
             before_dialog: None,
-            section: SECTIONS.get(memory.section).map_or(Section::Containers, |s| s.0),
+            section: SECTIONS.iter().find(|s| s.0 as usize == memory.section).map_or(Section::Containers, |s| s.0),
             engine: Engine::Checking,
             ip: String::new(),
             containers: Vec::new(),
@@ -394,6 +400,7 @@ impl Root {
             file_scroll: UniformListScrollHandle::new(),
             networks: networks::Networks::with(selected(4)),
             builds: builds::Builds::with(selected(5)),
+            cluster: cluster::Cluster::with(selected(6)),
             activity: Default::default(),
             tab: TABS.get(memory.tab).copied().unwrap_or(Tab::Logs),
             logs,
@@ -449,10 +456,10 @@ impl Root {
         let logs = self.logs.read(cx).pane.read(cx);
         let (wrap, times) = (logs.wraps(), logs.has_clock());
         let m = &mut self.memory;
-        m.section = SECTIONS.iter().position(|s| s.0 == self.section).unwrap_or(0);
+        m.section = self.section as usize;
         m.tab = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
         let project = self.selected_project.as_ref().map(|p| format!("project:{p}"));
-        m.selected = vec![self.selected.clone().or(project), self.selected_image.clone(), self.selected_volume.clone(), self.selected_machine.clone(), self.networks.selected.clone(), self.builds.selected.clone()];
+        m.selected = vec![self.selected.clone().or(project), self.selected_image.clone(), self.selected_volume.clone(), self.selected_machine.clone(), self.networks.selected.clone(), self.builds.selected.clone(), self.cluster.selected.clone()];
         m.list_width = Some(self.list_width);
         m.folded = self.collapsed.iter().cloned().collect();
         m.folded.sort();
@@ -476,8 +483,13 @@ impl Root {
     fn watch_status(&self, mut events: UnboundedReceiver<()>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             while futures::FutureExt::now_or_never(events.next()).is_some_and(|e| e.is_some()) {}
-            let now = cx.background_spawn(async { data::overview() }).await;
-            let Ok(settled) = this.update(cx, |r, cx| r.take_overview(now, cx)) else { return };
+            let (now, cluster) = cx.background_spawn(async { (data::overview(), crate::cluster::look()) }).await;
+            let settled = this.update(cx, |r, cx| {
+                let settled = r.take_overview(now, cx);
+                r.take_cluster(cluster, cx);
+                settled
+            });
+            let Ok(settled) = settled else { return };
             if news_or(&mut events, if settled { patience() } else { POLL }, cx).await.is_none() {
                 return;
             }
@@ -722,6 +734,7 @@ impl Root {
             Action::LeaveNetwork(network, container) => self.leave_network(network, container, cx),
             Action::DeleteBuild(id) => self.forget_build(id, cx),
             Action::DeleteBuildCache => self.delete_build_cache(cx),
+            Action::DeletePod(key) => self.delete_pod(&key, cx),
         }
         cx.notify();
     }
@@ -782,6 +795,7 @@ impl Root {
                 .into_any_element(),
             Section::Networks => self.render_networks(window, cx),
             Section::Builds => self.render_builds(window, cx),
+            Section::Kubernetes => self.render_cluster(window, cx),
             _ => self.render_rows(window, cx),
         }
     }
@@ -878,6 +892,7 @@ impl Root {
                 Some(b) => self.render_build(b, cx),
                 None => nothing("hammer", "Select a build to see its steps, its log and what went wrong."),
             },
+            Section::Kubernetes => self.render_cluster_page(window, cx),
             Section::Activity => div().into_any_element(),
             Section::Settings => div().into_any_element(),
         }
@@ -1172,13 +1187,18 @@ impl Render for Root {
         self.follow_dialogs(window, cx);
         let room = f32::from(window.viewport_size().width) - sidebar_width(window) - PAGE_WIDTH;
         let list_width = self.list_width.min(room.max(LIST_LEAST));
-        // Settings and the clean-up have no list, and take its place as well.
-        let with_list = !matches!(self.section, Section::Settings | Section::CleanUp);
+        // Settings and the clean-up have no list, and take its place as well. So does a cluster with nothing in it.
+        let with_list = match self.section {
+            Section::Settings | Section::CleanUp => false,
+            Section::Kubernetes => self.cluster.has_list() || self.engine != Engine::Running,
+            _ => true,
+        };
         self.page_width = room + PAGE_WIDTH - if with_list { list_width } else { 0. };
         let sidebar = self.render_sidebar(window, cx);
         self.leave_builds();
         // What uses the CPU takes the whole page. Until there is an engine, it's like the others.
         let pages: Vec<AnyElement> = if self.section == Section::Activity && self.engine == Engine::Running {
+        self.leave_cluster();
             vec![self.render_activity(window, cx)]
         } else {
             let list = with_list.then(|| self.render_list_pane(list_width, window, cx).into_any_element());

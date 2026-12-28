@@ -117,7 +117,7 @@ impl Root {
             Row::Machine(name) => self.selected_machine = Some(name.clone()),
             Row::Network(id) => self.networks.selected = Some(id.clone()),
             Row::Build(id) => self.builds.selected = Some(id.clone()),
-            Row::Kube(key) => self.cluster.selected = Some(key.clone()),
+            Row::Kube(key) => self.cluster.select(key),
             Row::Pull(id) => (self.selected_image, self.actions.pull) = (None, id.parse().ok()),
             Row::Making => {}
         }

@@ -102,6 +102,7 @@ impl Root {
                     Row::Image(id) => self.images.iter().find(|i| i.id == *id).map_or(String::new(), |i| i.name.clone()),
                     Row::Network(_) => self.network().map_or(String::new(), |n| n.name),
                     Row::Build(_) => self.build().map_or(String::new(), |b| format!("the build of {}", b.name())),
+                    Row::Kube(key) => key.rsplit('/').next().unwrap_or_default().to_string(),
                     other => other.key().to_string(),
                 };
                 let runs = self.current_runs();
@@ -118,7 +119,12 @@ impl Root {
                         add(370, &format!("Open a terminal in {label}"), command("shell", format!("Open a terminal in {label}"), Box::new(OpenShell)));
                     }
                 }
-                add(300, &format!("Delete {label}"), command("delete", format!("Delete {label}…"), Box::new(Delete)));
+                if self.cluster_door().is_some() {
+                    add(380, &format!("Open {label} in the browser"), command("globe", format!("Open {label} in the browser"), Box::new(OpenInBrowser)));
+                }
+                if !matches!(&row, Row::Kube(key) if !self.is_pod(key)) {
+                    add(300, &format!("Delete {label}"), command("delete", format!("Delete {label}…"), Box::new(Delete)));
+                }
             }
             for c in &self.containers {
                 let id = c.id.clone();
@@ -158,6 +164,10 @@ impl Root {
                     let pick = Row::Network(id);
                     add(10, &name, hit("network", name.clone(), "network", Rc::new(move |t, window, cx| t.go_to(Section::Networks, &pick, window, cx))));
                 }
+                for (key, name, what) in self.cluster.names() {
+                    let pick = Row::Kube(key);
+                    add(20, &name, hit("wheel", name.clone(), &what, Rc::new(move |t, window, cx| t.go_to(Section::Kubernetes, &pick, window, cx))));
+                }
                 for v in &self.volumes {
                     let pick = Row::Volume(v.name.clone());
                     add(10, &v.name, hit("drive", v.name.clone(), "volume", Rc::new(move |t, window, cx| t.go_to(Section::Volumes, &pick, window, cx))));
@@ -174,6 +184,11 @@ impl Root {
             add(0, "Open a Compose file project", hit("folder", "Open a Compose file…".into(), "", Rc::new(|t, _, cx| t.choose_compose_file(cx))));
             add(0, "New volume create", hit("drive", "New volume…".into(), "", Rc::new(|t, window, cx| t.open_empty_volume(window, cx))));
             add(0, "Import from OrbStack Docker Desktop", command("download", "Import from another app…".into(), Box::new(ImportWork)));
+            let (run, what) = if self.cluster.is_on() { ("Stop", "stop") } else { ("Start", "start") };
+            add(0, &format!("{run} Kubernetes cluster kubectl"), hit(if what == "stop" { "stop" } else { "play" }, format!("{run} Kubernetes"), "", Rc::new(move |t, _, cx| {
+                t.open_section(Section::Kubernetes, cx);
+                t.change_cluster(what, cx)
+            })));
             add(0, "Refresh reload", command("refresh", "Refresh".into(), Box::new(Refresh)));
             add(0, "Show what uses the CPU top stats network disk", hit("activity", "Show what uses the CPU".into(), "", Rc::new(|t, _, cx| t.open_section(Section::Activity, cx))));
             add(0, "Show memory use RAM", hit("activity", "Show memory use".into(), "", Rc::new(|t, _, cx| if !t.resources { t.toggle_resources(cx) })));

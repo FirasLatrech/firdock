@@ -103,6 +103,7 @@ impl Root {
             Section::Containers => Root::new_items,
             Section::Images => Root::new_image_items,
             Section::Volumes => Root::new_volume_items,
+            Section::Kubernetes => return self.cluster_button(cx),
             _ => return None,
         };
         let root = cx.entity();
@@ -147,7 +148,6 @@ impl Root {
             },
             cx,
         );
-    }
         // Once it has finished by itself there's nothing left to ask, and a log out may be waiting.
         cx.spawn(async move |this, cx| {
             idle(cx).await;
@@ -159,6 +159,7 @@ impl Root {
             });
         })
         .detach();
+    }
 
     /// Every job gets to tidy up: a half copied volume is deleted, and a container that was being updated is back.
     fn stop_and_quit(&mut self, askers: Vec<oneshot::Sender<bool>>, cx: &mut Context<Self>) {
@@ -517,7 +518,6 @@ pub(super) mod tests {
         }
         panic!("the job still runs");
     }
-}
 
     /// The Dock and macOS ask from outside, and may be waiting.
     #[::core::prelude::v1::test]
@@ -548,3 +548,4 @@ pub(super) mod tests {
         }
         panic!("nobody heard the yes");
     }
+}

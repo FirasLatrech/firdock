@@ -1,6 +1,7 @@
 #![allow(unexpected_cfgs)] // objc 0.2 macros
 mod builds;
 mod cleanup;
+mod cluster;
 mod commands;
 mod compose;
 mod data;
@@ -57,7 +58,7 @@ macro_rules! icons {
 icons!(
     "activity", "alert", "arrow_left", "box", "check", "chevron_down", "chevron_right", "chevron_up", "clean", "close", "copy", "delete", "download",
     "drive", "filter", "folder", "globe", "hammer", "layers", "loading", "logo", "monitor", "more", "network", "note", "pause", "play", "plug", "plus",
-    "refresh", "search", "settings", "shell", "stop", "upload", "x"
+    "refresh", "search", "settings", "shell", "stop", "upload", "wheel", "x"
 );
 
 impl AssetSource for Assets {

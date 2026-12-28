@@ -1,11 +1,18 @@
 //! The sidebar and the filter field.
 use super::*;
 
+/// Between two sections.
+const GAP: f32 = 2.;
+
 impl Root {
     /// One section. In a narrow window it's an icon with a small name under it.
-    pub(super) fn nav_row(&self, section: Section, icon_name: &str, label: &str, count: usize, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nav_row(&self, section: Section, icon_name: &str, label: &str, count: usize, narrow: bool, tall: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.section == section;
         let place = SECTIONS.iter().position(|s| s.0 == section).map_or(0, |i| i + 1);
+        // There are more sections than digits, and the settings have a key on every Mac.
+        let key = if section == Section::Settings { "⌘,".to_string() } else { format!("⌘{place}") };
+        let what = if section == Section::Kubernetes { label.to_string() } else { label.to_lowercase() };
         let color = if selected { text() } else { muted() };
         div()
             .id(SharedString::from(format!("nav-{label}")))
@@ -15,17 +22,17 @@ impl Root {
             .when(selected, |d| d.bg(white(0.07)))
             .when(!selected, |d| d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.07))))
             .when(narrow, |d| {
-                d.flex_col().justify_center().h(px(48.)).gap(px(2.)).child(icon(icon_name, 17.).text_color(color)).child(div().text_size(px(10.)).line_height(px(13.)).text_color(color).child(label.to_string()))
+                d.flex_col().justify_center().h(px(tall)).gap(px(2.)).child(icon(icon_name, 17.).text_color(color)).child(div().text_size(px(10.)).line_height(px(13.)).text_color(color).child(label.to_string()))
             })
             .when(!narrow, |d| {
                 d.gap(px(10.))
                     .px_3()
-                    .h(px(34.))
+                    .h(px(tall))
                     .child(icon(icon_name, 16.).text_color(color))
                     .child(div().flex_1().text_sm().text_color(color).child(label.to_string()))
                     .when(count > 0, |d| d.child(div().text_xs().text_color(muted()).child(data::fmt_count(count))))
             })
-            .tooltip(tip(tip_keys(&format!("Show {}", label.to_lowercase()), &format!("⌘{place}"))))
+            .tooltip(tip(tip_keys(&format!("Show {what}"), &key)))
             .on_click(cx.listener(move |t, _, window, cx| {
                 cx.stop_propagation();
                 t.open_section(section, cx);
@@ -43,12 +50,15 @@ impl Root {
             Section::Images => self.images.len(),
             Section::Volumes => self.volumes.len(),
             Section::Networks => self.networks.own(),
-            Section::Builds | Section::Activity => 0,
+            Section::Builds | Section::Activity | Section::Kubernetes => 0,
             Section::Machines => machines_on,
             Section::Settings => 0,
             Section::CleanUp => 0,
         };
-        let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, cx).into_any_element()).collect();
+        // In a low window they move closer together, so that all of them can be seen. The rest is for what's above and below.
+        let (rest, least, most) = if narrow { (90., 32., 48.) } else { (184., 24., 34.) };
+        let tall = ((f32::from(window.viewport_size().height) - rest) / SECTIONS.len() as f32 - GAP).clamp(least, most);
+        let rows: Vec<AnyElement> = SECTIONS.iter().map(|(s, icon, label)| self.nav_row(*s, icon, label, count(*s), narrow, tall, cx).into_any_element()).collect();
         div()
             .flex()
             .flex_col()
@@ -72,7 +82,7 @@ impl Root {
                         .child(div().text_sm().text_color(text()).child(crate::channel::name())),
                 )
             })
-            .child(self.nav(cx).flex().flex_col().gap(px(2.)).mx(px(if narrow { 6. } else { 7. })).children(rows))
+            .child(self.nav(cx).flex().flex_col().min_h_0().overflow_y_scroll().gap(px(GAP)).mx(px(if narrow { 6. } else { 7. })).children(rows))
             .child(div().flex_1())
             .children(self.work_line(narrow, cx))
             .when(on && !narrow, |d| {

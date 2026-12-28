@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Uses the app's Activity, Networks and Builds screens and its menu from a script, and checks what they say
+"""Uses the app's Activity, Networks, Builds and Kubernetes screens and its menu from a script, and checks what they say
 against Docker. Needs a running engine, and the app built for scripts:
 
   FIRDOCK_HOME=/tmp/x target/release/firdock start
   cargo build --manifest-path ui/Cargo.toml --features drive
   scripts/e2e-ui-activity.py /tmp/x [FOLDER_FOR_PICTURES]
 
-It makes containers, networks and images whose names begin with "e2eui" and deletes them again. With IDLE=1
+It makes containers, networks and images whose names begin with "e2eui" and deletes them again. It also makes a
+Kubernetes cluster, which downloads 85 MB into the VM, unless there is one already. ONLY=networks,kubernetes runs only
+these parts, and APP says where the app is if it isn't in ui/target/debug. With IDLE=1
 it also waits for the VM to fall asleep under each screen, which takes an engine without other containers that
 was started with FIRDOCK_IDLE_SECS=15.
 """
@@ -182,7 +184,7 @@ def activity(a):
     a.on_row(f"{P}-full")
     check("a row leads to the container, with its own graphs", a.has("Status", "of 67 MB at most", "Network"), a.words()[-30:])
     a.sizes("container")
-    a.do("key cmd-7")
+    a.do("key cmd-8")
     a.wait("Outside network")
     a.heading("Name")
     for k in ["cmd-up", "down", "up", "enter"]:
@@ -321,6 +323,153 @@ def menu(a):
     check("the first row leads to Activity", a.has("Outside network", seconds=4))
 
 
+PODS = """
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec: {terminationGracePeriodSeconds: 1, containers: [{name: web, image: "nginx:alpine", imagePullPolicy: IfNotPresent}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: front}
+spec: {type: LoadBalancer, selector: {app: web}, ports: [{port: 18478, targetPort: 80}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: inner}
+spec: {selector: {app: web}, ports: [{port: 80}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: nope}
+spec: {containers: [{name: nope, image: "mirror.gcr.io/library/there-is-no-such-image:v9"}]}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: shop}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: crash, namespace: shop}
+spec:
+  selector: {matchLabels: {app: crash}}
+  template:
+    metadata: {labels: {app: crash}}
+    spec: {terminationGracePeriodSeconds: 1, containers: [{name: crash, image: "alpine:3.23", command: [sh, -c, "echo no database at db; exit 3"]}, {name: side, image: "alpine:3.23", command: [sleep, "9999"]}]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: orders}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+"""
+
+
+def kubectl(*args, stdin=None):
+    r = subprocess.run([f"{ROOT}/target/release/firdock", "kubectl", *args], env=ENV, input=stdin, capture_output=True, text=True)
+    return (r.stdout + r.stderr).strip()
+
+
+def followers():
+    """How many kubectl the app is running to follow the cluster."""
+    return len(subprocess.run(["pgrep", "-P", str(app.pid), "-f", "kubectl get --raw"], capture_output=True, text=True).stdout.split())
+
+
+def kubernetes(a):
+    print("== kubernetes")
+    if state()["k8s"] or os.path.exists(f"{HOME}/k8s/kubeconfig"):
+        return print("     left out: there's a cluster already, and this would delete it")
+    a.do("key cmd-7")
+    check("off, it says what it is and what it costs", a.has("Images you've built are there", "85 MB", "200 MB", "Start Kubernetes"), a.words())
+    a.sizes("k8s-off")
+    a.clicked("Start Kubernetes")
+    check("while it starts it says how far it is", a.has("Downloading Kubernetes", seconds=5), a.words())
+    a.shot("k8s-starting")
+    check("an empty one says what to do", a.has("Nothing in the cluster yet", "kubectl create deployment web", seconds=150), a.words())
+    a.sizes("k8s-empty")
+    kubectl("apply", "-f", "-", stdin=PODS)
+    pod = until(lambda: next((w for w in a.words() if w.startswith("web-")), None), 30)
+    check("pods show up by themselves", pod)
+    check("and say in plain words how they are", a.has("Running · ", "Can't get its image", "Keeps crashing", "Only inside the cluster", "localhost:18478", seconds=60), a.words())
+    a.sizes("k8s-list")
+    a.clicked("nope", "There's no image with this name and tag")
+    check("one without an image has no log, but a reason", a.has("No log yet"), a.words())
+    crash = next(w for w in a.words() if w.startswith("crash-"))
+    a.clicked(crash, "no database at db")
+    check("the log of one that crashes, and how it ended", a.has("ended with exit code 3"), a.words())
+    a.sizes("k8s-crash")
+    a.clicked("Info")
+    check("its containers and what happened", a.has("Part of the deployment crash", "side", "What happened", "It ended soon after its start"), a.words())
+    a.shot("k8s-crash-info")
+    a.do("opened")
+    a.clicked("front", "Pods behind it", pod)
+    a.sizes("k8s-service")
+    a.do('click "localhost:18478" 2')
+    a.do("key cmd-o")
+    opened = json.loads(a.do("opened"))
+    check("a service opens in the browser", opened == ["http://localhost:18478"] * 2, opened)
+    page = until(lambda: subprocess.run(["curl", "-s", "-m", "3", "http://localhost:18478"], capture_output=True, text=True).stdout)
+    check("and answers there", "Welcome to nginx" in page, page)
+    # Left goes from a pod up to its namespace, and once more folds it.
+    a.do(f"click {crash}")
+    a.do("key left")
+    a.do("key left")
+    check("a namespace folds with the keyboard", a.gone(crash, 3) and a.at("shop"), a.words())
+    a.do("key right")
+    check("and unfolds", a.has(crash, seconds=3))
+    a.do("key cmd-k")
+    a.do("type nope")
+    check("the palette finds a pod", a.has("pod · can't get its image", seconds=3), a.words())
+    a.do("key enter")
+    a.do("key cmd-backspace")
+    check("deleting asks first", a.has("Delete the pod nope?", "Nothing makes a new one", seconds=3), a.words())
+    a.do("key enter")
+    check("and does it", until(lambda: "nope" not in kubectl("get", "pods", "-o", "name"), 10) and a.gone("nope", 10), a.words())
+    a.clicked("web-" + pod[4:])
+    a.do("key cmd-backspace")
+    a.wait("The deployment web makes a new one")
+    a.do("key enter")
+    check("one of a deployment is made anew", until(lambda: a.at(pod) is None and any(w.startswith("web-") for w in a.words()), 20), a.words())
+    kubectl("scale", "deployment", "web", "--replicas=3")
+    check("what kubectl does shows up", until(lambda: sum(w.startswith("web-") for w in a.words()) >= 3, 20), a.words())
+    check("it's followed while it's on the screen", followers() >= 2, followers())
+    a.do("key cmd-1")
+    check("and not while something else is", until(lambda: followers() == 0, 5), followers())
+    a.do("key cmd-7")
+    a.wait("web-")
+    config = f"{HOME}/no-mac/home/.kube/config"
+    a.clicked("[More]", "Add to my kubectl")
+    a.clicked("Add to my kubectl", "Use it with kubectl --context")
+    check("it can be added to one's own kubectl", "client-certificate" in open(config).read())
+    a.clicked("[More]", "Take out of my kubectl")
+    a.clicked("Take out of my kubectl", "as it was before")
+    check("and taken out again", "client-certificate" not in open(config).read())
+    a.clicked("[More]", "Stop")
+    a.clicked("Stop", "Kubernetes is stopped", seconds=40)
+    check("stopped, it says that everything is kept", a.has("Everything in the cluster is kept"))
+    a.shot("k8s-stopped")
+    a.clicked("Start")
+    check("and all of it comes back", a.has("Running · ", "localhost:18478", seconds=60), a.words())
+    if os.environ.get("IDLE"):
+        kubectl("delete", "deployment,service,pod", "--all")
+        kubectl("delete", "namespace", "shop")
+        check("an empty cluster on the screen lets the VM sleep", until(lambda: state()["asleep"], 60) and a.has("Nothing runs in the cluster, so the VM is off", seconds=8), a.words())
+        a.shot("k8s-asleep")
+        time.sleep(5)
+        check("looking at it doesn't wake it", state()["asleep"] and followers() == 0)
+        a.clicked("Wake it up")
+        check("until someone asks", a.has("Nothing in the cluster yet", seconds=30) and not state()["asleep"], a.words())
+    a.clicked("[More]", "Delete cluster…")
+    a.clicked("Delete cluster…", "Delete the cluster?")
+    check("deleting names what goes", a.has("Everything in it is deleted for good", "orders"), a.words())
+    a.shot("k8s-delete")
+    a.clicked("Delete cluster", "Start Kubernetes", seconds=60)
+    check("and it's gone", not state()["k8s"] and not os.path.exists(f"{HOME}/k8s"))
+
+
 def asleep(a):
     print("== asleep")
     clean()
@@ -342,17 +491,17 @@ def asleep(a):
 
 
 clean()
-app = subprocess.Popen([f"{ROOT}/ui/target/debug/Firdock"], env={**ENV, "FIRDOCK_UI_DRIVE": f"{T}/ui.sock"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+app = subprocess.Popen([os.environ.get("APP", f"{ROOT}/ui/target/debug/Firdock")], env={**ENV, "FIRDOCK_UI_DRIVE": f"{T}/ui.sock"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     a = Screen(f"{T}/ui.sock")
     a.do("size 1080 680")
     a.wait("Containers")
-    for part in [activity, networks, builds, menu] + ([asleep] if os.environ.get("IDLE") else []):
+    for part in [activity, networks, builds, menu, kubernetes] + ([asleep] if os.environ.get("IDLE") else []):
         if not os.environ.get("ONLY") or part.__name__ in os.environ["ONLY"].split(","):
             part(a)
 finally:
     app.kill()
     clean()
-    subprocess.run(["rm", "-rf", T])
+    subprocess.run(["rm", "-rf", T, f"{HOME}/no-mac"])
 print(f"{passed} passed, {failed} failed")
 sys.exit(failed > 0)
