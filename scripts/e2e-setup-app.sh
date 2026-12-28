@@ -54,7 +54,7 @@ eq "ssh gets one line of ours, before what was there" "true Include Host" "$(sta
 do_ "click $(switch_of 'ssh into Linux machines')" 'wait "know your Linux machines" 20'
 eq "and is as it was once that's turned off" "false Host elsewhere" "$(state ssh) $(cat "$H/.ssh/config")"
 do_ "click $(switch_of 'ssh into Linux machines')" 'wait "ssh ubuntu@firdock-dev" 20'
-do_ "click $(switch_of "Docker's usual socket")" 'wait "docker.sock find Firdock Dev." 20'
+set -- $(place "Docker's usual socket"); do_ "click $((${1%.*} + 620)) $((${2%.*} + 31))" 'wait "docker.sock find Firdock Dev." 20'
 eq "programs that only look at the usual place find it" "true $FIRDOCK_HOME/run/docker.sock" "$(state socket) $(readlink "$M/var/run/docker.sock")"
 touch "$M/cancel"; do_ "click $(switch_of 'Domains for containers')" 'wait "was cancelled" 20'; shot 07-general-error
 eq "and stays on when the Mac says no" "true" "$(state domains)"

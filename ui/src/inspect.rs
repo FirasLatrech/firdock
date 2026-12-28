@@ -182,6 +182,7 @@ pub fn sections(c: &Value, domains: &[String], address: Option<&str>) -> Vec<Sec
         rows.push(match s(&health["Status"]) {
             "healthy" => row("Health", "Healthy".into(), Kind::Good),
             "starting" => plain("Health", "Starting, not checked yet".into()),
+            _ if streak < 2 => row("Health", "Unhealthy: the last check failed".into(), Kind::Bad),
             _ => row("Health", format!("Unhealthy: the last {streak} checks failed"), Kind::Bad),
         });
         let check = &config["Healthcheck"];
