@@ -25,7 +25,7 @@ Security fixes come out about once a week on [kernel.org](https://www.kernel.org
 
 1. Put the new 6.18 version and its sum in `version`.
 2. Build. It stops if a patch no longer applies, or if a line in `firdock.config` isn't taken over.
-3. Run all of the tests in the main [README](../../README.md#test), `scripts/e2e-power-cut.sh` included.
+3. Run all of the tests in the main [README](../../docs/development.md#test), `scripts/e2e-power-cut.sh` included.
 
 For a new series (6.19 and up), take `alpine-virt.config` from Alpine's kernel of that series first: `/boot/config-*-virt` in the `linux-virt` package.
 

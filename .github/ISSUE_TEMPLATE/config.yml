@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem
+    url: https://github.com/FirasLatrech/firdock/security/advisories/new
+    about: Report it in private, please, not as an issue.
+  - name: How do I ...?
+    url: https://github.com/FirasLatrech/firdock/blob/main/docs/guide.md
+    about: The guide explains the setup, domains, machines, Kubernetes and the settings.
