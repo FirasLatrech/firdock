@@ -1,0 +1,167 @@
+@font-face { font-family: Cal; src: url(CalSans-Regular.ttf); font-display: swap }
+:root { --night: #04050a; --deep: #070b18; --ember: #ff7c3a; --hot: #ffb48a; --ice: #6fb0ff; --text: #f6ece6; --soft: #b9b4bd; --cal: Cal, system-ui, sans-serif; --mono: ui-monospace, SFMono-Regular, Menlo, monospace; --glow: 0 0 22px rgba(255, 110, 40, .55), 0 0 70px rgba(255, 90, 20, .28); --edge: clamp(20px, 5vw, 80px) }
+* { box-sizing: border-box; margin: 0 }
+html { background: var(--night); color-scheme: dark; scroll-padding-top: 40px }
+body { color: var(--text); font: 18px/1.55 system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; overflow-x: clip }
+h1, h2, .big, .line { font-family: var(--cal); font-weight: 400; line-height: 1.02; text-wrap: balance }
+h2 { font-size: clamp(38px, 6vw, 84px) }
+h3 { font: 400 clamp(26px, 2.6vw, 36px)/1.12 var(--cal) }
+a { color: inherit }
+button { font: inherit; color: inherit }
+code, pre { font-family: var(--mono) }
+canvas { position: absolute; inset: 0; width: 100%; height: 100% }
+section { position: relative }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+.skip { position: fixed; z-index: 30; left: 16px; top: -80px; padding: 12px 18px; background: var(--ember); color: #1a0700; border-radius: 8px }
+.skip:focus { top: 12px }
+:focus-visible { outline: 3px solid var(--ice); outline-offset: 4px }
+
+.bar { position: fixed; z-index: 20; inset: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 14px var(--edge); background: linear-gradient(rgba(4, 5, 10, .96) 70%, rgba(4, 5, 10, 0)); transition: color .2s }
+.bar.day { background: none; color: #1b0700 }
+.bar.day nav a { color: #1b0700 } .bar.day .get { background: #1b0700; color: var(--hot) !important }
+.name { display: flex; align-items: center; gap: 10px; font: 23px/1 var(--cal); text-decoration: none; min-height: 44px }
+.bar nav { display: flex; align-items: center; gap: clamp(2px, 1vw, 12px) }
+.bar nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; text-decoration: none; font-size: 16px; color: #ddd6d6 }
+.bar nav a:hover { color: var(--hot) }
+.bar .get { color: #1c0800 !important; background: var(--ember); border-radius: 10px; font-weight: 600; padding: 0 18px !important }
+.bar .get:hover { background: var(--hot) }
+
+.do { display: flex; flex-wrap: wrap; gap: 12px }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 0 26px; border-radius: 12px; background: var(--ember); color: #1c0800; font-weight: 600; text-decoration: none; transition: background .15s, transform .15s, box-shadow .2s }
+.btn:hover { background: var(--hot); box-shadow: var(--glow) }
+.btn:active { transform: translateY(2px) }
+.btn.quiet { background: rgba(120, 160, 255, .13); color: var(--text) }
+.btn.quiet:hover { background: rgba(120, 160, 255, .24); box-shadow: none }
+
+/* 1. The harbour: scrolling loads the ship */
+.stage { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: hidden }
+.harbour { height: 520vh }
+.harbour .still { display: none }
+.harbour .stage:after { content: ""; position: absolute; inset: auto 0 0; height: 46%; background: linear-gradient(transparent, rgba(4, 5, 10, .9)); opacity: var(--veil, 1); pointer-events: none }
+.opening { position: absolute; z-index: 2; inset: auto var(--edge) clamp(56px, 9vh, 96px); display: flex; justify-content: space-between; align-items: flex-end; gap: 40px; opacity: calc(1 - var(--gone, 0)); transform: translateY(calc(var(--gone, 0) * -40px)) }
+.opening h1 { font-size: clamp(42px, 6.1vw, 96px); max-width: 7.4em }
+.opening > div { max-width: 25em }
+.opening p { margin-bottom: 22px; color: #e2dadb }
+.opening .do { margin: 0 }
+.hint { position: absolute; z-index: 2; bottom: 18px; left: 0; right: 0; text-align: center; font-size: 15px; color: var(--soft); opacity: calc(1 - var(--gone, 0) * 2) }
+.hint:after { content: ""; display: block; width: 2px; height: 12px; margin: 4px auto 0; background: var(--ember); animation: drop 1.6s ease-in infinite; transform-origin: top }
+@keyframes drop { 0% { transform: scaleY(0) } 60%, 100% { transform: scaleY(1) } }
+.line { position: absolute; z-index: 2; left: var(--edge); bottom: 13vh; max-width: 6.5em; font-size: clamp(32px, 4.3vw, 66px); opacity: 0 }
+.line.l2 { left: auto; right: var(--edge); max-width: 4.6em; font-size: clamp(32px, 3.9vw, 60px) }
+
+/* 2. The race */
+.race { padding: 22vh var(--edge) 16vh; background: radial-gradient(70% 60% at 75% 40%, #0b1a3a, transparent), radial-gradient(60% 50% at 10% 60%, #2b0c02, transparent) }
+.sub { max-width: 36em; margin: 20px 0 34px; color: #d3cdd3 }
+.pick { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 30px }
+.pick button { min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; background: transparent; color: var(--soft); font-family: var(--mono); font-size: 16px; cursor: pointer }
+.pick button:hover { color: var(--text) }
+.pick [aria-pressed=true] { background: rgba(255, 124, 58, .16); color: var(--hot) }
+.lane { --x: 1; --w: clamp(64px, 9vw, 132px); position: relative; height: calc(var(--w) + 26px); margin-bottom: 22px; border-bottom: 3px solid; display: flex; align-items: center }
+.lane.now { color: var(--ember) } .lane.old { color: #3f7fd6 }
+.lane:before { content: ""; position: absolute; left: 0; bottom: 13px; height: var(--w); width: calc(var(--x) * (100% - var(--w))); background: linear-gradient(90deg, transparent, currentColor); opacity: .22 }
+.box { position: absolute; bottom: 13px; left: calc(var(--x) * (100% - var(--w))); width: var(--w); height: var(--w); border-radius: 10px; background: repeating-linear-gradient(90deg, rgba(0, 0, 0, .28) 0 3px, transparent 3px 11%) 50% / 72% 56% no-repeat, linear-gradient(160deg, #ff9c62, #f0600f); box-shadow: inset 0 0 0 3px rgba(255, 214, 188, .5), var(--glow) }
+.old .box { background: repeating-linear-gradient(90deg, rgba(0, 0, 0, .28) 0 3px, transparent 3px 11%) 50% / 72% 56% no-repeat, linear-gradient(160deg, #6fb0ff, #2a66bd); box-shadow: inset 0 0 0 3px rgba(200, 225, 255, .5), 0 0 34px rgba(60, 130, 255, .4) }
+.lane b { position: relative; font: 400 clamp(44px, 8.5vw, 124px)/1 var(--cal); text-shadow: 0 0 34px color-mix(in srgb, currentColor 45%, transparent) }
+.lane i { font-style: normal }
+.term { display: flex; align-items: center; gap: 14px; width: 100%; margin-top: 40px; padding: 12px 12px 12px 24px; min-height: 76px; text-align: left; border: 0; border-radius: 16px; background: #0c1122; box-shadow: inset 0 0 0 1px rgba(130, 170, 255, .2); font-size: clamp(15px, 2vw, 22px); cursor: pointer; transition: box-shadow .2s }
+.term > span { color: var(--ember); font-family: var(--mono) } .term code { flex: 1; overflow-wrap: anywhere }
+.term em { font-style: normal; font-weight: 600; font-size: 18px; padding: 14px 24px; border-radius: 10px; background: var(--ember); color: #1c0800; white-space: nowrap }
+.term:hover { box-shadow: inset 0 0 0 1px var(--ember), var(--glow) } .term:active em { transform: translateY(2px) }
+
+/* 3. The city: a window is a megabyte */
+.city { height: 480vh; background: #02030a }
+.mem { position: absolute; z-index: 2; inset: 13vh var(--edge) auto; text-align: center }
+.mem h2 { font-size: clamp(28px, 3.6vw, 50px); color: #ded6da }
+.big { font-size: clamp(96px, 21vw, 300px); line-height: .95; white-space: nowrap; color: var(--ember); text-shadow: 0 0 60px rgba(255, 100, 30, .5); margin: 6px 0 }
+.asleep .big { color: #8fb4e8; text-shadow: none }
+.says { position: relative; height: 1.6em; font-size: clamp(18px, 1.8vw, 24px) }
+.says span { position: absolute; inset: 0; opacity: 0; transition: opacity .35s }
+.city[data-at="0"] .s0, .city[data-at="1"] .s1, .city[data-at="2"] .s2, .city[data-at="3"] .s3 { opacity: 1 }
+
+/* 4. The logo is the tour */
+.board { padding: 20vh var(--edge) 18vh; background: linear-gradient(#02030a, var(--deep) 60%, #02030a) }
+.deck { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: clamp(32px, 6vw, 110px); align-items: center; margin-top: 7vh }
+.vessel { display: grid; grid-template-columns: repeat(4, 1fr); gap: clamp(7px, 1vw, 14px); -webkit-box-reflect: below 14px linear-gradient(transparent 45%, rgba(0, 0, 0, .34)) }
+.vessel button { grid-column: var(--c); grid-row: var(--r); aspect-ratio: 1; padding: 0; border: 0; border-radius: 12%; cursor: pointer; font: 400 clamp(13px, 1.6vw, 23px)/1 var(--cal); color: #ffe9dc; background: repeating-linear-gradient(90deg, rgba(60, 10, 0, .2) 0 3px, transparent 3px 12.5%), linear-gradient(165deg, #ff8a4c, #d94c08); box-shadow: inset 0 0 0 3px rgba(255, 205, 175, .34), 0 0 20px rgba(255, 100, 30, .25); text-shadow: 0 1px 8px rgba(60, 10, 0, .95), 0 0 2px rgba(60, 10, 0, .9); transition: transform .22s cubic-bezier(.2, .9, .3, 1.4), filter .2s, box-shadow .2s }
+.vessel button:hover { transform: translateY(-7px) }
+.vessel .on { filter: brightness(1.16) saturate(1.1); box-shadow: inset 0 0 0 4px #fff0e6, var(--glow); transform: translateY(-7px) }
+.vessel .hull { grid-row: 3; aspect-ratio: auto; height: clamp(110px, 13.5vw, 214px); grid-column: 1 / 3; border-radius: 6% 5% 5% 100% / 7% 6% 6% 100%; background: linear-gradient(175deg, #f4702c, #b93a02) }
+.vessel .hull.right { grid-column: 3 / 5; border-radius: 5% 6% 100% 5% / 6% 7% 100% 6% }
+.js .vessel.wait button:not(.hull) { transform: translateY(-90vh); opacity: 0 }
+.vessel.land button:not(.hull) { animation: land .75s calc(var(--i) * .13s) cubic-bezier(.5, 0, .75, .4) backwards }
+@keyframes land { 0% { transform: translateY(-80vh) } 78% { transform: none } 86% { transform: translateY(-9px) } 100% { transform: none } }
+.cargo { display: grid }
+.cargo article { grid-area: 1 / 1; opacity: 1 }
+.js .cargo article { opacity: 0; visibility: hidden; transform: translateY(14px); transition: opacity .25s, transform .25s }
+.js .cargo .on { opacity: 1; visibility: visible; transform: none }
+.cargo h3 { font-size: clamp(32px, 4vw, 58px); line-height: 1.04 }
+.cargo p { margin: 18px 0 24px; max-width: 30em; font-size: 20px; color: #ddd5d8 }
+.cargo pre { padding: 18px 22px; border-radius: 12px; background: #050813; box-shadow: inset 0 0 0 1px rgba(130, 170, 255, .18); color: var(--hot); font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere }
+
+/* 5. The switch */
+.cut { min-height: 100vh; display: grid; grid-template-columns: 1.3fr 1fr; align-items: center; gap: 40px clamp(32px, 6vw, 110px); padding: 16vh var(--edge); background: var(--ember); color: #1b0700 }
+.cut h2 { font-size: clamp(44px, 7.4vw, 118px) } .cut div p { margin-top: 24px; max-width: 27em; font-size: clamp(18px, 1.7vw, 24px) }
+.lever { position: relative; justify-self: center; width: clamp(150px, 17vw, 232px); aspect-ratio: 1 / 1.75; border: 0; border-radius: 34px; background: #1b0700; cursor: pointer; box-shadow: inset 0 0 0 10px #2d0f03, 0 24px 60px rgba(90, 25, 0, .5) }
+.lever:before { content: ""; position: absolute; inset: 15% 44%; border-radius: 9px; background: #000 }
+.knob { position: absolute; left: 15%; right: 15%; top: 11%; height: 32%; border-radius: 20px; background: linear-gradient(#fff3ea, #ffb285); box-shadow: 0 10px 0 #a63a06, 0 20px 30px rgba(0, 0, 0, .55); transition: top .16s cubic-bezier(.6, 0, .9, .4) }
+.lever:hover .knob { top: 14% } .off .knob { top: 54% }
+.cut > p { grid-column: 1 / -1; font: 400 clamp(26px, 3.2vw, 48px)/1.1 var(--cal) }
+.cut :focus-visible { outline-color: #1b0700 }
+.dark { position: fixed; inset: 0; z-index: 50; background: #000; visibility: hidden }
+.off .dark { visibility: visible; animation: out .16s steps(3) } .back .dark { visibility: visible; animation: in .5s steps(5) forwards }
+@keyframes out { 0% { opacity: 0 } 40% { opacity: .85 } 60% { opacity: .2 } 100% { opacity: 1 } }
+@keyframes in { 0% { opacity: 1 } 30% { opacity: .5 } 45% { opacity: .95 } 100% { opacity: 0 } }
+
+/* 6. The app */
+.app { height: 460vh; background: radial-gradient(60% 40vh at 70% 50vh, #0a1c44, transparent), var(--night) }
+.app .stage { display: grid; grid-template-columns: minmax(270px, .62fr) minmax(0, 1.6fr); align-items: center; gap: clamp(24px, 4vw, 72px); padding: 90px 0 30px var(--edge); perspective: 1700px }
+.app h2 { font-size: clamp(36px, 4.4vw, 66px) }
+.app ol { list-style: none; padding: 0; margin-top: 34px }
+.app li { padding: 12px 0; color: #9893a0; transition: color .25s } .app li b { display: block; font: 400 26px/1.25 var(--cal) }
+.app li.on { color: var(--text) } .app li.on b { color: var(--ember) }
+.shots { position: relative; height: 100%; transform-style: preserve-3d }
+.shots img { position: absolute; top: 50%; left: 0; width: 108%; height: auto; will-change: transform, opacity }
+
+/* 7. The film */
+.film { padding: 18vh var(--edge) }
+.film h2 { margin-bottom: 40px } .screen { position: relative }
+video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; border-radius: 16px; box-shadow: 0 0 0 1px rgba(255, 150, 90, .3), 0 0 130px rgba(255, 90, 20, .24) }
+.play { position: absolute; inset: 0; margin: auto; width: clamp(76px, 9vw, 128px); height: clamp(76px, 9vw, 128px); border: 0; border-radius: 50%; background: var(--ember); box-shadow: var(--glow); cursor: pointer; transition: transform .2s }
+.play:hover { transform: scale(1.08) } .play svg { display: block; width: 42%; margin: auto; transform: translateX(8%); fill: #1c0800 }
+.playing .play { display: none }
+
+/* 8. The way out */
+.get-it { padding: 8vh var(--edge) 12vh }
+.get-it ol { list-style: none; counter-reset: s; padding: 0; margin: 52px 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px clamp(28px, 4vw, 70px) }
+.get-it li { counter-increment: s; color: #d6cfd4; font-size: 19px } .get-it li b { color: var(--text) }
+.get-it li:before { content: counter(s); display: block; font: 400 clamp(70px, 8vw, 120px)/1 var(--cal); color: var(--ember); text-shadow: 0 0 40px rgba(255, 100, 30, .45); margin-bottom: 14px }
+.need { margin-top: 30px; color: var(--soft); max-width: 44em } .need code { color: var(--hot) }
+footer { position: relative; overflow: hidden; padding-top: 6vh; background: linear-gradient(var(--night), #0a1636 46%, #02040c) }
+.wordmark { font: 400 24.4vw/.78 var(--cal); text-align: center; color: var(--ember); user-select: none; letter-spacing: -.01em }
+.wordmark span { display: block; text-shadow: 0 0 60px rgba(255, 90, 20, .5) }
+.wordmark .mirror { transform: scaleY(-1); opacity: .5; filter: url(#water); -webkit-mask: linear-gradient(transparent, #000 85%); mask: linear-gradient(transparent, #000 85%); margin-top: -1vw }
+.foot { position: absolute; z-index: 2; inset: auto var(--edge) 26px; display: flex; flex-wrap: wrap; gap: 6px 30px; justify-content: center; font-size: 16px } .foot a, .foot span { display: inline-flex; align-items: center; min-height: 44px } .foot a:hover { color: var(--hot) }
+
+@media (max-width: 860px) {
+  .bar .wide { display: none }
+  .opening { display: block; bottom: 64px } .opening h1 { margin-bottom: 14px } .opening p { margin-bottom: 18px }
+  .line, .line.l2 { left: var(--edge); right: var(--edge); bottom: 15vh; max-width: 9em }
+  .deck, .cut { grid-template-columns: 1fr } .deck { margin-top: 5vh; gap: 48px } .vessel .hull { height: 26vw } .vessel button { font-size: clamp(13px, 2.4vw, 20px) } .cut > p { text-align: center }
+  .cargo { min-height: 330px; align-items: start }
+  .app .stage { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; padding: 88px var(--edge) 20px; gap: 14px }
+  .app ol { position: relative; height: 78px; margin-top: 16px } .app li { position: absolute; inset: 0; padding: 0; opacity: 0; transition: opacity .25s } .app li.on { opacity: 1 }
+  .shots { flex: 1; overflow: clip } .vessel { -webkit-box-reflect: unset } .do .btn { flex: 1 1 100% } .shots img { top: 34%; left: -30%; width: 230%; }
+  .get-it ol { grid-template-columns: 1fr } .get-it li:before { font-size: 64px; margin-bottom: 4px }
+  .wordmark { font-size: 24vw } footer { padding-bottom: 90px } .foot { gap: 0 24px }
+  .term { flex-wrap: wrap } .term em { flex: 1 0 100%; text-align: center }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *:before, *:after { animation: none !important; transition: none !important }
+  .harbour, .city, .app { height: auto } .harbour canvas { display: none } .harbour .still { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover }
+  .hint, .line { display: none }
+  .app .stage { position: static; height: auto; display: block; padding: 14vh var(--edge) } .app li { color: var(--text); position: static; opacity: 1 } .app ol { height: auto }
+  .shots { height: auto } .shots img { position: static; width: 100%; opacity: 1 !important; transform: none !important }
+  .wordmark .mirror { filter: none }
+}
+html:not(.js) .harbour, html:not(.js) .city { height: 100vh } html:not(.js) .harbour .still { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover }
+html:not(.js) .cargo { display: block } html:not(.js) .cargo article { margin-bottom: 40px } html:not(.js) .app { height: auto } html:not(.js) .app .stage { position: static; height: auto; display: block } html:not(.js) .shots img { position: static; width: 100% }

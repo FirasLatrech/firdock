@@ -2,81 +2,165 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Firdock: fast, light Docker for your Mac</title>
 <meta name="description" content="Containers, Compose, Linux machines and Kubernetes in a native Mac app, written in Rust. Free and open source.">
-<meta name="theme-color" content="#0d0e12">
+<meta name="theme-color" content="#04050a">
 <meta property="og:title" content="Firdock: fast, light Docker for your Mac">
-<meta property="og:description" content="Containers, Compose, Linux machines and Kubernetes in a native Mac app, written in Rust.">
+<meta property="og:description" content="A container starts in 34 ms. Asleep, it takes 0 MB. Free and open source, written in Rust.">
+<meta property="og:type" content="website">
 <meta property="og:image" content="https://firaslatrech.github.io/firdock/social.png">
 <meta property="og:url" content="https://firaslatrech.github.io/firdock/">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.png">
-<style>
-@font-face { font-family: Cal; src: url(CalSans-Regular.ttf); font-display: swap; size-adjust: 100% }
-* { box-sizing: border-box }
-html { color-scheme: dark; background: #0d0e12 }
-body { margin: 0; min-height: 100vh; color: #eeeef1; font: 17px/1.55 system-ui, -apple-system, sans-serif; background: radial-gradient(900px 620px at 50% -180px, rgba(183, 3, 38, .34), rgba(183, 3, 38, 0)) no-repeat }
-.page { max-width: 1120px; margin: 0 auto; padding: 22px 24px 56px }
-header { display: flex; align-items: center; justify-content: space-between; gap: 16px }
-.name { display: flex; align-items: center; gap: 11px; font: 24px/1 Cal, system-ui, sans-serif; color: inherit; text-decoration: none }
-.name img { width: 40px; height: 40px }
-nav { display: flex; gap: 6px }
-nav a { color: #b9bac3; text-decoration: none; padding: 10px 12px; border-radius: 8px }
-nav a:hover { color: #fff; background: rgba(255, 255, 255, .06) }
-h1 { font: 400 clamp(38px, 6.2vw, 64px)/1.06 Cal, system-ui, sans-serif; text-align: center; text-wrap: balance; margin: clamp(36px, 7vh, 72px) 0 14px }
-.lead { text-align: center; text-wrap: balance; color: #b9bac3; font-size: clamp(17px, 2vw, 20px); max-width: 34em; margin: 0 auto 26px }
-.do { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: 0 0 clamp(30px, 5vh, 48px) }
-.do a { display: inline-flex; align-items: center; min-height: 48px; padding: 0 22px; border-radius: 11px; text-decoration: none; font-weight: 600; color: #fff; background: #b70326; transition: background .15s }
-.do a:hover { background: #cf0a30 }
-.do a + a { background: rgba(255, 255, 255, .08) }
-.do a + a:hover { background: rgba(255, 255, 255, .14) }
-a:focus-visible, video:focus-visible { outline: 3px solid #ff8a73; outline-offset: 3px }
-.film { position: relative }
-.play { position: absolute; inset: 0; margin: auto; width: 92px; height: 92px; border: 0; border-radius: 50%; background: rgba(13, 14, 18, .72); box-shadow: 0 0 0 2px rgba(255, 255, 255, .85); cursor: pointer; transition: background .15s }
-.play:hover { background: #b70326 }
-.play svg { display: block; width: 38px; height: 38px; margin: auto; transform: translateX(3px); fill: #fff }
-.playing .play { display: none }
-.play:focus-visible { outline: 3px solid #ff8a73; outline-offset: 5px }
-video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: #000; border-radius: 14px; box-shadow: 0 0 0 1px rgba(255, 255, 255, .13), 0 34px 90px rgba(0, 0, 0, .55) }
-.small { text-align: center; color: #9a9ba6; font-size: 15px; margin: 22px 0 0 }
-@media (max-width: 480px) { .page { padding: 16px 16px 40px } nav a { padding: 10px 8px } .do a { flex: 1 1 100%; justify-content: center } .play { width: 68px; height: 68px } .play svg { width: 28px; height: 28px } }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important } }
-</style>
+<link rel="preload" href="CalSans-Regular.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js")</script>
 </head>
 <body>
-<div class="page">
-  <header>
-    <a class="name" href="./"><img src="icon.png" alt="" width="40" height="40">Firdock</a>
-    <nav>
-      <a href="https://github.com/FirasLatrech/firdock/blob/main/docs/guide.md">Guide</a>
-      <a href="https://github.com/FirasLatrech/firdock">GitHub</a>
-    </nav>
-  </header>
-  <main>
-    <h1>Fast, light Docker for&nbsp;your&nbsp;Mac</h1>
-    <p class="lead">Containers, Compose, Linux machines and Kubernetes in a native app, written in Rust.</p>
-    <p class="do">
-      <a href="https://github.com/FirasLatrech/firdock/releases/latest">Download for Mac</a>
-      <a href="https://github.com/FirasLatrech/firdock">See the code</a>
-    </p>
-    <div class="film">
+<a class="skip" href="#speed">Skip to content</a>
+<header class="bar">
+  <a class="name" href="#top"><img src="icon.png" alt="" width="34" height="34">Firdock</a>
+  <nav aria-label="Main">
+    <a class="wide" href="#speed">Speed</a>
+    <a class="wide" href="#board">Features</a>
+    <a class="wide" href="#app">The app</a>
+    <a href="https://github.com/FirasLatrech/firdock">GitHub</a>
+    <a class="get" href="https://github.com/FirasLatrech/firdock/releases/latest">Download</a>
+  </nav>
+</header>
+
+<main id="top">
+<section class="harbour" aria-labelledby="h1">
+  <div class="stage">
+    <canvas id="ship" aria-hidden="true"></canvas>
+    <img class="still" src="frames/l/001.webp" alt="" width="1600" height="900">
+    <div class="opening">
+      <h1 id="h1">Fast, light Docker for&nbsp;your&nbsp;Mac</h1>
+      <div>
+        <p>Containers, Compose, Linux machines and Kubernetes in a native app, written in Rust.</p>
+        <p class="do"><a class="btn" href="https://github.com/FirasLatrech/firdock/releases/latest">Download for Mac</a> <a class="btn quiet" href="#film">Watch the film</a></p>
+      </div>
+    </div>
+    <p class="hint" aria-hidden="true">Scroll to load the ship</p>
+    <p class="line l1">A container lands in 34&nbsp;ms.</p>
+    <p class="line l2">Free and open source.</p>
+  </div>
+</section>
+
+<section class="race" id="speed" aria-labelledby="race-h">
+  <h2 id="race-h">Race the old Firdock</h2>
+  <p class="sub">Both lanes run in real time, at the speeds we measured on an M2&nbsp;Pro. Blue is our own build from 26&nbsp;December.</p>
+  <div class="pick" role="group" aria-label="What to race">
+    <button type="button" aria-pressed="true" data-now="34" data-old="558" data-cmd="docker run --rm alpine true">docker run</button>
+    <button type="button" aria-pressed="false" data-now="212" data-old="956" data-cmd="docker compose up -d">compose up</button>
+    <button type="button" aria-pressed="false" data-now="770" data-old="3500" data-cmd="docker build .">docker build</button>
+  </div>
+  <div class="track" id="track">
+    <div class="lane now"><span class="box" aria-hidden="true"></span><b><i data-n="now">34</i>&hairsp;ms</b></div>
+    <div class="lane old"><span class="box" aria-hidden="true"></span><b><i data-n="old">558</i>&hairsp;ms</b></div>
+  </div>
+  <button class="term" id="go" type="button"><span aria-hidden="true">$</span> <code id="cmd">docker run --rm alpine true</code> <em>Run it</em></button>
+  <p class="sr" role="status" id="race-said"></p>
+</section>
+
+<section class="city" aria-labelledby="city-h">
+  <div class="stage">
+    <canvas id="sky" aria-hidden="true"></canvas>
+    <div class="mem">
+      <h2 id="city-h">Every lit window is a megabyte</h2>
+      <p class="big"><span id="mb">252</span>&hairsp;MB</p>
+      <p class="says"><span class="s0">Docker has started, and nothing runs yet.</span><span class="s1">90 seconds later the city goes to sleep.</span><span class="s2">Asleep. The virtual machine is off.</span><span class="s3">Your next command wakes it, in about 0.9&nbsp;seconds.</span></p>
+    </div>
+  </div>
+</section>
+
+<section class="board" id="board" aria-labelledby="board-h">
+  <h2 id="board-h">Eight pieces on board</h2>
+  <div class="deck">
+    <div class="vessel" role="group" aria-label="The pieces of the logo. Pick one to read about it.">
+      <button type="button" style="--c:2;--r:1;--i:5" data-t="addresses">Names</button>
+      <button type="button" style="--c:3;--r:1;--i:6" data-t="k8s">k8s</button>
+      <button type="button" style="--c:1;--r:2;--i:1" data-t="compose">Compose</button>
+      <button type="button" style="--c:2;--r:2;--i:3" data-t="machines">Linux</button>
+      <button type="button" style="--c:3;--r:2;--i:4" data-t="intel">Intel</button>
+      <button type="button" style="--c:4;--r:2;--i:2" data-t="mac">Mac</button>
+      <button type="button" class="hull left" data-t="kernel">Kernel</button>
+      <button type="button" class="hull right" data-t="engine">Engine</button>
+    </div>
+    <div class="cargo" id="cargo" aria-live="polite">
+      <article data-t="compose"><h3>Your Compose files, as they are</h3><p>The docker command, Compose and Buildx come with the app. Three services are up in 212&nbsp;ms.</p><pre>docker compose up</pre></article>
+      <article data-t="addresses"><h3>An address for every container</h3><p>On macOS 26 each one has its own, with every port open to your Mac alone. Web pages get a trusted certificate.</p><pre>psql -h db.firdock.local
+open https://web.firdock.local</pre></article>
+      <article data-t="k8s"><h3>Kubernetes when you want it</h3><p>One click starts a cluster that already has the images you’ve built. Before that, nothing of it runs.</p><pre>firdock k8s start</pre></article>
+      <article data-t="machines"><h3>Whole Linux machines</h3><p>Ubuntu, Debian, Fedora, Arch and Alpine, with ssh, rsync and your editor’s remote mode.</p><pre>firdock machine create ubuntu
+ssh ubuntu@firdock</pre></article>
+      <article data-t="intel"><h3>Images made for Intel</h3><p>They run through Apple’s Rosetta. Other processors go through QEMU, much slower.</p><pre>docker run --platform linux/amd64 …</pre></article>
+      <article data-t="mac"><h3>Your Mac, from inside</h3><p>Folders that tell file watchers what changed, services on localhost, SSH keys, certificates and proxies.</p><pre>curl host.docker.internal:3000</pre></article>
+      <article data-t="kernel"><h3>A Linux kernel of our own</h3><p>It has every driver a start needs built in, and patches that let Docker wait for the disk once instead of 90 times.</p><pre>Linux 6.18.71-firdock</pre></article>
+      <article data-t="engine"><h3>Docker’s engine, built by us</h3><p>Docker 29.10 with 18 small patches. It did most of the work of a docker run twice, so we took the second time out.</p><pre>docker version</pre></article>
+    </div>
+  </div>
+</section>
+
+<section class="cut" aria-labelledby="cut-h">
+  <div>
+    <h2 id="cut-h">Pull the plug on this page</h2>
+    <p>We did it to Firdock’s disk 400 times, in simulation. Nothing that Docker had confirmed was lost.</p>
+  </div>
+  <button class="lever" id="lever" type="button" aria-describedby="cut-said"><span class="knob" aria-hidden="true"></span><span class="sr">Cut the power</span></button>
+  <p id="cut-said" role="status"><b id="cuts">400</b> power cuts, <b>0</b> losses</p>
+</section>
+
+<section class="app" id="app" aria-labelledby="app-h">
+  <div class="stage">
+    <div class="words">
+      <h2 id="app-h">A real Mac app around it</h2>
+      <ol>
+        <li class="on"><b>Containers</b> Every project with its logs, terminal and files.</li>
+        <li><b>Activity</b> What each container uses, live.</li>
+        <li><b>Kubernetes</b> Pods and services, and why one doesn’t start.</li>
+        <li><b>Builds</b> Every step, and how long it took.</li>
+      </ol>
+    </div>
+    <div class="shots">
+      <img src="containers.webp" alt="Two Compose projects, and the logs of all services of one of them" width="1902" height="1233" loading="lazy">
+      <img src="activity.webp" alt="CPU, memory, network and disk of every container" width="1902" height="1233" loading="lazy">
+      <img src="kubernetes.webp" alt="The pods and services of a cluster, with the log of one pod" width="1902" height="1233" loading="lazy">
+      <img src="builds.webp" alt="The steps of a build and how long each took" width="1902" height="1233" loading="lazy">
+    </div>
+  </div>
+</section>
+
+<section class="film" id="film" aria-labelledby="film-h">
+  <h2 id="film-h">The film, two minutes with sound</h2>
+  <div class="screen">
     <video controls playsinline preload="metadata" poster="poster.jpg" width="1920" height="1080">
       <source src="launch.mp4" type="video/mp4">
       <track kind="captions" src="launch.vtt" srclang="en" label="English">
-      Your browser doesn't play this. <a href="launch.mp4">Get the video</a> instead.
     </video>
-    <button class="play" type="button" aria-label="Play the video with sound" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5v17a1 1 0 0 0 1.5.86l14-8.5a1 1 0 0 0 0-1.72l-14-8.5A1 1 0 0 0 6 3.5z"/></svg></button>
-    </div>
-    <p class="small">For Apple Silicon and macOS 14 or later. Free and open source, under the Apache License 2.0.</p>
-  </main>
-</div>
-<script>
-const film = document.querySelector(".film"), video = film.querySelector("video"), play = film.querySelector(".play");
-play.hidden = false;
-play.onclick = () => { video.play(); video.focus(); };
-video.onplay = () => film.classList.add("playing");
-video.onended = () => film.classList.remove("playing");
-</script>
+    <button class="play" type="button" aria-label="Play the film with sound" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5v17a1 1 0 0 0 1.5.86l14-8.5a1 1 0 0 0 0-1.72l-14-8.5A1 1 0 0 0 6 3.5z"/></svg></button>
+  </div>
+</section>
+
+<section class="get-it" id="get" aria-labelledby="get-h">
+  <h2 id="get-h">Get Firdock on your Mac</h2>
+  <ol>
+    <li><b>Download it</b> and drag Firdock to Applications.</li>
+    <li><b>Open it once.</b> Apple hasn’t signed it yet, so macOS stops you. Click Done.</li>
+    <li><b>Allow it</b> in System Settings, Privacy &amp; Security, with “Open Anyway”. After that it updates itself.</li>
+  </ol>
+  <p class="do"><a class="btn" href="https://github.com/FirasLatrech/firdock/releases/latest">Download for Mac</a> <a class="btn quiet" href="https://github.com/FirasLatrech/firdock">Read the code</a></p>
+  <p class="need">Apple Silicon, macOS 14 or later, tested on macOS 26. Coming from OrbStack or Docker Desktop? <code>firdock import</code> brings your work along.</p>
+</section>
+</main>
+
+<footer>
+  <p class="wordmark" aria-hidden="true"><span>FIRDOCK</span><span class="mirror">FIRDOCK</span></p>
+  <p class="foot"><a href="https://github.com/FirasLatrech/firdock/blob/main/docs/guide.md">Guide</a> <a href="https://github.com/FirasLatrech/firdock/blob/main/docs/performance.md">How we measured</a> <a href="https://github.com/FirasLatrech/firdock/issues">Report a problem</a> <span>Apache License 2.0</span></p>
+  <svg width="0" height="0" aria-hidden="true"><filter id="water" x="-5%" width="110%"><feTurbulence type="fractalNoise" baseFrequency="0.004 0.055" numOctaves="2" seed="4"><animate attributeName="baseFrequency" dur="14s" values="0.004 0.055;0.006 0.07;0.004 0.055" repeatCount="indefinite"/></feTurbulence><feDisplacementMap in="SourceGraphic" scale="46" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+</footer>
+<div class="dark" id="dark" aria-hidden="true"></div>
+<script src="page.js" defer></script>
 </body>
 </html>
