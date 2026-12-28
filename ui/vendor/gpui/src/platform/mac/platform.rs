@@ -94,6 +94,11 @@ unsafe fn build_classes() {
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
                 should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
             );
+            // Firdock patch
+            decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
+            );
             decl.add_method(
                 sel!(applicationWillTerminate:),
                 will_terminate as extern "C" fn(&mut Object, Sel, id),
@@ -168,6 +173,7 @@ pub(crate) struct MacPlatformState {
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
+    should_quit: Option<Box<dyn FnMut() -> Option<oneshot::Receiver<bool>>>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
@@ -210,6 +216,7 @@ impl MacPlatform {
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
             quit: None,
+            should_quit: None,
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
@@ -511,6 +518,8 @@ impl Platform for MacPlatform {
 
         use super::dispatcher::{dispatch_get_main_queue, dispatch_sys::dispatch_async_f};
 
+        // Firdock patch: the app wants it itself, so it isn't asked.
+        self.0.lock().should_quit = None;
         unsafe {
             dispatch_async_f(dispatch_get_main_queue(), ptr::null_mut(), Some(quit));
         }
@@ -890,6 +899,10 @@ impl Platform for MacPlatform {
 
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().quit = Some(callback);
+    }
+
+    fn on_should_quit(&self, callback: Box<dyn FnMut() -> Option<oneshot::Receiver<bool>>>) {
+        self.0.lock().should_quit = Some(callback);
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
@@ -1433,6 +1446,47 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, has_open_wi
             callback();
             platform.0.lock().reopen.get_or_insert(callback);
         }
+    }
+}
+
+// Firdock patch: AppKit goes on handling events while the end of a session waits, and macOS decides for how long.
+extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+    const NO: NSUInteger = 0;
+    const NOW: NSUInteger = 1;
+    const LATER: NSUInteger = 2;
+    let platform = unsafe { get_mac_platform(this) };
+    let mut lock = platform.0.lock();
+    let Some(mut callback) = lock.should_quit.take() else {
+        return NOW;
+    };
+    let foreground = lock.foreground_executor.clone();
+    drop(lock);
+    let answer = callback();
+    platform.0.lock().should_quit.get_or_insert(callback);
+    let Some(answer) = answer else { return NOW };
+    // Waiting for the Dock as well would be easy, but AppKit doesn't ask a second time: it ends the app.
+    if !session_ends() {
+        return NO;
+    }
+    foreground
+        .spawn(async move {
+            let yes = answer.await.unwrap_or(false);
+            unsafe {
+                let app: id = msg_send![APP_CLASS, sharedApplication];
+                let _: () = msg_send![app, replyToApplicationShouldTerminate: BOOL::from(yes)];
+            }
+        })
+        .detach();
+    LATER
+}
+
+// Firdock patch: before a log out, a restart or a shutdown, macOS says why the app has to end. The Dock doesn't.
+fn session_ends() -> bool {
+    unsafe {
+        let events: id = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+        let event: id = msg_send![events, currentAppleEvent];
+        let why: id = msg_send![event, attributeDescriptorForKeyword: u32::from_be_bytes(*b"why?")];
+        why != nil
     }
 }
 

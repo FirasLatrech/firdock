@@ -2,6 +2,9 @@
 use super::kit::Ask;
 use super::*;
 use crate::work::{Ended, Job, Problem, Remedy, State, Work};
+use futures::channel::oneshot;
+use std::cell::RefCell;
+use std::rc::Weak;
 
 /// Kept apart from `Root`'s own fields, because it's only the business of the files named below.
 pub(super) struct Actions {
@@ -31,14 +34,19 @@ pub(super) struct Actions {
     pub active: bool,
     /// Selected as soon as it turns up in a list.
     pub expected: Option<About>,
+    /// Who hears what's answered to the question before quitting.
+    quitting: Weak<Askers>,
 }
+
+/// Those who asked for it from elsewhere. When this is dropped without a yes, they hear a no.
+type Askers = RefCell<Vec<oneshot::Sender<bool>>>;
 
 impl Actions {
     pub fn new(cx: &mut Context<Root>) -> Actions {
         let work = Work::shared(cx);
         cx.observe(&work, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&work, |t, _, ended: &Ended, cx| t.job_ended(ended.0, cx)).detach();
-        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, picked: Default::default(), known: project::Known::load(), services: None, compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None }
+        Actions { work, work_open: false, pull_sheet: None, pull: None, run: None, ask: None, picked: Default::default(), known: project::Known::load(), services: None, compose: None, looking: false, clean: Default::default(), details: None, rename: None, image: None, new_volume: None, stopping: HashMap::new(), active: true, expected: None, quitting: Weak::new() }
     }
 }
 
@@ -55,14 +63,28 @@ impl Actions {
     }
 }
 
-/// Quits the app, or asks first while something is running, which that would cut off. Every way to quit leads here.
+/// Quits the app, or asks first while something is running, which that would cut off. Every way to quit leads here,
+/// except for those of `asked_to_quit`.
 pub fn quit(cx: &mut App) {
     if Work::shared(cx).read(cx).running().next().is_none() {
         return cx.quit();
     }
+    ask_first(None, cx);
+}
+
+/// The Dock wants the app to end, or macOS does before a log out, a restart or a shutdown. With nothing running there's
+/// nothing to ask, so they aren't held up.
+pub fn asked_to_quit(cx: &mut App) -> Option<oneshot::Receiver<bool>> {
+    Work::shared(cx).read(cx).running().next()?;
+    let (asker, answer) = oneshot::channel();
+    ask_first(Some(asker), cx);
+    Some(answer)
+}
+
+fn ask_first(asker: Option<oneshot::Sender<bool>>, cx: &mut App) {
     crate::open_window(cx);
     if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<Root>()) {
-        let _ = w.update(cx, |t, _, cx| t.ask_quit(cx));
+        let _ = w.update(cx, |t, _, cx| t.ask_quit(asker, cx));
     }
 }
 
@@ -101,7 +123,17 @@ impl Root {
         self.show_problem(Problem::new("Nothing was changed", format!("This isn't finished yet: {doing}. Try again after that.")), cx);
     }
 
-    fn ask_quit(&mut self, cx: &mut Context<Self>) {
+    /// Who hears the answer, while the question is open.
+    fn askers(&self) -> Option<Rc<Askers>> {
+        self.actions.quitting.upgrade().filter(|_| self.actions.ask.is_some())
+    }
+
+    fn ask_quit(&mut self, asker: Option<oneshot::Sender<bool>>, cx: &mut Context<Self>) {
+        if let Some(askers) = self.askers() {
+            return askers.borrow_mut().extend(asker);
+        }
+        let askers = Rc::new(RefCell::new(Vec::from_iter(asker)));
+        self.actions.quitting = Rc::downgrade(&askers);
         let running = self.actions.work.read(cx).running().map(|j| j.title.to_string()).collect();
         self.ask(
             Ask {
@@ -111,21 +143,35 @@ impl Root {
                 extra: None,
                 go: "Stop and quit".into(),
                 go_extra: None,
-                act: std::rc::Rc::new(|t, _, _, cx| t.stop_and_quit(cx)),
+                act: Rc::new(move |t, _, _, cx| t.stop_and_quit(askers.take(), cx)),
             },
             cx,
         );
     }
+        // Once it has finished by itself there's nothing left to ask, and a log out may be waiting.
+        cx.spawn(async move |this, cx| {
+            idle(cx).await;
+            let _ = this.update(cx, |t, cx| {
+                if let Some(askers) = t.askers() {
+                    t.actions.ask = None;
+                    t.stop_and_quit(askers.take(), cx);
+                }
+            });
+        })
+        .detach();
 
     /// Every job gets to tidy up: a half copied volume is deleted, and a container that was being updated is back.
-    fn stop_and_quit(&mut self, cx: &mut Context<Self>) {
+    fn stop_and_quit(&mut self, askers: Vec<oneshot::Sender<bool>>, cx: &mut Context<Self>) {
         self.actions.work.clone().update(cx, |w, cx| {
             let running: Vec<u64> = w.running().map(|j| j.id).collect();
             running.into_iter().for_each(|id| w.cancel(id, cx));
         });
         cx.spawn(async move |_, cx| {
             idle(cx).await;
-            let _ = cx.update(|cx| cx.quit());
+            // With a yes, macOS goes on with the log out and ends the app itself.
+            if askers.into_iter().filter_map(|a| a.send(true).ok()).count() == 0 {
+                let _ = cx.update(|cx| cx.quit());
+            }
         })
         .detach();
     }
@@ -456,7 +502,7 @@ pub(super) mod tests {
         root.update(cx, |t, cx| {
             assert_eq!(t.actions.ask.take().expect("a question").lists[0].1, ["Cloning a"]);
             assert_eq!(t.actions.work.read(cx).running().count(), 1, "asking stops nothing");
-            t.stop_and_quit(cx);
+            t.stop_and_quit(Vec::new(), cx);
         });
         let busy = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
@@ -472,3 +518,33 @@ pub(super) mod tests {
         panic!("the job still runs");
     }
 }
+
+    /// The Dock and macOS ask from outside, and may be waiting.
+    #[::core::prelude::v1::test]
+    fn whoever_waits_for_the_end_hears_a_yes_or_a_no() {
+        let mut app = TestAppContext::single();
+        app.executor().allow_parking();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        assert!(cx.cx.update(asked_to_quit).is_none(), "nothing runs, so nobody has to wait");
+        root.update(cx, |t, cx| t.actions.work.clone().update(cx, |w, cx| w.start(About::Volume("a".into()), "Cloning a", cx, endless)));
+        let mut asked = cx.cx.update(asked_to_quit).expect("something runs");
+        let mut again = cx.cx.update(asked_to_quit).expect("and still does");
+        cx.run_until_parked();
+        assert_eq!((asked.try_recv(), again.try_recv()), (Ok(None), Ok(None)), "nobody has answered yet");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(asked.try_recv().is_err() && again.try_recv().is_err(), "a question that's gone is a no");
+        let mut asked = cx.cx.update(asked_to_quit).expect("it wasn't stopped");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        for _ in 0..200 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(200));
+            if asked.try_recv() == Ok(Some(true)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("nobody heard the yes");
+    }

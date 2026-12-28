@@ -750,6 +750,14 @@ impl App {
         self.platform.quit();
     }
 
+    /// Firdock patch: asked when someone else wants the app to end. With None it does so at once. Before a log out, a
+    /// restart or a shutdown macOS waits for the answer, and a sender that's dropped says no. The Dock doesn't wait:
+    /// nobody receives the answer then, and the app goes on until it calls `quit`, which doesn't ask.
+    pub fn on_should_quit(&self, mut callback: impl FnMut(&mut App) -> Option<oneshot::Receiver<bool>> + 'static) {
+        let this = self.this.clone();
+        self.platform.on_should_quit(Box::new(move || this.upgrade()?.borrow_mut().update(&mut callback)));
+    }
+
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
     pub fn refresh_windows(&mut self) {

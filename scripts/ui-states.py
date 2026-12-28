@@ -277,52 +277,68 @@ def pull(a, e, seconds):
 
 
 def ended(seconds=5):
+    """How the app ended: 0 is well, and None is not at all."""
     try:
-        return app.wait(seconds * float(os.environ.get("PATIENCE", 1))) == 0
+        return app.wait(seconds * float(os.environ.get("PATIENCE", 1)))
     except subprocess.TimeoutExpired:
-        return False
+        return None
 
 
-def quit_at_once(a, e):
-    began = time.time()
-    a.do("dock-quit")
-    check("with nothing running the Dock's Quit and a log out get their way at once", ended(), f"after {time.time() - began:.1f} s")
+def quits(how):
+    """The Dock's Quit and a log out ask only if they'd cut something off."""
+    def at_once(a, e):
+        began = time.time()
+        a.do(how)
+        code = ended()
+        check(f"with nothing running, {how} is over at once", code == 0, f"{code} after {time.time() - began:.1f} s")
 
+    def asks(a, e):
+        pull(a, e, 60)
+        a.do(how)
+        a.says(f"{how} asks while something runs", "Quit Firdock Dev now?", "Pulling busybox", "Stop and quit")
+        a.do("key escape")
+        a.says("Escape says no, and the app goes on", "Pulling busybox", never=["Stop and quit"])
+        a.do("key cmd-4")
+        a.says("and can be used as before", "made by Docker", never=["Stop and quit"])
+        a.do(how)
+        a.wait("Stop and quit")
+        a.do('click "Stop and quit"')
+        code = ended()
+        check("a yes ends it", code == 0, code)
 
-def quit_asks(a, e):
-    pull(a, e, 60)
-    a.do("dock-quit")
-    a.says("the Dock's Quit asks while something runs", "Quit Firdock Dev now?", "Pulling busybox", "Stop and quit")
-    # As when someone tries again, since nothing seems to happen.
-    a.do("dock-quit")
-    time.sleep(0.5)
-    a.do("key escape")
-    a.says("Escape says no, and the app goes on", "Pulling busybox", never=["Stop and quit"])
-    a.do("key cmd-4")
-    a.says("and can be used as before", "made by Docker", never=["Stop and quit"])
-    a.do("dock-quit")
-    a.wait("Stop and quit")
-    a.do("key cmd-w")
-    time.sleep(0.5)
-    check("closing the window says no as well", app.poll() is None)
-    a.do("dock-quit")
-    time.sleep(1)
-    a.says("without a window it opens one to ask in", "Quit Firdock Dev now?", "Stop and quit")
-    a.do('click "Stop and quit"')
-    check("a yes ends it", ended())
+    def closed(a, e):
+        pull(a, e, 60)
+        a.do(how)
+        a.wait("Stop and quit")
+        a.do("key cmd-w")
+        time.sleep(0.5)
+        check("closing the window says no as well", app.poll() is None)
+        a.do(how)
+        time.sleep(1)
+        a.says("without a window it opens one to ask in", "Quit Firdock Dev now?", "Stop and quit")
 
+    def waits(a, e):
+        pull(a, e, 4)
+        a.do(how)
+        a.wait("Stop and quit")
+        if how == "dock-quit":
+            # As someone does when nothing seems to happen.
+            a.do(how)
+            time.sleep(0.5)
+            check("a second time changes nothing", app.poll() is None and a.words().count("Stop and quit") == 1, app.poll())
+        code = ended(10)
+        check("nobody answers, the work gets done, and then it ends by itself", code == 0, code)
 
-def quit_waits(a, e):
-    pull(a, e, 4)
-    a.do("dock-quit")
-    a.wait("Stop and quit")
-    check("nobody answers, the work gets done, and then it ends by itself", ended(10))
+    parts = [at_once, asks, closed, waits]
+    for part in parts:
+        part.__name__ = f"{how}-{part.__name__}"
+    return parts
 
 
 T = tempfile.mkdtemp(prefix="fd-states.", dir="/tmp")
 if SHOTS:
     os.makedirs(SHOTS, exist_ok=True)
-for n, part in enumerate([activity, networks, networks_first, builds, builds_first, quit_at_once, quit_asks, quit_waits]):
+for n, part in enumerate([activity, networks, networks_first, builds, builds_first, *quits("dock-quit"), *quits("log-out")]):
     if os.environ.get("ONLY") and part.__name__ not in os.environ["ONLY"].split(","):
         continue
     print(f"== {part.__name__}")
@@ -331,7 +347,7 @@ for n, part in enumerate([activity, networks, networks_first, builds, builds_fir
     if part is networks_first:
         # An engine from before an update doesn't pass the list on, so Docker is asked, and may refuse.
         e.old, e.slow["GET /networks"], e.refuse["GET /networks"] = True, 1.5, "Error response from daemon: context deadline exceeded"
-    e.networks = BUILT_IN if part is quit_asks else []
+    e.networks = BUILT_IN if part.__name__.endswith("-asks") else []
     app = subprocess.Popen([APP], env={**os.environ, "FIRDOCK_HOME": home, "FIRDOCK_UI_DRIVE": f"{home}/ui.sock", "BUILDX_CONFIG": home}, stdout=subprocess.DEVNULL, stderr=open(f"{home}/app.log", "w"))
     try:
         a = Screen(f"{home}/ui.sock")
