@@ -363,9 +363,10 @@ fn target(p: &Paths, args: &[String], positional_machine: bool) -> Result<Target
     Ok(Target { machine, user, cwd, rest: args[i..].to_vec() })
 }
 
+/// A shell, or the command behind the machine's name, as with `ssh`.
 pub fn shell(p: &Paths, args: &[String]) -> Result<i32, String> {
     let t = target(p, args, true)?;
-    exec(p, &t.machine, &t.user, &t.cwd, true, &[])
+    exec(p, &t.machine, &t.user, &t.cwd, t.rest.is_empty(), &t.rest)
 }
 
 pub fn run(p: &Paths, args: &[String]) -> Result<i32, String> {

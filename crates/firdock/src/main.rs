@@ -76,7 +76,7 @@ Usage: firdock <command>
   kubectl ...   Run kubectl in that cluster
 
   machine ...   Create and manage Linux machines (see `firdock machine`)
-  shell [name]  Open a shell in a machine (-u user, -w dir)
+  shell [name]  Open a shell in a machine (-u user, -w dir), or run what comes after its name
   run <cmd>     Run a command in a machine (-m machine, -u user, -w dir)
   push <a> <b>  Copy a macOS path into a machine (-m machine)
   pull <a> <b>  Copy a machine path to macOS (-m machine)

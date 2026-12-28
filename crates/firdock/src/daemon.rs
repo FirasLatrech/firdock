@@ -331,6 +331,15 @@ fn request_path(head: &[u8]) -> Option<&str> {
     }
 }
 
+/// "GET /containers" for the log: enough to find out who keeps the VM awake, without anyone's names.
+fn kind_of(head: &[u8]) -> String {
+    let line = String::from_utf8_lossy(head.split(|b| *b == b'\r').next().unwrap_or_default()).into_owned();
+    let mut words = line.split(' ');
+    let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+    let part = path.split(['/', '?']).find(|p| !p.is_empty() && !p.starts_with("v1.")).unwrap_or_default();
+    format!("{method} /{part}")
+}
+
 // Decides what a request does to a sleeping VM. Tools ask what's running all day long, and while the VM
 // sleeps the answer is known: nothing. True means the VM is needed.
 async fn wake_for(engine: &Engine, lists: &Lists, c: &UnixStream) -> bool {
@@ -350,7 +359,10 @@ async fn wake_for(engine: &Engine, lists: &Lists, c: &UnixStream) -> bool {
         let _ = engine.vm.subscribe().wait_for(Option::is_some).await;
         return true;
     }
-    let Some(reply) = lists.answer(path, head.starts_with(b"HEAD ")).await else { return true };
+    let Some(reply) = lists.answer(path, head.starts_with(b"HEAD ")).await else {
+        eprintln!("woken by {}", kind_of(&head[..n]));
+        return true;
+    };
     let _ = c.try_read(&mut head[..n]);
     let mut left = reply.as_bytes();
     while !left.is_empty() {
@@ -1311,6 +1323,8 @@ mod tests {
         assert_eq!(request_path(b"GET /v1.x/info HTTP/1.1\r\n"), Some("/v1.x/info"));
         assert_eq!(request_path(b"POST /v1.47/containers/create HTTP/1.1\r\n"), None);
         assert_eq!(request_path(b"\xff\xfe"), None);
+        assert_eq!(kind_of(b"GET /v1.47/containers/secret-name/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"), "GET /containers");
+        assert_eq!(kind_of(b"\xff"), "\u{fffd} /");
         assert_eq!(request_path(b"GET"), None);
     }
 

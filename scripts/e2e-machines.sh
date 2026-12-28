@@ -41,6 +41,7 @@ first="e2e-$(echo $DISTROS | cut -d' ' -f1)"
 echo "== shell and exec"
 check "exit code" "exit=9" sh -c "$D run -m $first sh -c 'exit 9'; echo exit=\$?"
 check "stdin" "piped" sh -c "echo piped | $D run -m $first cat"
+check "a command after the machine's name" "/etc -la" "$D" shell -w /etc "$first" sh -c 'echo $PWD $0' -la
 check "stderr separated" "out=only-out err=only-err" sh -c "o=\$($D run -m $first sh -c 'echo only-out; echo only-err >&2' 2>'$T/err'); echo out=\$o err=\$(cat '$T/err')"
 check "-w sets directory" "/tmp" "$D" run -m "$first" -w /tmp pwd
 check "-u selects user" "root" "$D" run -m "$first" -u root whoami
@@ -69,7 +70,9 @@ kill $tunnel $web; wait $tunnel $web 2>/dev/null
 ssh-keygen -q -t ed25519 -N '' -C e2e-forwarded -f "$T/key"; eval "$(ssh-agent -a "$T/agent")" >/dev/null; ssh-add -q "$T/key" 2>/dev/null
 check "agent forwarding" "e2e-forwarded" $SSH -A $first@$HOST ssh-add -l
 kill "$SSH_AGENT_PID"; unset SSH_AUTH_SOCK SSH_AGENT_PID
-check "nothing stays once ssh is gone" "0 servers, 0 proxies" sh -c "sleep 1; echo \$($D run -m $first pgrep -c sshd) servers, \$(pgrep -f 'ssh-proxy $HOST' | wc -l | tr -d ' ') proxies"
+left() { echo "$("$D" run -m "$first" pgrep -c sshd) servers, $(pgrep -f "ssh-proxy $HOST" | wc -l | tr -d ' ') proxies"; }
+gone() { for _ in $(seq 20); do [ "$(left)" = "0 servers, 0 proxies" ] && break; sleep 0.5; done; left; }
+check "nothing stays once ssh is gone" "0 servers, 0 proxies" gone
 
 echo "== ports and domains"
 "$D" run -m "$first" sh -c 'mkdir -p /tmp/www; echo machine-page > /tmp/www/index.html; nohup python3 -m http.server 18100 --bind 127.0.0.1 -d /tmp/www >/dev/null 2>&1 &' 

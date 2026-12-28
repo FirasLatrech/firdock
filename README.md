@@ -91,6 +91,7 @@ Linux machines are full distros that share your Mac folders:
 ```bash
 firdock machine create ubuntu
 firdock shell ubuntu
+firdock shell ubuntu uname -a
 ```
 
 To use them with `ssh`, `scp`, `rsync`, Ansible or an editor's remote mode, run `firdock setup ssh` once. It makes a key of its own and adds one line to `~/.ssh/config`, which `firdock setup --undo ssh` takes out again:

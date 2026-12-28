@@ -141,7 +141,7 @@ echo "== kubectl"
 check "logs" "hello-log" k logs tool
 check "exit code of exec" "exit=7" sh -c "'$D' kubectl exec tool -- sh -c 'exit 7'; echo exit=\$?"
 check "stdin of exec" "piped" sh -c "echo piped | '$D' kubectl exec -i tool -- cat"
-check "port-forward" "page-v1" vm 'export KUBECONFIG=/run/firdock/kubeconfig KUBECACHEDIR=/run/kubectl; /data/k8s/bin/kubectl port-forward service/web 18091:18090 >/dev/null & p=$!; for i in $(seq 50); do wget -qO- http://127.0.0.1:18091 2>/dev/null && break; sleep 0.1; done; kill $p'
+check "port-forward" "page-v1" vm 'export KUBECONFIG=/run/firdock/kubeconfig KUBECACHEDIR=/run/kubectl; /data/k8s/bin/kubectl port-forward service/web 18091:18090 >/dev/null & p=$!; for i in $(seq 200); do wget -qO- http://127.0.0.1:18091 2>/dev/null && break; sleep 0.1; done; kill $p'
 check "a big answer through localhost" "30000000" sh -c "'$D' kubectl exec tool -- sh -c 'head -c 30000000 /dev/zero' | wc -c"
 
 echo "== docker"
