@@ -391,6 +391,9 @@ for i in $(seq 1 100); do
     ip route 2>/dev/null | grep -q default && [ -s /etc/resolv.conf ] && break
     sleep 0.2
 done
+# Arch makes its list of trusted keys during the first start. Until that's done nothing can be installed, and if the
+# machine stops meanwhile, it's never finished.
+if [ -f /etc/systemd/system/pacman-init.service ]; then timeout 300 systemctl start pacman-init.service; fi
 command -v sudo >/dev/null && exit 0
 if command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq sudo
@@ -402,7 +405,8 @@ elif command -v xbps-install >/dev/null; then xbps-install -Sy sudo
 fi
 "#;
 
-pub async fn create(req: &Value, progress: &mut (dyn FnMut(String) + Send)) -> Res {
+/// Makes a machine and returns its name.
+pub async fn create(req: &Value, progress: &mut (dyn FnMut(String) + Send)) -> Res<String> {
     let image = req["image"].as_str().unwrap_or("");
     let (distro, release) = match image.split_once(':') {
         Some((d, r)) => (d, Some(r)),
@@ -436,7 +440,7 @@ pub async fn create(req: &Value, progress: &mut (dyn FnMut(String) + Send)) -> R
         let _ = std::fs::remove_file(format!("{ROOT}/.dhcp/{name}"));
         let _ = std::fs::remove_dir_all(&d);
     }
-    result
+    result.map(|_| name.to_string())
 }
 
 async fn create_in(req: &Value, name: &str, distro: &str, release: Option<&str>, d: &Path, progress: &mut (dyn FnMut(String) + Send)) -> Res {

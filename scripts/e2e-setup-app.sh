@@ -34,10 +34,10 @@ do_ 'size 760 460' 'sleep 0.5'; shot 01-welcome-small; do_ 'size 1080 680' 'slee
 touch "$M/cancel"
 do_ 'click Set up' 'sleep 0.4'; shot 02-working
 do_ 'wait "Almost ready" 60'; shot 03-password-cancelled
-eq "docker stays where it was" "true false true false false true" "$(state)"
+eq "docker stays where it was" "true false true false false false true" "$(state)"
 rm "$M/cancel"; "$D" status </dev/null | awk '{print $2; exit}' > "$M/address"
 do_ 'click Try again' 'wait "is ready" 60'; shot 04-ready
-eq "all but the place of the other engine" "true false true true true true" "$(state)"
+eq "all but the place of the other engine" "true false true false true true true" "$(state)"
 do_ 'click Done' 'sleep 0.3'
 kill $PID; wait $PID 2>/dev/null; app; do_ 'wait "No containers" 20'
 eq "it comes only once" "" "$(do_ text | grep Welcome)"
@@ -74,8 +74,8 @@ eq "Docker has them" "true" "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock
 do_ 'click Updates'; shot 15-updates
 do_ 'click Reset'; shot 16-reset
 do_ 'click Undo setup…' 'wait "Undo the setup?"'; shot 17-undo-question
-do_ 'click "Undo setup"' 'sleep 1'; for _ in $(seq 40); do [ "$(state)" = "false false false false false false" ] && break; sleep 0.5; done
-eq "everything is undone" "false false false false false false" "$(state)"
+do_ 'click "Undo setup"' 'sleep 1'; for _ in $(seq 40); do [ "$(state)" = "false false false false false false false" ] && break; sleep 0.5; done
+eq "everything is undone" "false false false false false false false" "$(state)"
 do_ 'click Delete everything…' 'wait "Type delete"' 'type delete'; shot 18-delete-question
 do_ 'click "Delete everything"' 'sleep 2'; for _ in $(seq 60); do [ -z "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker images -q 2>&1)" ] && break; sleep 0.5; done
 eq "and deleted" "" "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker images -q 2>&1)"

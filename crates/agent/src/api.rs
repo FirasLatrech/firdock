@@ -82,7 +82,10 @@ pub async fn serve(mut s: UnixStream) {
                 };
                 machines::create(&req2, &mut progress).await
             };
-            done(with_progress(&mut s, job).await)
+            match with_progress(&mut s, job).await {
+                Ok(name) => json!({"ok": name}),
+                Err(e) => json!({"error": e}),
+            }
         }
         "k8s" => match req["do"].as_str() {
             Some("start") => match with_progress(&mut s, crate::k8s::start).await {

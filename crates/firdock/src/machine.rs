@@ -177,9 +177,9 @@ fn create(p: &Paths, args: &[String]) -> Result<(), String> {
     let image = pos.first().ok_or(USAGE)?;
     req["image"] = json!(image);
     req["name"] = json!(pos.get(1).cloned().unwrap_or_default());
-    call(p, req)?;
-    let name = pos.get(1).cloned().unwrap_or_else(|| image.split(':').next().unwrap_or(image).to_string());
-    eprintln!("Created. Open a shell with: firdock shell {name}");
+    // Not always what was asked for: `arch` is called archlinux.
+    let made = call(p, req)?;
+    eprintln!("Created. Open a shell with: firdock shell {}", made.as_str().unwrap_or(image));
     Ok(())
 }
 
