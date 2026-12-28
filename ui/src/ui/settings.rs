@@ -8,7 +8,7 @@ use serde_json::Value;
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// What has to be typed before everything is deleted.
 const RESET_WORD: &str = "delete";
-const STEPS: [&str; 6] = ["context", "current", "path", "domains", "https", "login"];
+const STEPS: [&str; 7] = ["context", "current", "path", "ssh", "domains", "https", "login"];
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Page {
@@ -328,6 +328,7 @@ impl Root {
             self.setup_row("current", &format!("Use {name} for docker"), &format!("Turned on, it goes to {name}, in every terminal window."), cx),
             self.setup_row("context", "Docker context", "It leaves the one you use now alone.", cx),
             self.setup_row("path", "Commands in the terminal", &format!("This adds {context} to its PATH, with one line in your shell's startup file."), cx),
+            self.setup_row("ssh", "ssh into Linux machines", "This adds one line to ~/.ssh/config. Editors and rsync use it too.", cx),
         ];
         let browser = vec![
             self.setup_row("domains", "Domains for containers", "This adds a file in /etc/resolver, and macOS asks for an administrator's password.", cx),
@@ -571,7 +572,7 @@ impl Root {
         };
         let all = vec![
             row("Settings", "Puts everything under Resources and Updates back to how it was on the first day.".into(), "reset-settings", "Use defaults", Question::Defaults, "defaults", cx),
-            row("Setup", format!("Takes back what {name} has changed on your Mac: the docker context, the line for your terminal, the domains, the certificate and starting on login."), "reset-setup", "Undo setup…", Question::Undo, "undo", cx),
+            row("Setup", format!("Takes back what {name} has changed on your Mac: the docker context, the lines for your terminal and for ssh, the domains, the certificate and starting on login."), "reset-setup", "Undo setup…", Question::Undo, "undo", cx),
             row("Containers, images, volumes and machines", format!("Deletes {}, and starts {name} again without them.", self.contents().unwrap_or("everything in Firdock".into())), "reset-all", "Delete everything…", Question::Reset, "reset", cx),
         ];
         div()
@@ -672,7 +673,7 @@ impl Root {
             Question::ApplyDocker => ("Restart Docker with these settings?".into(), if n == 0 { "Machines keep running.".into() } else { format!("{stop}, and {again}. Machines keep running.") }, "Restart Docker"),
             Question::BuiltInDocker => ("Go back to Firdock's own settings for Docker?".into(), if n == 0 { "Yours are deleted.".into() } else { format!("Yours are deleted. {stop}, and {again}.") }, "Go back"),
             Question::Defaults => ("Use the defaults?".into(), "Memory, CPU, sleep, writing to the disk and updates go back to how they were on the first day. Your containers stay.".into(), "Use defaults"),
-            Question::Undo => ("Undo the setup?".into(), "docker goes to where it went before, and your terminal, the domains, the certificate and login are as if Firdock had never been there. macOS may ask for your password. Your containers stay.".into(), "Undo setup"),
+            Question::Undo => ("Undo the setup?".into(), "docker goes to where it went before, and your terminal, ssh, the domains, the certificate and login are as if Firdock had never been there. macOS may ask for your password. Your containers stay.".into(), "Undo setup"),
             Question::Reset => (
                 "Delete everything in Firdock?".into(),
                 format!("{} are deleted for good, with all the data in them. There's no way back. Files in your Mac's own folders stay.", self.contents().unwrap_or("All containers, images, volumes and machines".into())),
