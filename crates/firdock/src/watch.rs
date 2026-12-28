@@ -35,8 +35,9 @@ const RENEW: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // A marker that hasn't come back by now was lost.
 const MARKER_LATE: Duration = Duration::from_secs(1);
-// A command goes ahead without an answer after this long. The guest is stuck then anyway.
-const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
+// A command goes ahead without an answer after this long. On an overloaded Mac the guest can take a second or two to
+// get its turn, and until it has answered it may still trust something that's out of date.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SEEN: usize = 20_000;
 // More changes than this at once are a lot.
 const LONG: usize = 32;
@@ -132,7 +133,9 @@ impl Watches {
         if self.shared.linked.load(Ordering::Relaxed) {
             let (tx, rx) = oneshot::channel();
             let _ = self.tx.send(Message::Suspend(tx));
-            let _ = tokio::time::timeout(ANSWER_TIMEOUT, rx).await;
+            if tokio::time::timeout(ANSWER_TIMEOUT, rx).await.is_err() {
+                eprintln!("the VM didn't answer in time, so what comes now may miss the latest changes in Mac folders");
+            }
         }
     }
 
@@ -1290,5 +1293,29 @@ mod tests {
         assert!(got.contains(&line('S')) && got.iter().rposition(|l| *l == line('L')) > got.iter().rposition(|l| *l == line('S')), "{:?}", &got[..3]);
         // Either macOS reported each one, or it said that it lost some and the guest starts over.
         assert!(heard(&got) == 3000 || got.contains(&line('E')), "{}", heard(&got));
+    }
+
+    #[tokio::test]
+    async fn a_command_waits_for_a_vm_that_is_slow() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Batch>();
+        let (f, markers) = (Folder::new("slow"), Folder::new("markers-slow"));
+        let watches = Arc::new(Watches::new(&markers.path(), tx));
+        watches.update(vec![f.path()]);
+        watches.heard("ok used");
+        let answered = Arc::new(AtomicBool::new(false));
+        let (w, a) = (watches.clone(), answered.clone());
+        std::thread::spawn(move || {
+            while let Some(batch) = rx.blocking_recv() {
+                if !batch.done.is_empty() {
+                    // As long as a busy Mac can keep the VM waiting for its turn.
+                    std::thread::sleep(Duration::from_millis(1500));
+                    a.store(true, Ordering::Relaxed);
+                }
+                w.heard("ok used");
+                batch.done.into_iter().for_each(|d| d.send(()).unwrap_or(()));
+            }
+        });
+        watches.before_command().await;
+        assert!(answered.load(Ordering::Relaxed), "it went ahead while the VM still trusted what it had cached");
     }
 }

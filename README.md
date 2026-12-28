@@ -261,7 +261,7 @@ Microseconds per file for 4,000 small files in a mounted Mac folder:
 A container reads a file from the VM's memory if it has been read before, without asking the Mac. That's safe because the Mac says what changes, within about 10 ms, or some more while it's very busy with files:
 
 - `crates/firdock/src/watch.rs` follows the folders that containers really have mounted, and passes each change on to the kernel (`image/kernel/patches`), which forgets what it had cached and tells file watchers.
-- **A Docker command always finds every change made before it.** Until those have been reported, the kernel trusts nothing it has cached. The same goes for a new connection to a published port, except in a constant stream of them.
+- **A Docker command finds every change made before it.** Until those have been reported, the kernel trusts nothing it has cached. The same goes for a new connection to a published port, except in a constant stream of them. If the Mac is so overloaded that the VM doesn't confirm this within 5 seconds, the command goes ahead, and the log says so.
 - macOS reports what's written to a file only when the file is closed. Files that a program on the Mac keeps open, like logs and databases, are found and watched one by one (`writers.rs`), so `tail -f` works.
 - What can't be watched isn't trusted for longer than a second, as in Docker's own VMs: network drives, files with several hard links, containers that mount all of `/Users`, and everything while a Linux machine is running.
 
