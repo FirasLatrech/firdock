@@ -1,11 +1,13 @@
 #!/bin/sh
 # Cut a Firdock release, the same way as Firkit: bump the version, build, sign, and publish it.
 #
-#   ./scripts/release.sh patch|minor|major|current --notes "What changed" [--critical]
+#   ./scripts/release.sh patch|minor|major|current --notes "What changed" [--critical] [--github OWNER/REPO]
 #
 #   patch     a fix (0.1.0 → 0.1.1)            current     release the version as it is (the first release)
 #   minor     new features (0.1.1 → 0.2.0)     --critical  the app marks the update as important
 #   major     big changes (0.2.0 → 1.0.0)
+#   --github  the app looks for updates in this repository's releases. scripts/publish.sh then puts it there
+#   --behind  goes on although a part has a newer version (scripts/versions.py)
 #
 # Writes to $FIRDOCK_DIST (default ./dist):
 #   Firdock-<v>.dmg        for new users to download
@@ -31,17 +33,19 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 export SIGN_IDENTITY
 bump="$1"
 [ $# -gt 0 ] && shift
-critical=false notes=""
+critical=false notes="" behind=false github=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --critical) critical=true ;;
         --notes) notes="$2"; shift ;;
+        --github) github="$2"; shift ;;
+        --behind) behind=true ;;
         *) echo "unknown option: $1" >&2; exit 1 ;;
     esac
     shift
 done
 
-usage="usage: ./scripts/release.sh patch|minor|major|current --notes \"What changed\" [--critical]"
+usage="usage: ./scripts/release.sh patch|minor|major|current --notes \"What changed\" [--critical] [--github OWNER/REPO]"
 old=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/firdock/Cargo.toml | head -1)
 new=$(echo "$old" | awk -F. -v b="$bump" '
     b == "major" { print $1 + 1 ".0.0"; next }
@@ -53,6 +57,13 @@ new=$(echo "$old" | awk -F. -v b="$bump" '
 [ -f "$KEY" ] || { echo "No release key at $KEY." >&2; exit 1; }
 [ -x "${DOCKER_CLIENT:-target/docker-client}/docker-buildx" ] || { echo "Run scripts/docker-client.sh first: the app comes with the docker command." >&2; exit 1; }
 [ -z "$NOTARY_PROFILE" ] || [ "$SIGN_IDENTITY" != "-" ] || { echo "NOTARY_PROFILE needs a Developer ID SIGN_IDENTITY." >&2; exit 1; }
+case "$github" in
+    "") ;;
+    */*) FIRDOCK_FEED="https://github.com/$github/releases/latest/download"; export FIRDOCK_FEED ;;
+    *) echo "--github needs OWNER/REPO." >&2; exit 1 ;;
+esac
+# Docker's and the kernel's security fixes only reach anyone in a release.
+$behind || ./scripts/versions.py || { echo "Update what's behind first (image/moby/README.md, image/kernel/README.md), or go on with --behind." >&2; exit 1; }
 # The app must trust the key this release is signed with.
 openssl ec -in "$KEY" -pubout 2>/dev/null | cmp -s - release/update-key.pub.pem \
     || { echo "$KEY doesn't match release/update-key.pub.pem." >&2; exit 1; }
@@ -147,5 +158,7 @@ os.replace(tmp, e["OUT"])
 PY
 
 ls -lh "$DIST/$zip" "$DMG"
-echo "Published Firdock $new to $DIST/stable.json"
+echo "Firdock $new is in $DIST"
+if [ -n "$github" ]; then echo "Put it on GitHub with: ./scripts/publish.sh $github"
+elif [ -z "$FIRDOCK_FEED" ]; then echo "It looks for updates in $DIST on this Mac only. For other people: --github OWNER/REPO, or FIRDOCK_FEED."; fi
 [ -n "$NOTARY_PROFILE" ] || echo "Not notarized: new users allow it once in Privacy & Security (see the note in the DMG)."

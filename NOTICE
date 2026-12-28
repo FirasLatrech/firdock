@@ -1,0 +1,22 @@
+Firdock
+Copyright 2026 Firas Latrach
+
+Licensed under the Apache License, Version 2.0 (LICENSE), apart from these parts, which keep their own licenses:
+
+- image/kernel: the configuration of and the patches to Linux, some of them from Kiri
+  (https://github.com/libracoder/kiri), GPL-2.0-only.
+- image/crun-*.patch: patches to crun, GPL-2.0-or-later.
+- image/openssh-account.patch: a patch to OpenSSH, under OpenSSH's own license (BSD).
+- image/moby: patches to Docker Engine and containerd, Apache-2.0. Their notices are in image/moby/NOTICE.
+- ui/vendor/gpui: GPUI by Zed Industries, with changes, Apache-2.0.
+- ui/assets/fonts: Cal Sans, SIL Open Font License 1.1.
+- ui/assets/icons: Solar icons, CC BY 4.0.
+- ui/assets/logos: logos from SVG Logos (CC0), Devicon (MIT) and Simple Icons (CC0). Brand names and logos belong to
+  their owners.
+
+crates/firdock/src/watch.rs follows the rules by which Kiri (Copyright the Kiri authors, Apache-2.0) reports changes of
+files on macOS.
+
+The app also contains programs built from source or taken as they are published, among them Linux, crun, runc, Docker
+Engine, containerd, QEMU, OpenSSH and packages of Alpine Linux, and for macOS the docker command, Compose and Buildx.
+Their licenses are in the app, in Contents/Resources/licenses, and in the VM's image.
