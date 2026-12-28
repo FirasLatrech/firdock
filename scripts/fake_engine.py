@@ -78,6 +78,8 @@ class Engine:
         # Seconds to wait before answering, by the beginning of a question, and what to refuse with.
         self.slow, self.refuse = {}, {}
         self.old = False
+        # The cluster as the daemon knows it, and what's in it, by its address in the API.
+        self.k8s, self.objects = None, {}
         self.changes, self.asked = 1, []
         self.watchers, self.lock = [], threading.Lock()
         for name, serve in [("control.sock", self.control), ("docker.sock", self.http)]:
@@ -103,7 +105,7 @@ class Engine:
             c.close()
 
     def state(self):
-        return json.dumps({"ip": "192.168.64.9", "asleep": self.asleep, "docker": self.docker and not self.asleep, "vm_pid": os.getpid(), "machines": self.machines, "boot": 1, "changes": self.changes, "images": 1, "volumes": 1, "networks": 1}) + "\n"
+        return json.dumps({"ip": "192.168.64.9", "asleep": self.asleep, "docker": self.docker and not self.asleep, "vm_pid": os.getpid(), "machines": self.machines, "boot": 1, "changes": self.changes, "images": 1, "volumes": 1, "networks": 1, "k8s": self.k8s}) + "\n"
 
     def changed(self):
         with self.lock:
@@ -138,12 +140,32 @@ class Engine:
             c.sendall(json.dumps(lists).encode())
         elif q.startswith("usage") and not self.old and not self.asleep:
             c.sendall(json.dumps(self.usage(q[6:])).encode())
+        elif q == "status":
+            c.sendall(b"running 192.168.64.9\n")
+        elif q == "agent":
+            c.sendall(b"ok\n")
+            self.agent(c)
         elif q == "watch":
             with self.lock:
                 c.sendall(self.state().encode())
                 self.watchers.append(c)
             while c.recv(64):
                 pass
+
+    def agent(self, c):
+        """What the command line tool asks the VM. kubectl can only follow things."""
+        ask = json.loads(c.makefile().readline())
+        what = f"{ask['op']} {ask.get('do') or ask['argv'][2].split('?')[0]}"
+        self.wait(what)
+        why = next((w for k, w in self.refuse.items() if what.startswith(k)), None)
+        if why or ask["op"] != "kubectl":
+            return c.sendall(json.dumps({"error": why or "that isn't pretended"}).encode() + b"\n")
+        events = [{"type": "ADDED", "object": o} for o in self.objects.get(what.split(" ")[1], [])]
+        events.append({"type": "BOOKMARK", "object": {"metadata": {"annotations": {"k8s.io/initial-events-end": "true"}}}})
+        lines = "".join(json.dumps(e) + "\n" for e in events).encode()
+        c.sendall(b'{"ok": true}\n' + b"\1" + struct.pack(">I", len(lines)) + lines)
+        while c.recv(4096):
+            pass
 
     def usage(self, one):
         """Every container uses what `uses` says: CPU percent, memory, and bytes a second of disk and network."""
@@ -249,6 +271,13 @@ def container(name, image="alpine:3.23", state="running", project=None, network=
     networks = {network: {"NetworkID": network_id(network), "IPAddress": ip if state == "running" else "", "GlobalIPv6Address": ""}} if network != "host" else {}
     return {"Id": id, "Names": [f"/{full}"], "Image": image, "ImageID": f"sha256:{image}", "State": state, "Status": status or ("Up 5 minutes" if state == "running" else "Exited (0) 5 minutes ago"), "Labels": labels, "Mounts": [], "HostConfig": {"NetworkMode": network},
             "Ports": [{"PrivatePort": b, "Type": "tcp", **({"PublicPort": a, "IP": "127.0.0.1"} if a else {})} for a, b in ports], "NetworkSettings": {"Networks": networks}, "_names": [full, name, id[:12]]}
+
+
+def pod(name, space="default", image="nginx:alpine", state=None, restarts=0, age=300, labels=None):
+    """A pod that runs, unless `state` says something else."""
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+    status = {"name": "main", "ready": state is None, "restartCount": restarts, "state": state or {"running": {}}, "containerID": f"docker://{network_id(name)}"}
+    return {"metadata": {"name": name, "namespace": space, "uid": f"{space}-{name}", "creationTimestamp": at, "labels": labels or {}}, "spec": {"containers": [{"name": "main", "image": image}]}, "status": {"phase": "Running", "podIP": "10.42.0.9", "containerStatuses": [status]}}
 
 
 def network_id(name):

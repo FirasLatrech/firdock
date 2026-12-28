@@ -453,21 +453,34 @@ def kubernetes(a):
     a.shot("k8s-stopped")
     a.clicked("Start")
     check("and all of it comes back", a.has("Running · ", "localhost:18478", seconds=60), a.words())
-    if os.environ.get("IDLE"):
-        kubectl("delete", "deployment,service,pod", "--all")
-        kubectl("delete", "namespace", "shop")
-        check("an empty cluster on the screen lets the VM sleep", until(lambda: state()["asleep"], 60) and a.has("Nothing runs in the cluster, so the VM is off", seconds=8), a.words())
-        a.shot("k8s-asleep")
-        time.sleep(5)
-        check("looking at it doesn't wake it", state()["asleep"] and followers() == 0)
-        a.clicked("Wake it up")
-        check("until someone asks", a.has("Nothing in the cluster yet", seconds=30) and not state()["asleep"], a.words())
     a.clicked("[More]", "Delete cluster…")
     a.clicked("Delete cluster…", "Delete the cluster?")
     check("deleting names what goes", a.has("Everything in it is deleted for good", "orders"), a.words())
     a.shot("k8s-delete")
     a.clicked("Delete cluster", "Start Kubernetes", seconds=60)
     check("and it's gone", not state()["k8s"] and not os.path.exists(f"{HOME}/k8s"))
+
+
+def kubernetes_asleep(a):
+    print("== kubernetes asleep")
+    if state()["k8s"] or os.path.exists(f"{HOME}/k8s/kubeconfig"):
+        return print("     left out: there's a cluster already, and this would delete it")
+    a.do("key cmd-7")
+    a.clicked("Start Kubernetes", "Nothing in the cluster yet", seconds=150)
+    check("an empty cluster on the screen lets the VM sleep", until(lambda: state()["asleep"], 60) and a.has("Nothing runs in the cluster, so the VM is off", seconds=8), a.words())
+    a.shot("k8s-asleep")
+    a.do("key cmd-1")
+    a.do("key cmd-7")
+    time.sleep(3)
+    check("looking at it doesn't wake it", state()["asleep"] and followers() == 0)
+    a.clicked("Wake it up")
+    check("until someone asks", a.has("Nothing in the cluster yet", seconds=30) and not state()["asleep"], a.words())
+    kubectl("create", "deployment", "web", "--image", "nginx:alpine")
+    check("and then it shows what's new", a.has("web-", "Running", seconds=30), a.words())
+    a.clicked("[More]", "Delete cluster…")
+    a.clicked("Delete cluster…", "Everything in it is deleted for good")
+    a.do("key enter")
+    check("deleting it leaves nothing", a.has("Start Kubernetes", seconds=60) and not state()["k8s"], a.words())
 
 
 def asleep(a):
@@ -496,7 +509,7 @@ try:
     a = Screen(f"{T}/ui.sock")
     a.do("size 1080 680")
     a.wait("Containers")
-    for part in [activity, networks, builds, menu, kubernetes] + ([asleep] if os.environ.get("IDLE") else []):
+    for part in [activity, networks, builds, menu, kubernetes] + ([asleep, kubernetes_asleep] if os.environ.get("IDLE") else []):
         if not os.environ.get("ONLY") or part.__name__ in os.environ["ONLY"].split(","):
             part(a)
 finally:

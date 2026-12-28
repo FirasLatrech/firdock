@@ -408,6 +408,10 @@ pub fn follow<T: Clone + PartialEq + Send + 'static>(path: &str, read: fn(&Value
     let path = format!("{path}{join}watch=1&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
     let line = Arc::new(Mutex::new(Line::default()));
     let follow = Follow(line.clone());
+    // A test of the window mustn't reach whatever `firdock` this Mac has.
+    if cfg!(test) {
+        return follow;
+    }
     std::thread::spawn(move || loop {
         let mut kubectl = match kubectl(&["get", "--raw", &path]).spawn() {
             Ok(k) => k,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts the app's Activity, Networks and Builds screens into every state they have, with an engine that only
+"""Puts the app's Activity, Networks, Builds and Kubernetes screens into every state they have, with an engine that only
 pretends (fake_engine.py), checks what they say and takes pictures. Needs no VM and no Docker:
 
   cargo build --manifest-path ui/Cargo.toml --features drive
@@ -264,6 +264,67 @@ def builds_first(a, e):
     a.says("builds with a Docker that is too old", "Not with this engine", seconds=6)
 
 
+def kubernetes(a, e):
+    a.do("key cmd-7")
+    a.says("kubernetes off", "Images you've built are there", "85 MB", "Start Kubernetes", sizes=True)
+    e.refuse["k8s start"] = 'couldn\'t download Kubernetes: Head "https://registry-1.docker.io": dial tcp: lookup registry-1.docker.io: no such host'
+    a.do('click "Start Kubernetes"')
+    a.says("kubernetes that did not start", "Kubernetes didn't start", "Check the Mac's internet connection", "Start Kubernetes")
+    os.makedirs(f"{e.home}/k8s")
+    open(f"{e.home}/k8s/kubeconfig", "w").close()
+    e.changed()
+    a.says("kubernetes stopped", "Kubernetes is stopped", "Everything in the cluster is kept", never=["85 MB"])
+    e.slow["kubectl"], e.k8s = 1.5, {"ready": True, "ports": []}
+    e.changed()
+    a.says("kubernetes loading", "Loading…")
+    a.says("kubernetes with nothing in it", "Nothing in the cluster yet", "kubectl create deployment web", sizes=True)
+    e.slow.clear()
+    waits = lambda reason, message="": {"waiting": {"reason": reason, "message": message}}
+    e.objects["/api/v1/pods"] = [pod(f"web-{i:02d}", labels={"app": "web"}, age=i * 7000) for i in range(40)] + [
+        pod("api", "shop", state=waits("CrashLoopBackOff"), restarts=12), pod("db", "shop", "postgres:18", state=waits("ImagePullBackOff", 'Back-off pulling image "postgres:99": manifest unknown')),
+        pod("migrate", "shop", state={"terminated": {"exitCode": 0, "reason": "Completed"}}), pod("a-pod-with-a-name-that-is-much-too-long-for-the-list-on-the-left", "kube-system")]
+    e.objects["/api/v1/services"] = [{"metadata": {"name": "front", "namespace": "default"}, "spec": {"type": "LoadBalancer", "clusterIP": "10.43.0.7", "selector": {"app": "web"}, "ports": [{"port": 8080}]}}]
+    e.objects["/api/v1/namespaces/shop/events"] = [{"type": "Warning", "reason": "Failed", "message": "Error: ErrImagePull", "count": 3, "metadata": {"name": "db.1", "namespace": "shop"}}]
+    e.k8s = {"ready": True, "ports": [{"proto": "tcp", "port": 8080, "to": "10.43.0.7:8080"}]}
+    e.changed()
+    a.do("key cmd-1")
+    a.do("key cmd-7")
+    a.says("kubernetes with forty pods", "40 pods · 1 service", "Running · ", sizes=True)
+    a.do("key cmd-f")
+    a.do("type shop")
+    a.says("kubernetes filtered by a namespace", "Keeps crashing · 12 restarts", "Can't get its image", "Finished", "2 failing", never=["web-01"])
+    a.do("click db")
+    a.do('click "Info"')
+    a.says("kubernetes pod without its image", "There's no image with this name and tag", "Getting its image failed", "3 times", sizes=True)
+    a.do("key cmd-f")
+    a.do("key cmd-a")
+    a.do("type fro")
+    a.wait("localhost:8080")
+    a.do("click front")
+    a.says("kubernetes service", "Pods behind it", "front.default.svc.cluster.local", sizes=True)
+    e.refuse["kubectl"], e.objects = "there's no cluster running. Start it with: firdock k8s start", {}
+    a.do("key cmd-1")
+    a.do("key cmd-7")
+    a.says("kubernetes that can not be reached", "Couldn't load the cluster", "Try again")
+    e.refuse.clear()
+    a.do('click "Try again"')
+    a.says("kubernetes after trying again", "Nothing in the cluster yet")
+    e.asleep, before = True, len(e.asked)
+    e.changed()
+    time.sleep(1)
+    a.do("key cmd-1")
+    a.do("key cmd-7")
+    a.says("kubernetes asleep", "Nothing runs in the cluster, so the VM is off", "Wake it up", sizes=True)
+    time.sleep(2)
+    check("looking at it doesn't wake the VM", not any(q.startswith("kubectl") for q in e.asked[before:]), e.asked[before:])
+    e.slow["kubectl"] = 1.5
+    a.do('click "Wake it up"')
+    a.says("kubernetes waking up", "Waking up…")
+    e.asleep = False
+    e.changed()
+    a.says("kubernetes after waking up", "Nothing in the cluster yet")
+
+
 def pull(a, e, seconds):
     """Something that runs for this long, and that quitting would cut off."""
     e.slow["POST /images/create"] = seconds
@@ -338,7 +399,7 @@ def quits(how):
 T = tempfile.mkdtemp(prefix="fd-states.", dir="/tmp")
 if SHOTS:
     os.makedirs(SHOTS, exist_ok=True)
-for n, part in enumerate([activity, networks, networks_first, builds, builds_first, *quits("dock-quit"), *quits("log-out")]):
+for n, part in enumerate([activity, networks, networks_first, builds, builds_first, kubernetes, *quits("dock-quit"), *quits("log-out")]):
     if os.environ.get("ONLY") and part.__name__ not in os.environ["ONLY"].split(","):
         continue
     print(f"== {part.__name__}")

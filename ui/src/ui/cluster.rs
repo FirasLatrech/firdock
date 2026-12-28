@@ -40,6 +40,8 @@ pub(super) struct Cluster {
     trouble: Option<String>,
     /// Nothing runs in it, so it isn't followed until something happens in the VM.
     resting: bool,
+    /// Someone has asked for it while the VM was asleep.
+    waking: bool,
     /// The window has drawn itself since the last tick.
     drawn: bool,
     ticking: bool,
@@ -189,9 +191,11 @@ impl Root {
 
     /// Nothing is followed while something else is on the screen.
     pub(super) fn leave_cluster(&mut self) {
-        if self.section != Section::Kubernetes || self.engine != Engine::Running || self.asleep {
-            self.cluster.let_go();
-            self.cluster.trouble = None;
+        let c = &mut self.cluster;
+        c.waking &= self.asleep && self.section == Section::Kubernetes;
+        if self.section != Section::Kubernetes || self.engine != Engine::Running || self.asleep && !c.waking {
+            c.let_go();
+            c.trouble = None;
         }
     }
 
@@ -203,6 +207,7 @@ impl Root {
             return;
         }
         c.trouble = None;
+        c.waking = wake;
         c.turn += 1;
         let turn = c.turn;
         c.shared = cluster::is_shared();
@@ -363,6 +368,14 @@ impl Root {
                 .await;
             let _ = this.update(cx, |t, cx| {
                 t.cluster.doing = None;
+                // Someone may be doing something else meanwhile.
+                if t.section != Section::Kubernetes {
+                    match &r {
+                        Ok(()) if what == "start" => t.show_info("Kubernetes is running".into(), cx),
+                        Ok(()) => {}
+                        Err(e) => t.show_error(e.clone(), cx),
+                    }
+                }
                 t.cluster.error = r.err();
                 t.cluster.selected = t.cluster.selected.take().filter(|_| what != "delete");
                 t.take_cluster(known, cx);
@@ -675,7 +688,7 @@ impl Root {
             let short = if why.is_empty() { "The connection to the VM ended." } else { &said.short };
             return self.trouble("Couldn't load the cluster", short, said.details, |t, cx| t.follow_cluster(true, cx), cx);
         }
-        if self.asleep {
+        if self.asleep && !c.waking {
             let wake = button("cluster-wake", "Wake it up", false).on_click(cx.listener(|t, _, _, cx| {
                 t.cluster.resting = false;
                 t.follow_cluster(true, cx);
@@ -683,11 +696,11 @@ impl Root {
             }));
             return empty_state("wheel", "Asleep", "Nothing runs in the cluster, so the VM is off. It wakes up by itself when you use kubectl.").child(div().mt_3().child(wake)).into_any_element();
         }
-        if c.pods.is_none() || c.services.is_none() {
-            return empty_state("wheel", "Loading…", "").into_any_element();
+        if c.waking || c.pods.is_none() || c.services.is_none() {
+            return empty_state("wheel", if c.waking { "Waking up…" } else { "Loading…" }, "").into_any_element();
         }
         empty_state("wheel", "Nothing in the cluster yet", "Pods and services show up here once you make some, for example with")
-            .child(div().w(px(400.)).max_w_full().flex().justify_center().child(self.command_line(&format!("{} kubectl create deployment web --image nginx", crate::channel::context()), cx)))
+            .child(div().w(px(440.)).max_w_full().flex().justify_center().child(self.command_line(&format!("{} kubectl create deployment web --image nginx", crate::channel::context()), cx)))
             .into_any_element()
     }
 
@@ -779,8 +792,8 @@ impl Root {
         let now = cluster::now();
         let mut card = info_card();
         for (i, e) in list.iter().enumerate() {
-            let age = e.last.map_or(String::new(), |l| cluster::age(l, now));
-            let when = if e.times > 1 { format!("{} times · {age}", e.times) } else { age };
+            let often = (e.times > 1).then(|| format!("{} times", e.times));
+            let when = often.into_iter().chain(e.last.map(|l| cluster::age(l, now))).collect::<Vec<_>>().join(" · ");
             card = card.when(i > 0, |c| c.child(div().h(px(1.)).mx_3().bg(border()))).child(
                 div()
                     .flex()
@@ -871,9 +884,9 @@ impl Root {
             .p_4()
             .child(header)
             .when(wants, |d| d.child(section_label("On your Mac")).child(here))
-            .when(s.outside.is_none(), |d| d.child(section_label("Pods behind it")).child(behind))
             .child(section_label("Details"))
-            .child(details);
+            .child(details)
+            .when(s.outside.is_none(), |d| d.child(section_label("Pods behind it")).child(behind));
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).into_any_element()
     }
 
