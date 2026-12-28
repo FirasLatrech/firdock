@@ -472,7 +472,13 @@ def container(app):
     app.click("Updating t-slow")
     app.need("Running work")
     app.click("[Cancel]")
-    again = lambda: (lambda c: c["Id"] == was["Id"] and c["State"]["Running"] and c["State"]["StartedAt"] != was["State"]["StartedAt"])(inspect("t-slow"))
+    began = time.time()
+
+    def again():
+        c = inspect("t-slow")
+        # Docker had stopped it and it was started again, or it never came to that. After ten seconds it won't any more.
+        return c["Id"] == was["Id"] and c["State"]["Running"] and (c["State"]["StartedAt"] != was["State"]["StartedAt"] or time.time() - began > 10)
+
     check("one that's canceled while the container stops leaves it running", app.until(again, 20), inspect("t-slow").get("State"))
     app.do("click 900 300")
     docker("rm", "-f", "t-slow")
@@ -646,7 +652,7 @@ def clean(app, tmp):
     before = {k: set(names(k)) for k in ("containers", "images", "volumes")}
     app.section("Clean up")
     app.need("What can go", 20)
-    app.until("Build cache")
+    app.until("Frees about", 20)
     picked = [t[0] for t in app.texts() if t[0].startswith("Frees about")]
     check("volumes and containers aren't picked beforehand", picked and "volume" not in picked[0] and "container" not in picked[0], picked)
     app.shot("clean")

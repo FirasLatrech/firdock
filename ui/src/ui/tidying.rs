@@ -13,6 +13,8 @@ pub(super) struct CleanUp {
     error: Option<String>,
     loading: bool,
     picked: HashSet<(Kind, String)>,
+    /// Someone has picked something or taken it out. Until then it's what can safely go, whenever that turns up.
+    touched: bool,
     /// The kinds whose things are listed one by one.
     open: HashSet<Kind>,
     /// The page is on screen, so it was measured when it came there.
@@ -74,6 +76,7 @@ impl Root {
 
     /// Asks Docker what there is. `fresh` forgets what was picked, and picks what can safely go.
     fn measure_space(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        self.actions.clean.touched &= !fresh;
         if std::mem::replace(&mut self.actions.clean.loading, true) {
             return;
         }
@@ -85,7 +88,7 @@ impl Root {
                 c.loading = false;
                 c.error = usage.as_ref().err().map(|e| e.to_string());
                 if let Ok(u) = usage {
-                    if fresh || c.usage.is_none() {
+                    if !c.touched {
                         c.picked = u.safe();
                     }
                     c.picked.retain(|(k, id)| u.items.iter().any(|i| i.kind == *k && i.id == *id));
@@ -119,6 +122,7 @@ impl Root {
     }
 
     fn mark(&mut self, kind: Kind, ids: Vec<String>, on: bool, cx: &mut Context<Self>) {
+        self.actions.clean.touched = true;
         for id in ids {
             if on {
                 self.actions.clean.picked.insert((kind, id));
@@ -157,6 +161,7 @@ impl Root {
                 go_extra: None,
                 act: std::rc::Rc::new(move |t, _, _, cx| {
                     let items = items.clone();
+                    t.actions.clean.touched = false;
                     t.actions.work.clone().update(cx, |w, cx| w.start(About::CleanUp, "Cleaning up", cx, move |r| cleanup::clean(&items, r)));
                 }),
             },

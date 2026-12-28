@@ -34,10 +34,10 @@ do_ 'size 760 460' 'sleep 0.5'; shot 01-welcome-small; do_ 'size 1080 680' 'slee
 touch "$M/cancel"
 do_ 'click Set up' 'sleep 0.4'; shot 02-working
 do_ 'wait "Almost ready" 60'; shot 03-password-cancelled
-eq "docker stays where it was" "true false true false false false true" "$(state)"
+eq "docker stays where it was" "true false true false false false false true" "$(state)"
 rm "$M/cancel"; "$D" status </dev/null | awk '{print $2; exit}' > "$M/address"
 do_ 'click Try again' 'wait "is ready" 60'; shot 04-ready
-eq "all but the place of the other engine" "true false true false true true true" "$(state)"
+eq "all but the place of the other engine, and the usual socket" "true false true false false true true true" "$(state)"
 do_ 'click Done' 'sleep 0.3'
 kill $PID; wait $PID 2>/dev/null; app; do_ 'wait "No containers" 20'
 eq "it comes only once" "" "$(do_ text | grep Welcome)"
@@ -54,6 +54,8 @@ eq "ssh gets one line of ours, before what was there" "true Include Host" "$(sta
 do_ "click $(switch_of 'ssh into Linux machines')" 'wait "know your Linux machines" 20'
 eq "and is as it was once that's turned off" "false Host elsewhere" "$(state ssh) $(cat "$H/.ssh/config")"
 do_ "click $(switch_of 'ssh into Linux machines')" 'wait "ssh ubuntu@firdock-dev" 20'
+do_ "click $(switch_of "Docker's usual socket")" 'wait "docker.sock find Firdock Dev." 20'
+eq "programs that only look at the usual place find it" "true $FIRDOCK_HOME/run/docker.sock" "$(state socket) $(readlink "$M/var/run/docker.sock")"
 touch "$M/cancel"; do_ "click $(switch_of 'Domains for containers')" 'wait "was cancelled" 20'; shot 07-general-error
 eq "and stays on when the Mac says no" "true" "$(state domains)"
 rm "$M/cancel"; DOCKER_CONFIG="$H/.docker" docker context use orbstack >/dev/null 2>&1
@@ -80,8 +82,8 @@ eq "Docker has them" "true" "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock
 do_ 'click Updates'; shot 15-updates
 do_ 'click Reset'; shot 16-reset
 do_ 'click Undo setup…' 'wait "Undo the setup?"'; shot 17-undo-question
-do_ 'click "Undo setup"' 'sleep 1'; for _ in $(seq 40); do [ "$(state)" = "false false false false false false false" ] && break; sleep 0.5; done
-eq "everything is undone" "false false false false false false false" "$(state)"
+do_ 'click "Undo setup"' 'sleep 1'; for _ in $(seq 40); do [ "$(state)" = "false false false false false false false false" ] && break; sleep 0.5; done
+eq "everything is undone" "false false false false false false false false" "$(state)"
 do_ 'click Delete everything…' 'wait "Type delete"' 'type delete'; shot 18-delete-question
 do_ 'click "Delete everything"' 'sleep 2'; for _ in $(seq 60); do [ -z "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker images -q 2>&1)" ] && break; sleep 0.5; done
 eq "and deleted" "" "$(DOCKER_HOST="unix://$FIRDOCK_HOME/run/docker.sock" docker images -q 2>&1)"
