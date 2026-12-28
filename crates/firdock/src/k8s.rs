@@ -109,6 +109,14 @@ fn merge(p: &Paths, add: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes the cluster out of the user's own kubeconfig if it's in there, for `firdock uninstall`.
+pub fn forget(p: &Paths) {
+    let Some(theirs) = kubeconfig::users_file() else { return };
+    if kubeconfig::edit(&theirs, |text| kubeconfig::remove(text, &entry(p))) == Ok(true) {
+        println!("Took the context `{}` out of {}.", channel::context(), theirs.display());
+    }
+}
+
 fn status(p: &Paths) -> Result<(), String> {
     let Some(state) = state(p) else {
         println!("off (Firdock isn't running)");

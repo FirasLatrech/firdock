@@ -162,7 +162,7 @@ pub fn remove(text: &str, entry: &Entry) -> Result<String, String> {
 /// The file that kubectl would put a new context in.
 pub fn users_file() -> Option<PathBuf> {
     let list: Vec<PathBuf> = std::env::var_os("KUBECONFIG").iter().flat_map(std::env::split_paths).filter(|p| !p.as_os_str().is_empty()).collect();
-    list.iter().find(|p| p.exists()).or(list.last()).cloned().or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".kube/config")))
+    list.iter().find(|p| p.exists()).or(list.last()).cloned().or_else(|| Some(PathBuf::from(crate::channel::user_home()).join(".kube/config")))
 }
 
 /// Like kubectl's own lock, so the two don't overwrite each other's changes.

@@ -79,6 +79,15 @@ check "loopback server reaches Mac localhost" "machine-page" curl -sS -m 5 http:
 check "machine forward stays up on IPv4 and IPv6" "stable=16" sh -c 'n=0; for i in 1 2 3 4 5 6 7 8; do curl -s -m 2 -o /dev/null http://127.0.0.1:18100/ && n=$((n+1)); curl -s -g -m 2 -o /dev/null "http://[::1]:18100/" && n=$((n+1)); sleep 1; done; echo stable=$n'
 "$D" run -m "$first" sh -c 'nohup python3 -m http.server 18101 -d /tmp/www >/dev/null 2>&1 &'
 sleep 4
+own() { python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"state\n")
+print((json.loads(s.makefile().readline())["domains"] or {}).get(sys.argv[2], "none"))' "${FIRDOCK_HOME:-$HOME/.firdock-dev}/run/control.sock" "$1"; }
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 26 ]; then
+    "$D" run -m "$first" sh -c 'nohup python3 -m http.server 18101 -d /tmp/www >/dev/null 2>&1 &'; sleep 1
+    check "it has an address of its own on the Mac" "machine-page" curl -sS -m 5 "http://$(own "$first.firdock.local"):18101/"
+    check "names below its own lead there too" "$(own "$first.firdock.local")" own "*.$first.firdock.local"
+fi
 check "https domain for machine" "machine-page" curl -sS -m 5 --cacert "$CA" --resolve "$first.firdock.local:443:$VM_IP" "https://$first.firdock.local/"
 check "docker reachable by machine's bridge" "198.19.250" "$D" run -m "$first" ip -4 route
 # On the Mac, only on its localhost.

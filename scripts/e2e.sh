@@ -310,7 +310,31 @@ OURS_STAY="published=1 http=1 https=1 inside=1 Address: 198.19.249.2"; stay() { 
 check "a container that publishes 80, 443 and 53 takes nothing over" "$OURS_STAY" stay
 docker rm -f e2e-domain >/dev/null
 
-echo "== the VM's address"
+echo "== an address of its own for each container"
+own() { python3 -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"state\n")
+print((json.loads(s.makefile().readline())["domains"] or {}).get(sys.argv[2], "none"))' "${FIRDOCK_HOME:-$HOME/.firdock-dev}/run/control.sock" "$1.firdock.local"; }
+later() { for _ in $(seq 40); do [ "$(own "$1")" "$2" none ] && break; sleep 0.1; done; own "$1"; } # name, "!=" or "="
+pong() { printf 'PING\r\n' | nc -w 3 "$1" 6379 | tr -d '\r'; }
+OWN=; [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ] || OWN=yes
+if [ -z "$OWN" ]; then echo "skipped: only macOS 26 and later have networks for this"; else
+    docker run -d --name e2e-db --network e2e-net redis:7-alpine >/dev/null; docker run -d --name e2e-udp alpine:3.23 nc -u -l -p 5000 -e cat >/dev/null
+    docker run -d --name e2e-web nginx:alpine >/dev/null; DB="$(later e2e-db !=)"; UDP="$(later e2e-udp !=)"; WEB="$(later e2e-web !=)"
+    check "a port that nobody has published" "PONG" pong "$DB"
+    check "a closed one is refused" "refused" sh -c "nc -z -w 3 $DB 6380 || echo refused"
+    check "UDP" "hello" sh -c "echo hello | nc -u -w 1 $UDP 5000"
+    check "ping" " 0.0% packet loss" ping -c 1 -t 3 "$DB"
+    check "web pages still go through the proxy" "Welcome to nginx" curl -sS -m 5 --resolve "e2e-web.firdock.local:80:$WEB" http://e2e-web.firdock.local
+    check "HTTPS too" "Welcome to nginx" curl -sS -m 5 --cacert "$firdock_ca" --resolve "e2e-web.firdock.local:443:$WEB" https://e2e-web.firdock.local
+    docker rm -f e2e-db >/dev/null; check "it's gone with its container" "none refused" sh -c "echo $(later e2e-db =) \$(nc -z -w 3 $DB 6379 || echo refused)"
+    docker run -d --name e2e-db redis:7-alpine >/dev/null
+    check "made again, it has the same one" "$DB" later e2e-db !=
+    docker rm -f e2e-db e2e-udp e2e-web >/dev/null
+fi
+
+echo "== the VM's address, on the network that all VMs share"
+$D stop >/dev/null; FIRDOCK_NETWORK=shared $D start >/dev/null; VM_IP="$($D status | awk '{print $2}')"
 docker run -d --name e2e-domain -p 18083:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18083
 NET="${VM_IP%.*}"; for n in $(seq 240 252); do [ "$NET.$n" != "$VM_IP" ] && ! vmnet "ping -c 1 -W 1 $NET.$n" >/dev/null && break; done
 # What the VM's DHCP client does when macOS hands out this address.
@@ -330,7 +354,7 @@ docker volume create e2e-vol >/dev/null; docker run --rm -v e2e-vol:/v alpine:3.
 $D stop >/dev/null
 check "socket removed on stop" "gone" sh -c "[ -e '${DOCKER_HOST#unix://}' ] && echo exists || echo gone"
 check "port released on stop" "refused" sh -c 'nc -z 127.0.0.1 18082 || echo refused'
-$D start >/dev/null
+$D start >/dev/null; VM_IP="$($D status | awk '{print $2}')"
 check "clean shutdown (no journal recovery)" "0" sh -c "grep -c 'recovering journal' '${FIRDOCK_HOME:-$HOME/.firdock-dev}/log/console.log'"
 check "volume survives restart" "survives" docker run --rm -v e2e-vol:/v alpine:3.23 cat /v/x
 wait_port 127.0.0.1 18082
@@ -342,6 +366,9 @@ OURS="${FIRDOCK_HOME:-$HOME/.firdock-dev}/config/daemon.json"
 if [ -e "$OURS" ]; then OURS=; echo "skipped: there is a daemon.json already"; else
     $D stop >/dev/null; sed 's/^{/{ "firewall-backend": "nftables",/' image/daemon.json > "$OURS"; $D start >/dev/null
     check "uses nftables" '"FirewallBackend":{"Driver":"nftables' curl -s --unix-socket "${DOCKER_HOST#unix://}" http://d/info
+    if [ -n "$OWN" ]; then
+        docker run -d --name e2e-db --network e2e-net redis:7-alpine >/dev/null; check "a container's own address" "PONG" pong "$(later e2e-db !=)"; docker rm -f e2e-db >/dev/null
+    fi
     check "internet" "200 OK" docker run --rm alpine:3.23 wget -q -S -O /dev/null https://example.com
     check "services on the Mac" "$ALL" from -e MAC=host.docker.internal
     docker run -d --name e2e-b --network e2e-net -p 18084:80 nginx:alpine >/dev/null; wait_port 127.0.0.1 18084

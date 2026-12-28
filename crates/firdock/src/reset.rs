@@ -20,7 +20,7 @@ fn count(n: usize, one: &str) -> Option<String> {
 }
 
 /// "4 containers, 12 images and 1 volume", as far as it's known without starting anything.
-fn contents(p: &Paths) -> String {
+pub fn contents(p: &Paths) -> String {
     let read = |t: Option<String>| t.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
     let state = read(ask(p, "state"));
     let saved = read(std::fs::read_to_string(format!("{}/run/lists.json", p.home)).ok());
@@ -66,7 +66,7 @@ pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
     if running { start(p) } else { Ok(()) }
 }
 
-fn empty(p: &Paths) -> Result<(), String> {
+pub fn empty(p: &Paths) -> Result<(), String> {
     crate::home::prepare(p)?;
     // Whoever runs the VM holds this, so its disk can't be taken away from under it.
     let lock = File::create(format!("{}/lock", p.home)).map_err(|e| e.to_string())?;

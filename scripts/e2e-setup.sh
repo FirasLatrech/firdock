@@ -292,6 +292,21 @@ has "and the old certificate no longer counts" "an older certificate" "$(state h
 f stop >/dev/null
 fi
 
+echo "== a report, and the way out"
+new_mac; CLEAN="$(tree)"; export KUBECONFIG="$T/kube"
+printf 'apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n' > "$KUBECONFIG"
+s context path ssh >/dev/null
+has "it says where the report is" "$T/report.txt" "$(f report "$T/report.txt")"
+has "how the setup is, is in it" "docker --context $CTX goes to $NAME." "$(cat "$T/report.txt")"
+hasnt "the user's name isn't" "$(id -un)" "$(cat "$T/report.txt")"
+eq "nobody else can read it" "600" "$(stat -f %Lp "$T/report.txt")"
+has "it never replaces a file" "File exists" "$(f report "$T/report.txt")"
+has "nothing goes without a yes" "Say so with: --yes" "$(f uninstall)"
+has "it can leave the containers" "Done. Your containers are still in $FIRDOCK_HOME." "$(f uninstall --keep-data --yes)"
+eq "the Mac is as it was before" "$CLEAN" "$(tree)"
+s context path ssh >/dev/null; has "or take everything" "Done." "$(f uninstall --yes)"
+eq "nothing is left" "$CLEAN no folder" "$(tree) $([ -e "$FIRDOCK_HOME" ] || echo no folder)"
+
 echo "== this Mac"
 eq "is as it was" "$BEFORE" "$(real)"
 echo; echo "$pass passed, $fail failed"

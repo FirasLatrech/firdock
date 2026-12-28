@@ -86,7 +86,7 @@ fn counts(p: &Paths, name: &str) -> String {
     let value = format!("{name} is {}.", word(s.get(name)));
     match name {
         "disk_gib" if disk(p).is_some() => format!("{value} A bigger one counts when the VM next starts. The disk you have can't get smaller without a reset."),
-        "memory_gib" | "cpus" | "disk_sync" if !state["settings"].is_null() && state["settings"][name] != *s.get(name) => {
+        "memory_gib" | "cpus" | "disk_sync" | "network" if !state["settings"].is_null() && state["settings"][name] != *s.get(name) => {
             format!("{value} That counts when the VM next starts. To have it now: {} restart", channel::context())
         }
         _ => value,

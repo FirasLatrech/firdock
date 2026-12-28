@@ -21,9 +21,11 @@ mod macos;
 mod moves;
 mod network;
 mod owner;
+mod report;
 mod reset;
 mod settings;
 mod setup;
+mod uninstall;
 mod ports;
 mod problems;
 mod pulse;
@@ -63,6 +65,8 @@ Usage: firdock <command>
   config        Show or change settings, also Docker's own (see `firdock config --help`)
   reset         Delete all containers, images, volumes and machines
   repair        Repair Docker's disk when it's damaged. The old one is kept
+  report        Write down what helps to find a problem. Nothing is sent anywhere
+  uninstall     Take Firdock off this Mac, with everything it has changed
   ca            Print the local HTTPS CA certificate
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
@@ -356,6 +360,8 @@ fn main() {
         Some("setup") => setup::command(&p, &args[1..]),
         Some("config") => config::command(&p, &args[1..]),
         Some("reset") => reset::command(&p, &args[1..]),
+        Some("report") => report::command(&p, &args[1..]),
+        Some("uninstall") => uninstall::command(&p, &args[1..]),
         Some("ssh-proxy") => exit_with(ssh::proxy_command(&p, &args[1..])),
         Some("import") => import::command(&p, &args[1..]),
         Some("k8s") => k8s::command(&p, &args[1..]),

@@ -544,6 +544,32 @@ fn say_problem(state: &State) {
     }
 }
 
+/// How every step is, a line each. For `firdock report`.
+pub fn overview(p: &Paths) -> String {
+    let s = match Setup::new(p) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let line = |(step, name): &(Step, &str)| {
+        let state = s.state(*step);
+        format!("{name}: {} {}\n", state.says, state.problem.unwrap_or_default())
+    };
+    STEPS.iter().map(line).collect()
+}
+
+/// Takes back everything the setup has done, for `firdock uninstall`.
+pub fn undo_all(p: &Paths) -> Result<(), String> {
+    let mut s = Setup::new(p)?;
+    // The later ones build on the earlier.
+    for (step, _) in STEPS.iter().rev() {
+        if s.undoable(*step) {
+            s.undo(*step).map_err(|e| format!("{}: {e}", name(*step)))?;
+            println!("{}", s.state(*step).says);
+        }
+    }
+    Ok(())
+}
+
 pub fn command(p: &Paths, args: &[String]) -> Result<(), String> {
     let (mut json, mut status, mut undo, mut all, mut steps) = (false, false, false, false, Vec::new());
     for a in args {

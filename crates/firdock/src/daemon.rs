@@ -793,6 +793,8 @@ fn overview(engine: &Engine, g: &Value) -> String {
         "refused": g["refused"] == true,
         "settings": engine.settings.get(),
         "machines": g["machines"],
+        // The addresses that names lead to here. Null without a network of our own: then they lead to the VM.
+        "domains": g["domains"],
         "k8s": g["k8s"],
         "k8s_port": engine.k8s_port.load(Ordering::SeqCst),
         // The counters start over with each VM, so they only mean something together with it.
