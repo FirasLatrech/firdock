@@ -63,6 +63,23 @@ impl Actions {
     }
 }
 
+/// Writes down what somebody needs who helps with a problem, and shows the file in the Finder. It's sent nowhere.
+pub fn report_problem(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_spawn(async { crate::setup::report() }).await;
+        let _ = cx.update(|cx| match done {
+            Ok(file) => crate::mac::reveal(&file),
+            Err(e) => {
+                crate::open_window(cx);
+                if let Some(w) = cx.windows().first().and_then(|w| w.downcast::<Root>()) {
+                    let _ = w.update(cx, |t, _, cx| t.show_error(e, cx));
+                }
+            }
+        });
+    })
+    .detach();
+}
+
 /// Quits the app, or asks first while something is running, which that would cut off. Every way to quit leads here,
 /// except for those of `asked_to_quit`.
 pub fn quit(cx: &mut App) {

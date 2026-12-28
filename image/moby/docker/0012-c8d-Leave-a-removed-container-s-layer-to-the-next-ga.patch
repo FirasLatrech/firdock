@@ -12,25 +12,51 @@ for a while, else after a pause of up to some seconds, for everything
 that's deleted by then. It also does when it starts, so nothing stays behind
 when it's stopped in between. `docker system df` counts the layers of images
 and of containers that exist, so it's right meanwhile, and deleting an image
-still waits.
+still waits. So does removing a container when the disk is nearly full, because the
+pause can take minutes on a busy machine and then nothing else could start.
 ---
- daemon/containerd/image_snapshot.go | 5 ++++-
- 1 file changed, 4 insertions(+), 1 deletion(-)
+ daemon/containerd/image_snapshot.go    | 10 +++++++++-
+ daemon/containerd/nearly_full_linux.go | 12 ++++++++++++
+ 2 files changed, 21 insertions(+), 1 deletion(-)
+ create mode 100644 daemon/containerd/nearly_full_linux.go
 
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
-index ca9ec469a4..fcac54c639 100644
+index ca9ec469a4..d5370cf537 100644
 --- a/daemon/containerd/image_snapshot.go
 +++ b/daemon/containerd/image_snapshot.go
-@@ -252,8 +252,11 @@ func (i *ImageService) ReleaseLayer(rwlayer container.RWLayer) error {
+@@ -252,8 +252,16 @@ func (i *ImageService) ReleaseLayer(rwlayer container.RWLayer) error {
  		return fmt.Errorf("invalid layer type %T", rwlayer)
  	}
  
 +	// Without waiting for the garbage collection, which looks at every image, layer
 +	// and blob there is. containerd does one by itself for all that's been deleted
 +	// (image/containerd.toml), at once or after a pause, and one when it starts.
++	var opts []leases.DeleteOpt
++	if nearlyFull() {
++		// Whoever makes room on a full disk needs it now.
++		opts = append(opts, leases.SynchronousDelete)
++	}
  	ls := i.client.LeasesService()
 -	if err := ls.Delete(context.Background(), c8dLayer.lease, leases.SynchronousDelete); err != nil {
-+	if err := ls.Delete(context.Background(), c8dLayer.lease); err != nil {
++	if err := ls.Delete(context.Background(), c8dLayer.lease, opts...); err != nil {
  		if !cerrdefs.IsNotFound(err) {
  			return err
  		}
+diff --git a/daemon/containerd/nearly_full_linux.go b/daemon/containerd/nearly_full_linux.go
+new file mode 100644
+index 0000000000..487fb66c22
+--- /dev/null
++++ b/daemon/containerd/nearly_full_linux.go
+@@ -0,0 +1,12 @@
++package containerd
++
++import "golang.org/x/sys/unix"
++
++// containerdRoot is where our containerd keeps the layers (image/containerd.toml).
++const containerdRoot = "/var/lib/docker/containerd"
++
++// nearlyFull returns whether less than a twentieth of the disk with the layers is free.
++func nearlyFull() bool {
++	var s unix.Statfs_t
++	return unix.Statfs(containerdRoot, &s) == nil && s.Bavail < s.Blocks/20
++}

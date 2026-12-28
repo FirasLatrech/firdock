@@ -135,7 +135,8 @@ impl Root {
         }
         match origin.as_ref().map(|o| o.missing()) {
             Some(None) => None,
-            Some(Some(file)) => Some(Problem::new("Its Compose file is gone", format!("There's no {file} any more. Its containers can still be stopped, started and deleted."))),
+            Some(Some(file)) if file.starts_with('/') => Some(Problem::new("Its Compose file is gone", format!("There's no {file} any more. Its containers can still be stopped, started and deleted."))),
+            Some(Some(_)) => Some(Problem::new("Its Compose file isn't known", "Its containers can still be stopped, started and deleted.")),
             None => Some(Problem::new("Its Compose file isn't known", "Its containers can still be stopped, started and deleted.")),
         }
     }

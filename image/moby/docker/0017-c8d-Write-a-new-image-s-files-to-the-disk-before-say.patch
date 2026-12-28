@@ -74,7 +74,7 @@ index aee19bd250..e8dce7b03b 100644
  	opts = append(opts, containerd.WithPullSnapshotter(i.snapshotter))
  
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
-index fcac54c639..33db169c29 100644
+index d5370cf537..08d39cbc3b 100644
 --- a/daemon/containerd/image_snapshot.go
 +++ b/daemon/containerd/image_snapshot.go
 @@ -127,7 +127,7 @@ func (i *ImageService) getImageSnapshot(ctx context.Context, descriptor *ocispec

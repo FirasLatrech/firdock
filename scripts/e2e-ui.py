@@ -195,6 +195,8 @@ def first_time():
     open_container("e2e-ui-web")
     do("key cmd-t")
     check("a terminal opens with its shortcut", until(lambda: seen("#", True)))
+    # BusyBox's shell throws away what comes while it's still setting up its line.
+    time.sleep(0.3)
     do("type echo $((40+2))x", "key enter")
     check("and takes what's typed", until(lambda: seen("42x", True)))
     do("key ctrl-shift-tab", "key ctrl-tab", "type echo back$((1+1))", "key enter")

@@ -86,6 +86,8 @@ pub fn empty(p: &Paths) -> Result<(), String> {
             _ => {}
         }
     }
+    // The keys to a cluster that's gone.
+    let _ = std::fs::remove_dir_all(format!("{}/k8s", p.home));
     Ok(())
 }
 
@@ -106,6 +108,7 @@ mod tests {
         std::fs::write(&p.data, "disk").unwrap();
         std::fs::write(format!("{home}/run/lists.json"), r#"{"containers":[{},{}],"images":[{}],"volumes":{"Volumes":[]},"machines":[{"name":"m"}]}"#).unwrap();
         std::fs::write(format!("{home}/config.json"), "{}").unwrap();
+        std::fs::create_dir(format!("{home}/k8s")).unwrap();
         assert_eq!(contents(&p), "2 containers, 1 image and 1 machine");
         let running = File::create(format!("{home}/lock")).unwrap();
         running.try_lock().unwrap();
@@ -114,6 +117,7 @@ mod tests {
         empty(&p).unwrap();
         empty(&p).unwrap();
         assert!(!std::path::Path::new(&p.data).exists() && contents(&p).is_empty());
+        assert!(!std::path::Path::new(&format!("{home}/k8s")).exists(), "the app would take it for a cluster that's stopped");
         assert!(std::path::Path::new(&format!("{home}/config.json")).exists(), "the settings stay");
         std::fs::remove_dir_all(home).unwrap();
     }

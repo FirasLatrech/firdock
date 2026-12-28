@@ -462,8 +462,18 @@ impl Root {
             _ => (c.image.clone(), None),
         };
         let mut actions = Vec::new();
-        // Databases publish ports too, but there's no page to open.
-        if running && !c.ports.is_empty() && image_kind(&c.image) != "drive" {
+        if let Some(address) = c.address(self.own_addresses).filter(|_| running && !details::has_page(c)) {
+            actions.push(
+                row_action(format!("address-{}", c.id), "copy", "Copy its address", group)
+                    .on_click(cx.listener(move |t, _, _, cx| {
+                        cx.stop_propagation();
+                        t.show_info(format!("Copied {address}"), cx);
+                        t.copy(address.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if running && !c.ports.is_empty() && details::has_page(c) {
             actions.push(
                 row_action(format!("web-{}", c.id), "globe", "Open in browser", group)
                     .on_click(move |_, _, cx| {

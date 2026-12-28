@@ -207,6 +207,13 @@ pub fn engine(args: &[&str]) -> Result<(), String> {
     })
 }
 
+/// Has the tool write down what helps to find a problem. Returns the file.
+pub fn report() -> Result<std::path::PathBuf, String> {
+    let out = Command::new(data::cli()).arg("report").stdin(Stdio::null()).output().map_err(|e| format!("Firdock's command line tool doesn't start: {e}"))?;
+    let file = String::from_utf8_lossy(&out.stdout).lines().next().map(std::path::PathBuf::from);
+    file.filter(|_| out.status.success()).ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("firdock: ").to_string())
+}
+
 /// The version of the Docker that answers.
 pub fn docker_version() -> Option<String> {
     let v: Value = serde_json::from_slice(&data::docker("GET", "/version").ok()?).ok()?;

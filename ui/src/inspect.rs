@@ -119,7 +119,7 @@ pub fn published(c: &Value) -> Vec<(u16, u16, bool)> {
 }
 
 /// Everything the page shows, in the order people ask for it.
-pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
+pub fn sections(c: &Value, domains: &[String], address: Option<&str>) -> Vec<Section> {
     let (state, config, host) = (&c["State"], &c["Config"], &c["HostConfig"]);
     let row = |name: &str, value: String, kind: Kind| Row { name: name.into(), value, kind };
     let plain = |name: &str, value: String| Row { name: name.into(), value, kind: Kind::Plain };
@@ -206,6 +206,7 @@ pub fn sections(c: &Value, domains: &[String]) -> Vec<Section> {
         let kind = if tcp { Kind::Link(format!("http://localhost:{mac}")) } else { Kind::Plain };
         rows.push(row(&format!("localhost:{mac}"), format!("Port {inside}{} in the container", if tcp { "" } else { " (UDP)" }), kind));
     }
+    rows.extend(address.map(|a| row(a, "Its own address on this Mac".into(), Kind::Plain)));
     rows.extend(domains.iter().map(|d| row(d, "Its own domain".into(), Kind::Link(format!("https://{d}")))));
     if !rows.is_empty() {
         out.push(Section { title: "Addresses", rows });
@@ -598,7 +599,7 @@ mod tests {
 
     #[test]
     fn answers_the_usual_questions() {
-        let all = sections(&container(), &["web.firdock.local".into()]);
+        let all = sections(&container(), &["web.firdock.local".into()], Some("web.firdock.local:80"));
         let now = values(&all, "Now");
         let get = |n: &str| now.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str()).unwrap_or("-");
         assert_eq!((get("Status"), get("Exit code"), get("")), ("Stopped", "137", "It used more memory than it was allowed, so Linux ended it."));
@@ -617,16 +618,16 @@ mod tests {
         c["State"] = json!({"Status": "running", "Running": true, "StartedAt": "2026-12-27T12:00:00Z", "Health": {"Status": "unhealthy", "FailingStreak": 4, "Log": [
             {"Start": "2026-12-27T12:00:00Z", "ExitCode": 0, "Output": ""}, {"Start": "2026-12-27T12:00:05Z", "ExitCode": 1, "Output": "no route\n"}]}});
         c["Config"]["Healthcheck"] = json!({"Test": ["CMD-SHELL", "curl -f localhost"], "Interval": 5_000_000_000u64});
-        let h = values(&sections(&c, &[]), "Health");
+        let h = values(&sections(&c, &[], None), "Health");
         assert_eq!(h[0].1, "Unhealthy: the last 4 checks failed");
         assert_eq!((h[1].1.as_str(), h[2].1.as_str()), ("curl -f localhost", "5 s"));
         assert_eq!((h[3].1.as_str(), h[4].1.as_str()), ("no route", "Exit code 0, without a word"), "the newest first");
-        assert!(values(&sections(&c, &[]), "Now").iter().all(|(k, _)| k != "Exit code"), "it's still running");
+        assert!(values(&sections(&c, &[], None), "Now").iter().all(|(k, _)| k != "Exit code"), "it's still running");
     }
 
     #[test]
     fn search_never_finds_a_secret_by_its_value() {
-        let all = sections(&container(), &[]);
+        let all = sections(&container(), &[], None);
         assert!(search(&all, "hunter2").is_empty());
         assert_eq!(search(&all, "db_pass")[0].rows.len(), 1);
         assert_eq!(search(&all, "networks")[0].rows.len(), 2);

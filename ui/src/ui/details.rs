@@ -45,7 +45,23 @@ pub(super) fn front_door(c: &Container) -> String {
     }
 }
 
+/// Databases have no page to open.
+pub(super) fn has_page(c: &Container) -> bool {
+    image_kind(&c.image) != "drive"
+}
+
 impl Root {
+    /// Opens a container's page, or copies the address of one that has none.
+    pub(super) fn go_to_door(&mut self, c: &Container, cx: &mut Context<Self>) {
+        match c.address(self.own_addresses).filter(|_| !has_page(c)) {
+            Some(address) => {
+                self.show_info(format!("Copied {address}"), cx);
+                self.copy(address, cx);
+            }
+            None => crate::mac::open(&front_door(c)),
+        }
+    }
+
     fn container(&self, id: &str) -> Option<&Container> {
         self.containers.iter().find(|c| c.id == id)
     }
@@ -89,14 +105,15 @@ impl Root {
     }
 
     fn details_came(&mut self, id: &str, answer: Result<Value, crate::docker::Fault>, cx: &mut Context<Self>) {
-        let domains: Vec<String> = self.container(id).map(|c| std::iter::once(c.domain()).chain(c.domains.iter().cloned()).collect()).unwrap_or_default();
+        let address = self.container(id).filter(|c| self.own_addresses && !has_page(c)).and_then(|c| c.address(true));
+        let domains: Vec<String> = self.container(id).filter(|c| has_page(c)).map(|c| std::iter::once(c.domain()).chain(c.domains.iter().cloned()).collect()).unwrap_or_default();
         let Some(d) = self.actions.details.as_mut().filter(|d| d.id == id) else { return };
         let mut again = None;
         match answer {
             Ok(v) if d.inspect.as_ref() == Some(&v) => again = next_check(&v),
             Ok(v) => {
                 d.error = None;
-                d.sections = inspect::sections(&v, &domains);
+                d.sections = inspect::sections(&v, &domains, address.as_deref());
                 d.lines = serde_json::to_string_pretty(&v).unwrap_or_default().lines().map(|l| l.to_string().into()).collect();
                 again = next_check(&v);
                 d.inspect = Some(v);
@@ -412,7 +429,10 @@ impl Root {
             items.push(Item::new("Start").icon("play").keys_of(commands::StartStop).on_click(run("start")));
         }
         items.push(Item::separator());
-        if running && image_kind(&c.image) != "drive" {
+        if let Some(address) = c.address(self.own_addresses).filter(|_| running && !has_page(&c)) {
+            items.push(Item::new(format!("Copy {address}")).icon("copy").on_click(cx.listener(move |t, _, _, cx| t.copy(address.clone(), cx))));
+        }
+        if running && has_page(&c) {
             for mac in c.ports.iter().filter_map(|p| p.split_once(" → ")).filter(|(_, inside)| inside.ends_with("/tcp")).map(|(mac, _)| mac.to_string()).take(3) {
                 items.push(Item::new(format!("Open localhost:{mac}")).icon("globe").on_click(move |_, _, _| crate::mac::open(&format!("http://localhost:{mac}"))));
             }

@@ -84,6 +84,13 @@ impl Container {
         // 0 is fine, and the others are what stopping it leaves behind: Ctrl-C, killed, terminated.
         self.exit_code().filter(|c| ![0, 130, 137, 143].contains(c)).map(|c| format!("Failed with exit code {c}"))
     }
+    /// Where a program on the Mac reaches it: by its name if it has an address of its own, else at a port it has here.
+    pub fn address(&self, own: bool) -> Option<String> {
+        let ports = self.ports.iter().filter_map(|p| p.strip_suffix("/tcp")).map(|p| p.split_once(" → ").map_or((None, p), |(mac, inside)| (Some(mac), inside)));
+        // The lowest one is what a database talks to its clients on.
+        let (mac, inside) = ports.min_by_key(|(_, inside)| inside.parse::<u16>().unwrap_or(u16::MAX))?;
+        if own { Some(format!("{}:{inside}", self.domain())) } else { mac.map(|m| format!("localhost:{m}")) }
+    }
     pub fn domain(&self) -> String {
         match (&self.project, &self.service) {
             (Some(p), Some(s)) => format!("{s}.{p}.firdock.local").to_lowercase(),
@@ -223,11 +230,13 @@ pub struct Overview {
     pub machines: Option<Vec<Machine>>,
     /// The process macOS runs the VM in.
     pub vm_pid: Option<i32>,
+    /// Containers have addresses of their own on this Mac, where all of their ports are open.
+    pub own_addresses: bool,
 }
 
 pub fn overview() -> Option<Overview> {
     let Some(v) = ask("state") else {
-        return status().map(|ip| Overview { ip, asleep: false, docker: docker_started(), machines: machines(), vm_pid: find_vm_pid() });
+        return status().map(|ip| Overview { ip, asleep: false, docker: docker_started(), machines: machines(), vm_pid: find_vm_pid(), own_addresses: false });
     };
     Some(Overview {
         ip: v["ip"].as_str().unwrap_or("").to_string(),
@@ -235,6 +244,7 @@ pub fn overview() -> Option<Overview> {
         docker: v["docker"] == true,
         machines: parse_machines(&v["machines"]),
         vm_pid: v["vm_pid"].as_i64().map(|p| p as i32),
+        own_addresses: v["domains"].is_object(),
     })
 }
 
@@ -854,6 +864,16 @@ mod tests {
         let volumes = parse_volumes(&json!({"Volumes": [{"Name": "old"}, {"Name": "data", "UsageData": {"Size": 5, "RefCount": 1}}]}), &containers);
         assert_eq!(volumes.iter().map(|v| (v.name.as_str(), v.in_use, v.size)).collect::<Vec<_>>(), [("data", true, Some(5)), ("old", false, None)]);
         assert!(parse_images(&json!([{"Id": "sha256:a", "RepoTags": ["db:1"], "Size": 1}]), &used)[0].in_use);
+    }
+
+    #[test]
+    fn a_database_is_reached_at_its_lowest_port() {
+        let with = |ports: Value| parse_containers(&json!([{"Id": "1", "Names": ["/Db"], "State": "running", "Status": "Up", "Ports": ports}])).unwrap().0.remove(0);
+        let mysql = with(json!([{"PrivatePort": 33060, "Type": "tcp"}, {"PrivatePort": 3306, "PublicPort": 13306, "Type": "tcp"}, {"PrivatePort": 53, "Type": "udp"}]));
+        assert_eq!((mysql.address(true).as_deref(), mysql.address(false).as_deref()), (Some("db.firdock.local:3306"), Some("localhost:13306")));
+        let hidden = with(json!([{"PrivatePort": 6379, "Type": "tcp"}]));
+        assert_eq!((hidden.address(true).as_deref(), hidden.address(false)), (Some("db.firdock.local:6379"), None), "nothing leads there");
+        assert_eq!(with(json!([])).address(true), None);
     }
 
     #[test]

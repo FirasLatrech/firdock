@@ -473,7 +473,8 @@ pub fn serves(host: &str) -> bool {
 
 /// The request for Docker's containers without those of pods, if there can be any.
 pub fn without_pods(target: &str, what: &str) -> Option<String> {
-    docker::without_pods(target, what).filter(|_| CLUSTER.borrow().on)
+    // They end a moment after the cluster has been told to stop.
+    docker::without_pods(target, what).filter(|_| CLUSTER.borrow().on || state::pods() > 0)
 }
 
 /// Whoever needs the cluster starts it, if it was left empty when the VM stopped.

@@ -274,9 +274,9 @@ impl Root {
         }
     }
 
-    fn open_in_browser(&mut self, _: &OpenInBrowser, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(c) = self.current_container() {
-            crate::mac::open(&details::front_door(c));
+    fn open_in_browser(&mut self, _: &OpenInBrowser, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = self.current_container().cloned() {
+            self.go_to_door(&c, cx);
         } else if let Some(door) = self.cluster_door() {
             crate::mac::open(&door);
         }

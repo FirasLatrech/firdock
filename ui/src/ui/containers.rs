@@ -11,14 +11,15 @@ impl Root {
         let running = c.running();
         let on = running || c.state == "paused";
         let busy = self.busy.get(&c.id).copied();
-        let (id, id2, door) = (c.id.clone(), c.id.clone(), details::front_door(&c));
+        let (id, id2, door) = (c.id.clone(), c.id.clone(), c.clone());
+        let (glyph, words) = if details::has_page(&c) { ("globe", "Open in browser") } else { ("copy", "Copy its address") };
         let roomy = self.page_width >= ROOMY;
         let bar = top_bar()
             .child(pane_title(c.label().to_string()))
             .child(self.tab_bar(cx))
             .child(div().flex_none().w(px(4.)))
             .when(running && roomy, |d| {
-                d.child(icon_button("web", "globe", 14., tip_keys("Open in browser", "⌘O")).on_click(move |_, _, _| crate::mac::open(&door)))
+                d.child(icon_button("web", glyph, 14., tip_keys(words, "⌘O")).on_click(cx.listener(move |t, _, _, cx| t.go_to_door(&door, cx))))
                     .child(icon_button("restart", "refresh", 14., tip_keys("Restart", "⇧⌘R")).on_click(cx.listener(move |t, _, _, cx| t.run_container(&id2, "restart", cx))))
             })
             .child(match busy {

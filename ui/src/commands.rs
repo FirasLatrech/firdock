@@ -7,7 +7,7 @@ actions!(
     firdock,
     [
         About, CheckForUpdates, OpenSettings, HideApp, HideOthers, ShowAll, Quit, OpenWindow, CloseWindow, Minimize, Zoom, FullScreen, NewMachine, ImportWork, Undo, Redo, Cut, Copy, Paste, SelectAll, Find,
-        Palette, Refresh, NextTab, PreviousTab, ToggleWrap, ToggleTimes, PreviousError, NextError, StartStop, Restart, OpenInBrowser, OpenShell, Delete
+        Palette, Refresh, NextTab, PreviousTab, ToggleWrap, ToggleTimes, PreviousError, NextError, StartStop, Restart, OpenInBrowser, OpenShell, Delete, ReportProblem
     ]
 );
 
@@ -73,6 +73,7 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.defer(crate::ui::quit));
     cx.on_should_quit(crate::ui::asked_to_quit);
     cx.on_action(|_: &OpenSettings, cx| cx.defer(crate::open_settings));
+    cx.on_action(|_: &ReportProblem, cx| cx.defer(crate::ui::report_problem));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -166,6 +167,7 @@ fn menus() -> Vec<Menu> {
         ),
         // macOS adds what every Window menu has.
         menu("Window", vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom), MenuItem::separator(), MenuItem::action(app, OpenWindow)]),
+        menu("Help", vec![MenuItem::action("Report a Problem…", ReportProblem)]),
     ]
 }
 

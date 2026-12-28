@@ -336,7 +336,7 @@ if [ -z "$OWN" ]; then echo "skipped: only macOS 26 and later have networks for 
     docker run -d --name e2e-web nginx:alpine >/dev/null; DB="$(later e2e-db !=)"; UDP="$(later e2e-udp !=)"; WEB="$(later e2e-web !=)"
     check "a port that nobody has published" "PONG" pong "$DB"
     check "a closed one is refused" "refused" sh -c "nc -z -w 3 $DB 6380 || echo refused"
-    check "UDP" "hello" sh -c "echo hello | nc -u -w 1 $UDP 5000"
+    check "UDP" "hello" sh -c "echo hello | nc -u -w 4 $UDP 5000"
     check "ping" " 0.0% packet loss" ping -c 1 -t 3 "$DB"
     check "web pages still go through the proxy" "Welcome to nginx" curl -sS -m 5 --resolve "e2e-web.firdock.local:80:$WEB" http://e2e-web.firdock.local
     check "HTTPS too" "Welcome to nginx" curl -sS -m 5 --cacert "$firdock_ca" --resolve "e2e-web.firdock.local:443:$WEB" https://e2e-web.firdock.local

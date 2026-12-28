@@ -15,6 +15,8 @@ pub const EMPTY_IMAGE: &str = "firdock-helper:empty";
 /// Where a helper has its volumes.
 const FROM: &str = "/from";
 const TO: &str = "/to";
+/// How often a volume that isn't complete is deleted before giving up, each time after a longer pause.
+const GOING: u64 = 10;
 
 /// Keeps apart what's copied out at the same time.
 static NTH: AtomicUsize = AtomicUsize::new(0);
@@ -182,9 +184,13 @@ fn filled_volume(name: &str, title: String, fill: impl FnOnce() -> Result<(), Fa
     }
     create_volume_now(name).map_err(&couldnt)?;
     fill().map_err(|f| {
-        // The one that was made just now.
-        let _ = docker::call("DELETE", &format!("/volumes/{}", enc(name)), None);
-        couldnt(f)
+        // The one that was made just now. The helper that filled it may take a moment to let go of it.
+        let gone = (0..GOING).any(|n| {
+            std::thread::sleep(Duration::from_millis(100 * n));
+            matches!(docker::call("DELETE", &format!("/volumes/{}", enc(name)), None), Ok(_) | Err(Fault::Refused { status: 404, .. }))
+        });
+        let p = couldnt(f);
+        if gone { p } else { Problem { hint: format!("{} The volume {name} is there, but not complete. Delete it.", p.hint), ..p } }
     })
 }
 

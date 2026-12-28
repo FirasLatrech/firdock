@@ -52,7 +52,7 @@ mod updates;
 mod volume_actions;
 mod volumes;
 mod welcome;
-pub use actions::{asked_to_quit, quit};
+pub use actions::{asked_to_quit, quit, report_problem};
 use log_view::{LogEvent, LogView};
 use parts::*;
 use rows::Row;
@@ -281,6 +281,7 @@ pub struct Root {
     update: Updater,
     /// The VM is off until something needs it.
     asleep: bool,
+    own_addresses: bool,
     /// The memory macOS charges the VM, measured while it's shown.
     vm_memory: Option<u64>,
     /// The memory popover above the status row, and what each container uses while it's open.
@@ -432,6 +433,7 @@ impl Root {
             update: Updater { whats_new: update::take_whats_new(), ..Default::default() },
             logos: HashMap::new(),
             asleep: false,
+            own_addresses: false,
             vm_memory: None,
             resources: false,
             resources_gen: 0,
@@ -500,7 +502,7 @@ impl Root {
     /// Returns whether the engine is up or off, so that the daemon or its folder says when something changes.
     fn take_overview(&mut self, now: Option<data::Overview>, cx: &mut Context<Self>) -> bool {
         // Only a change on screen is worth a redraw.
-        let shown = |r: &Root| (r.engine, r.asleep, r.ip.clone());
+        let shown = |r: &Root| (r.engine, r.asleep, r.ip.clone(), r.own_addresses);
         let before = shown(self);
         if !matches!(self.engine, Engine::Starting | Engine::Stopping) {
             match &now {
@@ -513,6 +515,8 @@ impl Root {
                 Some(o) => {
                     self.ip = o.ip.clone();
                     self.asleep = o.asleep;
+                    // Asleep, nobody can say. It'll be as it was.
+                    self.own_addresses = o.own_addresses || o.asleep && self.own_addresses;
                     self.engine = Engine::Running;
                 }
                 None => {
