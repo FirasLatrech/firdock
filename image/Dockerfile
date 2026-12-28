@@ -39,9 +39,10 @@ RUN --mount=type=cache,target=/root/.cache/go-build cd /containerd && V=github.c
 # Watch https://www.openssh.org/security.html for security fixes.
 FROM alpine:3.25 AS openssh
 RUN apk add --no-cache build-base linux-headers patch
-ADD --checksum=sha256:9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz /
+ADD --checksum=sha256:16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460 https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.7p1.tar.gz /
 COPY image/openssh-*.patch /
-RUN tar -xzf /openssh-10.6p2.tar.gz && cd /openssh-10.6p2 && cat /openssh-*.patch | patch -p1 \
+# -F0: the patch decides who logs in, so it mustn't end up a few lines off when their code moves.
+RUN tar -xzf /openssh-10.7p1.tar.gz && cd /openssh-10.7p1 && cat /openssh-*.patch | patch -p1 -F0 \
     && ./configure --without-openssl --without-zlib --without-shadow --with-privsep-user=nobody --with-privsep-path=/opt/firdock/ssh/empty \
         --prefix=/opt/firdock/ssh --sysconfdir=/opt/firdock/ssh --libexecdir=/opt/firdock/ssh --with-xauth=/usr/bin/xauth \
         --with-default-path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
