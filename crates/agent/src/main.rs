@@ -737,7 +737,10 @@ async fn ask_mac(query: &[u8], name: &str, end: usize, qtype: u16) -> Option<Vec
     if UPSTREAM_ANSWERS.load(Ordering::Relaxed) || !is_plain || ![A, AAAA].contains(&qtype) {
         return None;
     }
-    tokio::time::sleep(DNS_LATE).await;
+    // On the network that all VMs share it's usually there already.
+    if own::NETWORK.is_none() {
+        tokio::time::sleep(DNS_LATE).await;
+    }
     let mut said = String::new();
     BufReader::new(mac::call(&format!("look-up {name}")).await?.take(4096)).read_line(&mut said).await.ok()?;
     let all: Vec<IpAddr> = said.split_whitespace().filter_map(|a| a.parse().ok()).collect();
