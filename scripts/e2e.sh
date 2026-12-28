@@ -251,11 +251,12 @@ for n in e2e-out e2e-mach; do ip link del $n; ip netns del $n; done
 SH
 strangers() {
     docker run -d --name e2e-b -p 0.0.0.0:18085:5000/udp alpine:3.23 sleep 60 >/dev/null
-    # Answers to name lookups of the container that had this address before may still arrive.
-    got() { docker exec e2e-b awk '/^Udp: [0-9]/ {print $2 + $3}' /proc/net/snmp; }; sleep 1; local was; was=$(got)
+    # All that it gets, apart from late answers by the VM's DNS server to whoever had this address before.
+    local pid; pid=$(docker inspect -f '{{.State.Pid}}' e2e-b)
+    vm "nsenter -t $pid -n sh -c 'iptables -A INPUT -p udp -m multiport --sports 53,28053 -j ACCEPT; iptables -A INPUT -p udp'"
     nc -u -l 127.0.0.1 18098 > "$T/heard" & local heard=$!
     vmnet "sh $T/stranger.sh $VM_IP $(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' e2e-b)"
-    echo "container=$(($(got) - was))" # the published port's one
+    echo "container=$(vm "nsenter -t $pid -n iptables -nvxL INPUT" | awk 'END {print $1}')" # the published port's one
     docker run --rm alpine:3.23 sh -c 'echo ours | nc -u -w 1 host.docker.internal 18098'
     echo "the Mac=$(cat "$T/heard")"; kill $heard; docker rm -f e2e-b >/dev/null; }
 no_way() { strangers 2>&1 | tr '\n' ' ' | sed -E 's/stopped=([2-9]|1[0-9]) /stopped=some /'; }
@@ -370,6 +371,7 @@ $D stop >/dev/null
 check "socket removed on stop" "gone" sh -c "[ -e '${DOCKER_HOST#unix://}' ] && echo exists || echo gone"
 check "port released on stop" "refused" sh -c 'nc -z 127.0.0.1 18082 || echo refused'
 $D start >/dev/null; VM_IP="$($D status | awk '{print $2}')"
+check "names are found right after a start" "quick" docker run --rm alpine:3.23 sh -c 'timeout 1 nslookup example.com >/dev/null && echo quick'
 check "clean shutdown (no journal recovery)" "0" sh -c "grep -c 'recovering journal' '${FIRDOCK_HOME:-$HOME/.firdock-dev}/log/console.log'"
 check "volume survives restart" "survives" docker run --rm -v e2e-vol:/v alpine:3.23 cat /v/x
 wait_port 127.0.0.1 18082
