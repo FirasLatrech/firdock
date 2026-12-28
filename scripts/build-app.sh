@@ -26,7 +26,7 @@ BUILD="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 ENT=crates/firdock/entitlements.plist
 CLIENT="${DOCKER_CLIENT:-target/docker-client}" COMMANDS="docker docker-compose docker-buildx"
 
-for f in vmlinux rootfs.img; do
+for f in vmlinux rootfs.img packages.txt; do
     [ -f "image/out/$f" ] || { echo "Missing image/out/$f. Run scripts/build-image.sh first." >&2; exit 1; }
 done
 
@@ -61,6 +61,9 @@ if [ -n "$COMMANDS" ]; then
     done
     for f in LICENSE NOTICE; do cp "scripts/docker-client/$f" "$APP/Contents/Resources/licenses/docker-$f.txt"; done
 fi
+for f in LICENSE NOTICE; do cp $f "$APP/Contents/Resources/licenses/firdock-$f.txt"; done
+python3 scripts/licenses.py "$APP/Contents/Resources/licenses/rust-libraries.txt"
+cp image/out/packages.txt "$APP/Contents/Resources/licenses/linux-packages.txt"
 find ui/assets ui/vendor/gpui -maxdepth 3 \( -iname '*LICENSE*' -o -iname 'OFL*' \) | while read -r l; do
     cp "$l" "$APP/Contents/Resources/licenses/$(echo "$l" | tr / _)"
 done

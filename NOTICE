@@ -19,4 +19,5 @@ files on macOS.
 
 The app also contains programs built from source or taken as they are published, among them Linux, crun, runc, Docker
 Engine, containerd, QEMU, OpenSSH and packages of Alpine Linux, and for macOS the docker command, Compose and Buildx.
-Their licenses are in the app, in Contents/Resources/licenses, and in the VM's image.
+Their licenses are in the app, in Contents/Resources/licenses. linux-packages.txt there lists the packages of Alpine and
+where their source is, and rust-libraries.txt the Rust libraries with their licenses.

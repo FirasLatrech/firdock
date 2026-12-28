@@ -86,6 +86,15 @@ RUN set -e; mkdir /out; \
     rm -f /rootfs/etc/resolv.conf; ln -s /run/resolv.conf /rootfs/etc/resolv.conf; \
     size=$(( $(du -sm /rootfs | cut -f1) * 13 / 10 + 64 )); \
     mke2fs -q -t ext4 -L firdock-root -d /rootfs -m 0 /out/rootfs.img "${size}M"
+# What's in it from Alpine, with the licenses and where the source is. scripts/build-app.sh puts this into the app.
+RUN set -e; db=/rootfs/lib/apk/db/installed; [ -f $db ] || db=/rootfs/usr/lib/apk/db/installed; . /etc/os-release; { \
+    echo "The virtual machine contains these packages of Alpine Linux ${VERSION_ID%.*}: name, version, license, and the package and"; \
+    echo "commit of Alpine's build scripts (https://gitlab.alpinelinux.org/alpine/aports) that it comes from. They're unchanged,"; \
+    echo "but the programs of docker-engine and containerd are replaced by Firdock's own builds, with changes (docker.txt)."; \
+    echo "Those name each program's source and hold Alpine's patches. Alpine keeps a copy of the sources:"; \
+    echo "https://distfiles.alpinelinux.org/distfiles/v${VERSION_ID%.*}/"; echo; \
+    awk '{ k = substr($0, 1, 2); v = substr($0, 3) } k == "P:" { p = v } k == "V:" { n = v } k == "L:" { l = v } k == "o:" { o = v } k == "c:" { c = v } \
+        /^$/ { if (p) print p, n "  " l "  " o " " c; p = "" }' $db | sort; } > /out/packages.txt; [ "$(wc -l < /out/packages.txt)" -gt 30 ]
 
 FROM scratch
 COPY --from=pack /out /
