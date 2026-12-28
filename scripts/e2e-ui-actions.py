@@ -363,14 +363,14 @@ def container(app):
     app.click("t-old")
     app.until("Starts again")
     app.until(lambda: inspect("t-old")["State"].get("Health", {}).get("Status") == "unhealthy", 15)
-    # It's somewhere below the graphs.
+    # The notice about it takes room at the bottom, and what the check said is somewhere below the graphs.
+    app.until("Fails its health check", 15)
+    said = lambda: any(t[0].strip() == "looked" for t in app.texts())
     for _ in range(20):
-        if app.until(lambda: any(t[0] == "Check" for t in app.texts()), 0.3):
+        if app.until(said, 0.3):
             break
         app.do("scroll 800 500 -120")
-    # The page asks again every two seconds.
-    said = app.until("Unhealthy", 10) and app.until(lambda: any(t[0].strip() == "looked" for t in app.texts()), 5)
-    check("a failing health check shows what it said", said, [t[0] for t in app.texts()][-30:])
+    check("a failing health check shows what it said", app.has("Unhealthy") and said(), [t[0] for t in app.texts()][-30:])
     app.shot("container-details")
     check("a password is hidden", not app.has("hush"))
     app.click("JSON")
