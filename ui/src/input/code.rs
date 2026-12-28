@@ -359,7 +359,7 @@ impl Render for CodeField {
         let widest = self.drawn.iter().map(|l| l.width).fold(px(0.), Pixels::max);
         div()
             .id("code")
-            .access(|a| a.role(AccessRole::TextArea).label("JSON").value(self.editor.value.clone()).selection(self.editor.range_to_utf16(&self.editor.selection())))
+            .access(|a| a.role(AccessRole::TextArea).value(self.editor.value.clone()).selection(self.editor.range_to_utf16(&self.editor.selection())))
             .key_context("TextInput")
             .track_focus(&self.focus)
             .size_full()

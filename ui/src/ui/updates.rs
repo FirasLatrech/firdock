@@ -154,6 +154,7 @@ impl Root {
         Some(
             div()
                 .id("update-card")
+                .access(|a| a.role(AccessRole::Status).said(false))
                 .w(px(344.))
                 .flex()
                 .items_start()

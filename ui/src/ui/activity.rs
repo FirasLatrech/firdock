@@ -381,6 +381,7 @@ impl Root {
             .child(
                 div()
                     .id("activity-rows")
+                    .access(|a| a.role(AccessRole::List).label("What uses the VM"))
                     .relative()
                     .flex()
                     .flex_col()
@@ -411,6 +412,7 @@ impl Root {
         let up = self.activity.upwards;
         div()
             .id(SharedString::from(format!("sort-{label}")))
+            .access(|a| a.label(format!("Sort by {label}")).selected(on))
             .flex()
             .items_center()
             .gap_1()
@@ -513,6 +515,17 @@ impl Root {
         let builds = row.who == Who::Brief;
         div()
             .id(SharedString::from(key.clone()))
+            .access(|a| {
+                // The numbers stand under the names of their columns.
+                let uses = |u: crate::usage::Use| [("CPU", Column::Cpu), ("memory", Column::Memory), ("network", Column::Network), ("disk", Column::Disk)].map(|(name, c)| format!("{name} {}", c.word(&u))).join(", ");
+                let words = [Some(row.name.to_string()), Some(row.note.to_string()), now.map(uses)].into_iter().flatten().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(", ");
+                let a = a.role(AccessRole::Row).label(words).selected(on);
+                let a = if open.is_some() { a.menu() } else { a };
+                match &fold {
+                    Some((_, folded)) => a.expanded(!folded),
+                    None => a,
+                }
+            })
             .group(group.clone())
             .flex()
             .w_full()

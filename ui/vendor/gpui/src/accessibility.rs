@@ -81,6 +81,11 @@ impl AccessRole {
         matches!(self, AccessRole::TextField | AccessRole::SearchField | AccessRole::TextArea)
     }
 
+    /// Its name is mostly written right before it.
+    fn follows_name(self) -> bool {
+        self.types() || self == AccessRole::RadioGroup
+    }
+
     /// The keyboard is on one of the things in it.
     fn passes_focus(self) -> bool {
         matches!(self, AccessRole::List | AccessRole::TabGroup | AccessRole::Menu)
@@ -109,6 +114,7 @@ pub struct Access {
     pub(crate) selection: Option<Range<usize>>,
     /// Whether it's said when it shows up or changes, and whether that's urgent.
     pub(crate) said: Option<bool>,
+    pub(crate) says_changes: bool,
     pub(crate) menu: bool,
     pub(crate) focus: Option<Act>,
     pub(crate) adjust: Option<Rc<dyn Fn(bool, &mut Window, &mut App)>>,
@@ -193,6 +199,12 @@ impl Access {
         self
     }
 
+    /// Its new name is said when that changes, but not when it shows up.
+    pub fn says_changes(mut self, on: bool) -> Self {
+        self.says_changes = on;
+        self
+    }
+
     /// A right click on it opens a menu.
     pub fn menu(mut self) -> Self {
         self.menu = true;
@@ -254,8 +266,9 @@ pub(crate) struct AccessNode {
     handle: Option<FocusHandle>,
     focused: bool,
     scroller: Option<Scroller>,
-    /// The words right before a field.
+    /// The words right before a field, which are its name unless somebody knows better.
     before: Option<SharedString>,
+    guessed: bool,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
 }
@@ -263,6 +276,10 @@ pub(crate) struct AccessNode {
 impl AccessNode {
     pub fn can_press(&self) -> bool {
         !self.access.disabled && (!self.clicks.is_empty() || self.access.role.types())
+    }
+
+    pub fn can_scroll(&self) -> bool {
+        self.scroller.is_some()
     }
 
     pub fn can_focus(&self) -> bool {
@@ -278,7 +295,7 @@ impl AccessNode {
         self.access.value.as_ref().map_or("", |t| t)
     }
 
-    fn is_out_of_sight(&self) -> bool {
+    pub fn is_out_of_sight(&self) -> bool {
         self.seen.size.width <= px(0.5) || self.seen.size.height <= px(0.5)
     }
 }
@@ -295,13 +312,16 @@ pub(crate) struct AccessTree {
     pub said: Vec<(u64, SharedString, bool)>,
 }
 
-fn joined(texts: impl Iterator<Item = SharedString>) -> Option<SharedString> {
-    let all: Vec<SharedString> = texts.filter(|t| !t.trim().is_empty()).collect();
-    match all.len() {
-        0 => None,
-        1 => all.into_iter().next(),
-        _ => Some(all.join(", ").into()),
+/// Texts one after the other, with a pause between them that a voice makes too.
+fn joined<'a>(texts: impl Iterator<Item = &'a str>, pause: &str) -> Option<SharedString> {
+    let mut all = String::new();
+    for text in texts.map(str::trim).filter(|t| !t.is_empty()) {
+        if !all.is_empty() {
+            all += if all.ends_with(['.', '?', '!', ':', '…']) { " " } else { pause };
+        }
+        all += text;
     }
+    (!all.is_empty()).then(|| all.into())
 }
 
 impl AccessTree {
@@ -325,7 +345,7 @@ impl AccessTree {
                     let is_text = matches!(op, AccessOp::Text(_));
                     if is_text {
                         before = node.access.value.clone();
-                    } else if node.access.role.types() {
+                    } else if node.access.role.follows_name() {
                         node.before = before.take();
                     }
                     tree.children_of(node.parent).push(at);
@@ -384,10 +404,11 @@ impl AccessTree {
             let naming = &self.nodes[at].access;
             let (label, help) = (naming.label.clone(), naming.help.clone());
             for c in others {
-                let a = &mut self.nodes[c].access;
-                let more = if a.label.is_none() { help.clone() } else { label.clone() };
-                a.label = a.label.take().or(label.clone());
-                a.help = a.help.take().or(more);
+                let node = &mut self.nodes[c];
+                let named = node.access.label.take().filter(|_| !node.guessed || label.is_none());
+                let more = if named.is_none() { help.clone() } else { label.clone() };
+                node.access.label = named.or(label.clone());
+                node.access.help = node.access.help.take().or(more);
             }
             return self.dissolve(at, children);
         }
@@ -402,10 +423,11 @@ impl AccessTree {
             node.access.value = Some(texts.join("\n").into());
         }
         if node.access.label.is_none() {
+            node.guessed = role.follows_name();
             node.access.label = match role {
-                _ if role.types() => node.before.take(),
+                _ if role.follows_name() => node.before.take(),
                 AccessRole::Dialog => first,
-                _ if role.swallows() || node.access.said.is_some() => joined(texts.into_iter()),
+                _ if role.swallows() || node.access.said.is_some() => joined(texts.iter().map(|t| t.as_ref()), ", "),
                 _ => None,
             };
         }
@@ -480,8 +502,18 @@ impl AccessTree {
         Some(at)
     }
 
+    /// What has the keyboard. The list of another section is another one, though it's in the same place.
+    pub fn focus_of(&self) -> Option<(u64, &str)> {
+        let node = &self.nodes[self.focus?];
+        Some((node.id, if node.access.role.passes_focus() { node.label() } else { "" }))
+    }
+
     pub fn node(&self, id: u64) -> Option<&AccessNode> {
         self.index.get(&id).map(|at| &self.nodes[*at])
+    }
+
+    pub fn still_says(&self, node: u64, text: &SharedString) -> bool {
+        self.said.iter().any(|(n, t, _)| *n == node && t == text) || self.node(node).is_some_and(|n| n.access.label.as_ref() == Some(text))
     }
 
     /// What's on top at a place.
@@ -490,7 +522,7 @@ impl AccessTree {
     }
 
     /// What a dialog says before there's something to do in it, for when it opens.
-    pub fn words_in(&self, at: usize) -> String {
+    pub fn words_in(&self, at: usize) -> SharedString {
         let mut all: Vec<&str> = vec![self.nodes[at].label()];
         let mut below: Vec<usize> = self.nodes[at].children.iter().rev().copied().collect();
         while let Some(n) = below.pop() {
@@ -498,12 +530,18 @@ impl AccessTree {
             match node.access.role {
                 AccessRole::Text => all.push(node.value()),
                 AccessRole::Group => below.extend(node.children.iter().rev()),
-                _ => break,
+                _ => {
+                    // The name of the first field is said with the field.
+                    if all.len() > 1 && all.last() == Some(&node.label()) {
+                        all.pop();
+                    }
+                    break;
+                }
             }
         }
-        all.retain(|t| !t.trim().is_empty());
+        // The title is there as a text as well.
         all.dedup();
-        all.join(". ")
+        joined(all.into_iter(), ". ").unwrap_or_default()
     }
 }
 
@@ -528,7 +566,8 @@ impl Window {
         if access.is_none() && element.click_listeners.is_empty() {
             return false;
         }
-        if access.as_ref().is_some_and(|a| a.role == AccessRole::Menu) {
+        // Whatever is behind a menu or a dialog can't be clicked either.
+        if access.as_ref().is_some_and(|a| matches!(a.role, AccessRole::Menu | AccessRole::Dialog)) {
             self.begin_access_modal();
         }
         // The card of a dialog only keeps clicks from what's behind it.

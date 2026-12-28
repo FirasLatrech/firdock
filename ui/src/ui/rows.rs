@@ -16,6 +16,8 @@ pub(super) enum Row {
     Machine(String),
     Network(String),
     Build(String),
+    /// A pod, a service or a namespace of the cluster, as `cluster.rs` names it.
+    Kube(String),
     /// A machine that's being made.
     Making,
     /// An image on its way, or one that didn't come, by the number of its job.
@@ -26,7 +28,7 @@ impl Row {
     /// What tells it from the others in its section.
     pub(super) fn key(&self) -> &str {
         match self {
-            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) | Row::Network(k) | Row::Build(k) | Row::Pull(k) => k,
+            Row::Project(k) | Row::Container(k, _) | Row::Image(k) | Row::Volume(k) | Row::Machine(k) | Row::Network(k) | Row::Build(k) | Row::Kube(k) | Row::Pull(k) => k,
             Row::Making => "",
         }
     }
@@ -77,6 +79,7 @@ impl Root {
             }
             Section::Networks => self.network_rows(),
             Section::Builds => self.build_rows(),
+            Section::Kubernetes => self.cluster_rows(),
             Section::Activity => self.activity.rows(),
             Section::Settings => Vec::new(),
         }
@@ -95,6 +98,7 @@ impl Root {
             Section::Machines => self.selected_machine.clone().map(Row::Machine),
             Section::Networks => self.networks.selected.clone().map(Row::Network),
             Section::Builds => self.builds.selected.clone().map(Row::Build),
+            Section::Kubernetes => self.cluster.selected.clone().map(Row::Kube),
             Section::Activity => self.activity.picked.clone(),
             Section::Settings => None,
         }
@@ -113,6 +117,7 @@ impl Root {
             Row::Machine(name) => self.selected_machine = Some(name.clone()),
             Row::Network(id) => self.networks.selected = Some(id.clone()),
             Row::Build(id) => self.builds.selected = Some(id.clone()),
+            Row::Kube(key) => self.cluster.selected = Some(key.clone()),
             Row::Pull(id) => (self.selected_image, self.actions.pull) = (None, id.parse().ok()),
             Row::Making => {}
         }
@@ -164,6 +169,7 @@ impl Root {
                 let right = e.keystroke.key == "right";
                 match current {
                     Some(Row::Project(p)) => self.fold(&p, !right, cx),
+                    Some(Row::Kube(key)) if self.fold_space(&key, right, cx) => {}
                     // From a container up to its project, as in every tree on the Mac.
                     Some(Row::Container(id, true)) if !right => {
                         if let Some(p) = self.containers.iter().find(|c| c.id == id).and_then(|c| c.project.clone()) {
@@ -280,6 +286,8 @@ impl Root {
         let (indent, fold) = match row {
             Row::Container(_, true) => (30., None),
             Row::Project(p) => (4., Some(p.clone())),
+            Row::Kube(key) if cluster::is_inside(key) => (30., None),
+            Row::Kube(space) => (4., Some(space.clone())),
             _ => (10., None),
         };
         let folded = fold.as_ref().is_some_and(|p| self.collapsed.contains(p) && self.search.is_empty());
@@ -288,7 +296,8 @@ impl Root {
         div()
             .id(SharedString::from(format!("r-{}", row.key())))
             .access(|a| {
-                let a = a.role(AccessRole::Row).label(self.words_of(row, &face)).selected(on).current(current).menu();
+                let runs = matches!(row, Row::Container(..) | Row::Project(_) | Row::Machine(_));
+                let a = a.role(AccessRole::Row).label(self.words_of(row, &face)).selected(on).current(current).says_changes(current && runs).menu();
                 let (root, row) = (cx.entity(), row.clone());
                 let a = a.on_focus(move |window, cx| root.update(cx, |t, cx| t.go_on_to(&row, window, cx)));
                 if is_folder { a.expanded(!folded) } else { a }
@@ -412,6 +421,7 @@ impl Root {
             }
             Row::Network(id) => self.network_face(id, group, cx)?,
             Row::Build(id) => self.build_face(id, group, cx)?,
+            Row::Kube(key) => self.cluster_face(key, group, cx)?,
             Row::Pull(id) => self.pull_face(id, group, cx)?,
             Row::Making => Face {
                 badge: div().size(px(30.)).flex().items_center().justify_center().child(icon("loading", 16.).text_color(accent())).into_any_element(),

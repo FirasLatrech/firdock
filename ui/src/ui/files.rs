@@ -292,6 +292,7 @@ impl Root {
             let list = uniform_list("files", count, cx.processor(move |t, range: Range<usize>, _, cx| range.filter_map(|i| t.file_row(i, focused, cx)).collect::<Vec<_>>())).size_full().track_scroll(self.file_scroll.clone());
             div()
                 .id("files-list")
+                .access(|a| a.role(AccessRole::List).label("Files"))
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -327,6 +328,7 @@ impl Root {
         Some(
             div()
                 .id(("file", i))
+                .access(|a| a.role(AccessRole::Row).selected(on).help(if dir { "Folder" } else { "" }))
                 .group(group.clone())
                 .w_full()
                 .flex()

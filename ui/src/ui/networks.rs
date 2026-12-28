@@ -498,7 +498,7 @@ impl Root {
                                     t.networks.sheet = None;
                                     cx.notify();
                                 })))
-                                .child(button("n-create", if working { "Creating…" } else { "Create" }, true).when(!ready, |d| d.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                .child(button("n-create", if working { "Creating…" } else { "Create" }, true).when(!ready, |d| d.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                                     if ready {
                                         t.create_network(cx);
                                     }

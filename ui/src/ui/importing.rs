@@ -95,6 +95,7 @@ impl Root {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("src-{n}")))
+                    .access(|a| a.role(AccessRole::Tab).selected(on))
                     .flex()
                     .items_center()
                     .h(px(26.))
@@ -241,7 +242,7 @@ impl Root {
                                     })))
                                 })
                                 .when(!running && !done, |d| {
-                                    d.child(button("imp-go", "Import", true).when(!can_import, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                    d.child(button("imp-go", "Import", true).when(!can_import, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                                         if can_import {
                                             t.start_import(cx);
                                         }

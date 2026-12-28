@@ -232,7 +232,7 @@ impl Root {
                     .px_3()
                     .when(n > 0, |d| d.border_t_1().border_color(white(0.04)))
                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(11.)).text_color(if s.size > 0 { rgb(0xc8c8d0) } else { muted() }).child(s.words.clone()))
-                    .child(div().flex_none().w(px(60.)).child(bar(Some(s.size as f32 / most as f32), accent(), 3.)))
+                    .child(div().flex_none().w(px(60.)).child(bar(Some(s.size as f32 / most as f32), accent(), 3.).access(|a| a.role(AccessRole::Naming))))
                     .child(div().flex_none().w(px(58.)).text_right().text_xs().text_color(muted()).child(if s.size > 0 { data::fmt_bytes(s.size) } else { "–".into() }))
                     .tooltip(tip(s.words.chars().take(400).collect::<String>())),
             );

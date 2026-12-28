@@ -499,6 +499,7 @@ impl Root {
         let has_output = s.lines > 0;
         let row = div()
             .id(("step", at))
+            .when(has_output, |d| d.access(|a| a.role(AccessRole::Row).expanded(unfolded)))
             .flex()
             .items_center()
             .gap_2()

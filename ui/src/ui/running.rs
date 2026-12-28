@@ -422,9 +422,9 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(&p.mac, bad.then_some(""), window, cx).w(px(120.)).flex_none())
+                        .child(field(&p.mac, bad.then_some(""), window, cx).access(|a| a.label("Port on this Mac")).w(px(120.)).flex_none())
                         .child(arrow("→"))
-                        .child(field(&p.inside, bad.then_some(""), window, cx).flex_1())
+                        .child(field(&p.inside, bad.then_some(""), window, cx).access(|a| a.label("Port in the container")).flex_1())
                         .child(remove(format!("run-port-x-{i}"), cx, |s, i| drop(s.ports.remove(i)), i)),
                 )
                 .children(error(Field::Port(i)));
@@ -441,9 +441,9 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(&e.name, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&e.name, bad.then_some(""), window, cx).access(|a| a.label("Name of the variable")).flex_1().flex_basis(px(0.)))
                         .child(arrow("="))
-                        .child(field(&e.value, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&e.value, bad.then_some(""), window, cx).access(|a| a.label(format!("Value of {}", text_of(&e.name, cx)))).flex_1().flex_basis(px(0.)))
                         .child(remove(format!("run-env-x-{i}"), cx, |s, i| drop(s.env.remove(i)), i)),
                 )
                 .children(error(Field::Env(i)));
@@ -496,10 +496,10 @@ impl Root {
             body = body
                 .child(
                     line()
-                        .child(field(&m.from, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&m.from, bad.then_some(""), window, cx).access(|a| a.label("Volume or folder")).flex_1().flex_basis(px(0.)))
                         .child(icon_button(format!("run-choose-{i}"), "folder", 12., "Choose a folder of the Mac").on_click(cx.listener(move |t, _, window, cx| t.choose_run_folder(Some(i), window, cx))))
                         .child(arrow("→"))
-                        .child(field(&m.to, bad.then_some(""), window, cx).flex_1().flex_basis(px(0.)))
+                        .child(field(&m.to, bad.then_some(""), window, cx).access(|a| a.label("Folder in the container")).flex_1().flex_basis(px(0.)))
                         .child(
                             div()
                                 .id(("run-ro", i))

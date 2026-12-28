@@ -34,9 +34,9 @@ const VIEW_IVAR: &str = "accessView";
 const NODE_IVAR: &str = "accessNode";
 /// Without VoiceOver, a tool that hasn't asked for this long has gone, and nothing is collected for it any more.
 const GONE_AFTER: Duration = Duration::from_secs(60);
-/// Moving the focus is said at once, and would cut off what's said right before.
-const AFTER_FOCUS: Duration = Duration::from_millis(250);
-const SCROLL_TO_VISIBLE: &str = "AXScrollToVisible";
+/// Moving the focus is said at once, and would cut off what's said right before. And who types or goes through a
+/// list quickly only wants to hear where that ends.
+const SETTLED: Duration = Duration::from_millis(300);
 
 static mut ELEMENT_CLASS: *const Class = ptr::null();
 
@@ -44,6 +44,7 @@ static mut ELEMENT_CLASS: *const Class = ptr::null();
 unsafe extern "C" {
     static NSAccessibilityFocusedUIElementChangedNotification: id;
     static NSAccessibilityValueChangedNotification: id;
+    static NSAccessibilityTitleChangedNotification: id;
     static NSAccessibilitySelectedTextChangedNotification: id;
     static NSAccessibilitySelectedChildrenChangedNotification: id;
     static NSAccessibilityLayoutChangedNotification: id;
@@ -54,6 +55,7 @@ unsafe extern "C" {
     fn NSAccessibilityPostNotification(element: id, notification: id);
     fn NSAccessibilityPostNotificationWithUserInfo(element: id, notification: id, info: id);
     fn NSAccessibilityRoleDescription(role: id, subrole: id) -> id;
+    fn NSAccessibilityActionDescription(action: id) -> id;
     fn NSAccessibilityUnignoredAncestor(element: id) -> id;
 }
 
@@ -104,6 +106,7 @@ pub(super) unsafe fn build_element_class() {
         decl.add_method(sel!(accessibilityPerformShowMenu), show_menu as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(accessibilityCustomActions), custom_actions as extern "C" fn(&Object, Sel) -> id);
         decl.add_method(sel!(accessibilityActionNames), action_names as extern "C" fn(&Object, Sel) -> id);
+        decl.add_method(sel!(accessibilityActionDescription:), action_description as extern "C" fn(&Object, Sel, id) -> id);
         decl.add_method(sel!(accessibilityPerformAction:), perform_action as extern "C" fn(&Object, Sel, id));
         decl.add_method(sel!(accessibilityNumberOfCharacters), number_of_characters as extern "C" fn(&Object, Sel) -> isize);
         decl.add_method(sel!(accessibilitySelectedText), selected_text as extern "C" fn(&Object, Sel) -> id);
@@ -178,10 +181,12 @@ unsafe fn retire(element: id) {
 enum News {
     Layout,
     Focus,
+    /// What has the focus is called something else now.
+    Name(u64),
     Value(u64),
     Selection(u64),
     Picked(u64),
-    Said(SharedString, bool),
+    Said(SharedString),
 }
 
 /// Takes the tree of a new frame, and tells the tools what's different in it.
@@ -203,8 +208,8 @@ pub(super) fn update(view: id, tree: Rc<AccessTree>, executor: &ForegroundExecut
         let gone: Vec<id> = gone.iter().filter_map(|n| store.elements.remove(n)).collect();
         (old, store.elements.keys().copied().collect::<Vec<_>>(), gone)
     };
-    let news = if old.nodes.is_empty() { Vec::new() } else { compare(&old, &tree, &told) };
-    if news.is_empty() && gone.is_empty() {
+    let (news, said) = if old.nodes.is_empty() { Default::default() } else { (compare(&old, &tree, &told), to_say(&old, &tree)) };
+    if news.is_empty() && said.is_empty() && gone.is_empty() {
         return;
     }
     // Not right here: the app is in the middle of a frame, and a tool may ask back at once.
@@ -214,12 +219,16 @@ pub(super) fn update(view: id, tree: Rc<AccessTree>, executor: &ForegroundExecut
             unsafe {
                 gone.into_iter().for_each(|e| retire(e));
                 let moved = news.iter().any(|n| matches!(n, News::Focus));
-                let (said, changed): (Vec<_>, Vec<_>) = news.into_iter().partition(|n| matches!(n, News::Said(..)));
-                changed.iter().for_each(|n| post(view, n));
-                if !said.is_empty() && moved {
-                    Timer::after(AFTER_FOCUS).await;
+                news.iter().for_each(|n| post(view, n, false));
+                if !said.is_empty() && (moved || said.iter().any(|s| !s.2)) {
+                    Timer::after(SETTLED).await;
                 }
-                said.iter().for_each(|n| post(view, n));
+                for (node, text, urgent) in said {
+                    let still = || self::store(&*view).is_some_and(|s| s.borrow().tree.still_says(node, &text));
+                    if urgent || still() {
+                        post(view, &News::Said(text), urgent);
+                    }
+                }
                 let _: () = msg_send![view, release];
             }
         })
@@ -231,16 +240,20 @@ fn compare(old: &AccessTree, new: &AccessTree, told: &[u64]) -> Vec<News> {
     if old.index.len() != new.index.len() || new.index.keys().any(|n| !old.index.contains_key(n)) {
         news.push(News::Layout);
     }
-    let focus = |t: &AccessTree| t.focus.map(|at| t.nodes[at].id);
-    if focus(old) != focus(new) {
+    let named = |t: &AccessTree| t.focus.map(|at| (t.nodes[at].id, t.nodes[at].access.label.clone()));
+    if old.focus_of() != new.focus_of() {
         news.push(News::Focus);
+    } else if let Some((node, _)) = named(new).filter(|n| named(old).as_ref() != Some(n)) {
+        news.push(News::Name(node));
     }
     for n in told {
         let (Some(a), Some(b)) = (old.node(*n), new.node(*n)) else { continue };
         if b.access.role == AccessRole::Text {
             continue;
         }
-        if (a.access.checked, a.access.selected, a.access.number) != (b.access.checked, b.access.selected, b.access.number) || a.access.value != b.access.value {
+        // Which one of its group is on is the value of a tab.
+        let on = |n: &AccessNode| n.access.selected.filter(|_| matches!(n.access.role, AccessRole::Tab | AccessRole::Radio));
+        if (a.access.checked, on(a), a.access.number, &a.access.value) != (b.access.checked, on(b), b.access.number, &b.access.value) {
             news.push(News::Value(*n));
         }
         if a.access.selection != b.access.selection {
@@ -251,28 +264,41 @@ fn compare(old: &AccessTree, new: &AccessTree, told: &[u64]) -> Vec<News> {
             news.push(News::Picked(*n));
         }
     }
-    let dialog = |t: &AccessTree| t.dialog.map(|at| t.nodes[at].id);
-    if let Some(at) = new.dialog.filter(|_| dialog(old) != dialog(new)) {
-        news.push(News::Said(new.words_in(at).into(), true));
-    }
-    news.extend(new.said.iter().filter(|(n, text, _)| !old.said.iter().any(|(o, t, _)| o == n && t == text)).map(|(_, text, urgent)| News::Said(text.clone(), *urgent)));
     news
 }
 
-unsafe fn post(view: id, news: &News) {
+/// What to say out loud: a dialog that has opened, and texts that weren't there before.
+fn to_say(old: &AccessTree, new: &AccessTree) -> Vec<(u64, SharedString, bool)> {
+    let dialog = |t: &AccessTree| t.dialog.map(|at| t.nodes[at].id);
+    let opened = new.dialog.filter(|_| dialog(old) != dialog(new)).map(|at| (new.nodes[at].id, new.words_in(at), true));
+    let fresh = new.said.iter().filter(|(n, text, _)| !old.said.iter().any(|(o, t, _)| o == n && t == text)).cloned();
+    // The row of a container that has stopped, for one.
+    let renamed = new.index.values().map(|at| &new.nodes[*at]).filter(|n| n.access.says_changes && old.node(n.id).is_some_and(|o| o.access.says_changes && o.access.label != n.access.label));
+    let renamed = renamed.map(|n| (n.id, n.access.label.clone().unwrap_or_default(), false));
+    let mut all: Vec<(u64, SharedString, bool)> = Vec::new();
+    for s in opened.into_iter().chain(fresh).chain(renamed) {
+        if !all.iter().any(|(_, text, _)| *text == s.1) {
+            all.push(s);
+        }
+    }
+    all
+}
+
+unsafe fn post(view: id, news: &News, urgent: bool) {
     #[cfg(feature = "drive")]
-    note(view, news);
+    note(view, news, urgent);
     unsafe {
         let element = |n: &u64| element(&*view, *n);
         match news {
             News::Layout => NSAccessibilityPostNotification(NSAccessibilityUnignoredAncestor(view), NSAccessibilityLayoutChangedNotification),
             News::Focus => NSAccessibilityPostNotification(focused(&*view), NSAccessibilityFocusedUIElementChangedNotification),
+            News::Name(n) => NSAccessibilityPostNotification(element(n), NSAccessibilityTitleChangedNotification),
             News::Value(n) => NSAccessibilityPostNotification(element(n), NSAccessibilityValueChangedNotification),
             News::Selection(n) => NSAccessibilityPostNotification(element(n), NSAccessibilitySelectedTextChangedNotification),
             News::Picked(n) => NSAccessibilityPostNotification(element(n), NSAccessibilitySelectedChildrenChangedNotification),
-            News::Said(text, urgent) => {
+            News::Said(text) => {
                 // NSAccessibilityPriorityHigh and NSAccessibilityPriorityMedium.
-                let priority: id = msg_send![class!(NSNumber), numberWithInteger: if *urgent { 90isize } else { 50 }];
+                let priority: id = msg_send![class!(NSNumber), numberWithInteger: if urgent { 90isize } else { 50 }];
                 let objects = NSArray::arrayWithObjects(nil, &[ns_string(text), priority]);
                 let keys = NSArray::arrayWithObjects(nil, &[NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey]);
                 let info = NSDictionary::dictionaryWithObjects_forKeys_(nil, objects, keys);
@@ -284,16 +310,17 @@ unsafe fn post(view: id, news: &News) {
 }
 
 #[cfg(feature = "drive")]
-fn note(view: id, news: &News) {
+fn note(view: id, news: &News, urgent: bool) {
     let Some(tree) = store(unsafe { &*view }).map(|s| s.borrow().tree.clone()) else { return };
     let name = |n: &u64| tree.node(*n).map_or(String::new(), |n| n.label().to_string());
     ACCESS_NEWS.lock().push(match news {
         News::Layout => return,
         News::Focus => format!("focus: {}", tree.focus.map_or("", |at| tree.nodes[at].label())),
+        News::Name(n) => format!("name: {}", name(n)),
         News::Value(n) => format!("value: {}", name(n)),
         News::Selection(n) => format!("selection: {}", name(n)),
         News::Picked(n) => format!("picked in: {}", name(n)),
-        News::Said(text, urgent) => format!("said{}: {text}", if *urgent { " at once" } else { "" }),
+        News::Said(text) => format!("said{}: {text}", if urgent { " at once" } else { "" }),
     });
 }
 
@@ -603,7 +630,7 @@ fn no_place() -> NSRect {
 }
 
 extern "C" fn frame(this: &Object, _: Sel) -> NSRect {
-    with(this, |n, _, view| to_screen(view, n.bounds)).unwrap_or(no_place())
+    with(this, |n, _, view| to_screen(view, if n.is_out_of_sight() { n.bounds } else { n.seen })).unwrap_or(no_place())
 }
 
 extern "C" fn is_enabled(this: &Object, _: Sel) -> BOOL {
@@ -681,24 +708,39 @@ extern "C" fn custom_actions(this: &Object, _: Sel) -> id {
     .unwrap_or(nil)
 }
 
-/// macOS makes these from the methods above. The one it doesn't know is what VoiceOver uses to see what it reads.
-extern "C" fn action_names(this: &Object, _: Sel) -> id {
-    unsafe {
-        let names: id = msg_send![super(this, class!(NSAccessibilityElement)), accessibilityActionNames];
-        if names == nil {
-            return NSArray::arrayWithObject(nil, ns_string(SCROLL_TO_VISIBLE));
-        }
-        msg_send![names, arrayByAddingObject: ns_string(SCROLL_TO_VISIBLE)]
+/// The actions by name, as tools know them. One of them has no method of its own: with it VoiceOver scrolls to what
+/// it reads.
+fn actions(node: &AccessNode) -> Vec<(&'static str, AccessRequest)> {
+    let (id, a) = (node.id, &node.access);
+    let mut all = Vec::new();
+    if node.can_press() {
+        all.push(("AXPress", AccessRequest::Press(id)));
     }
+    if a.adjust.is_some() && !a.disabled {
+        all.extend([("AXIncrement", AccessRequest::Adjust(id, true)), ("AXDecrement", AccessRequest::Adjust(id, false))]);
+    }
+    if a.menu {
+        all.push(("AXShowMenu", AccessRequest::Menu(id)));
+    }
+    if node.can_scroll() {
+        all.push(("AXScrollToVisible", AccessRequest::Reveal(id)));
+    }
+    all
+}
+
+extern "C" fn action_names(this: &Object, _: Sel) -> id {
+    let names: Vec<id> = with(this, |n, _, _| actions(n)).unwrap_or_default().iter().map(|a| string(a.0)).collect();
+    unsafe { NSArray::arrayWithObjects(nil, &names) }
+}
+
+extern "C" fn action_description(_: &Object, _: Sel, name: id) -> id {
+    unsafe { NSAccessibilityActionDescription(name) }
 }
 
 extern "C" fn perform_action(this: &Object, _: Sel, name: id) {
-    unsafe {
-        if name.to_str() == SCROLL_TO_VISIBLE {
-            request(this, |_| true, AccessRequest::Reveal);
-        } else {
-            let _: () = msg_send![super(this, class!(NSAccessibilityElement)), accessibilityPerformAction: name];
-        }
+    let name = unsafe { name.to_str() };
+    if let Some((_, action)) = with(this, |n, _, _| actions(n)).unwrap_or_default().into_iter().find(|a| a.0 == name) {
+        request(this, |_| true, |_| action);
     }
 }
 

@@ -276,7 +276,7 @@ impl Root {
                                 .gap_2()
                                 .mt_4()
                                 .when(!finished && !nothing_left, |d| {
-                                    d.child(button("w-later", "Not now", false).when(working, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                    d.child(button("w-later", "Not now", false).when(working, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                                         if !working {
                                             t.close_welcome(cx);
                                         }
@@ -287,7 +287,7 @@ impl Root {
                                 .child(if finished || nothing_left {
                                     button("w-done", "Done", true).track_focus(&self.dialog_focus).on_click(cx.listener(|t, _, _, cx| t.close_welcome(cx)))
                                 } else {
-                                    button("w-go", if working { "Setting up…" } else { "Set up" }, true).track_focus(&self.dialog_focus).when(working, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                    button("w-go", if working { "Setting up…" } else { "Set up" }, true).track_focus(&self.dialog_focus).when(working, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                                         if !working {
                                             t.set_up(cx);
                                         }

@@ -79,6 +79,7 @@ impl Root {
         }));
         let popover = div()
             .id("resources")
+            .access(|a| a.role(AccessRole::Dialog).label("Memory use"))
             .absolute()
             .left(px(10.))
             .bottom(px(46.))

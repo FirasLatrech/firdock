@@ -283,13 +283,14 @@ impl Root {
         let blocked = can.is_empty();
         div()
             .id(SharedString::from(format!("kind-{kind:?}")))
+            .when(!single, |d| d.access(|a| a.role(AccessRole::Row).expanded(open)))
             .flex()
             .items_center()
             .gap_3()
             .px_3()
             .py(px(10.))
             .when(!first, |d| d.border_t_1().border_color(white(0.06)))
-            .child(div().id(SharedString::from(format!("all-{kind:?}"))).p_1().when(blocked, |d| d.opacity(0.35)).when(!blocked, |d| d.cursor_pointer()).child(tick_box(state)).on_click(cx.listener(move |t, _, _, cx| {
+            .child(div().id(SharedString::from(format!("all-{kind:?}"))).access(|a| a.label(format!("All of {}", title(kind))).disabled(blocked)).p_1().when(blocked, |d| d.opacity(0.35)).when(!blocked, |d| d.cursor_pointer()).child(tick_box(state)).on_click(cx.listener(move |t, _, _, cx| {
                 cx.stop_propagation();
                 t.mark(kind, ids.clone(), state != Some(true), cx)
             })))
@@ -323,6 +324,7 @@ impl Root {
         let detail = if free { i.detail.clone() } else { "A stopped container has it. Pick that one too.".to_string() };
         div()
             .id(SharedString::from(format!("item-{:?}-{}", i.kind, i.id)))
+            .access(|a| a.disabled(!free))
             .flex()
             .items_center()
             .gap_3()

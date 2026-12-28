@@ -141,6 +141,7 @@ impl Root {
             chips = chips.child(
                 div()
                     .id(SharedString::from(format!("d-{d}")))
+                    .access(|a| a.role(AccessRole::Radio).selected(on))
                     .focusable()
                     .tab_stop(true)
                     .border_1()
@@ -224,7 +225,7 @@ impl Root {
                                     t.sheet = None;
                                     cx.notify();
                                 })))
-                                .child(button("s-create", "Create", true).when(!can_create, |d| d.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                                .child(button("s-create", "Create", true).when(!can_create, |d| d.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                                     if can_create {
                                         t.create_machine(cx);
                                     }

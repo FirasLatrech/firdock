@@ -172,7 +172,7 @@ impl Root {
                     }
                     cx.notify();
                 })
-            }))
+            }).access(|a| a.label("Show as")))
             .when(raw, |t| {
                 t.child(icon_button("json-copy", "copy", 13., "Copy it all").on_click(cx.listener(|t, _, _, cx| {
                     if let Some(all) = t.actions.details.as_ref().map(|d| d.lines.join("\n")) {
