@@ -251,9 +251,11 @@ for n in e2e-out e2e-mach; do ip link del $n; ip netns del $n; done
 SH
 strangers() {
     docker run -d --name e2e-b -p 0.0.0.0:18085:5000/udp alpine:3.23 sleep 60 >/dev/null
+    # Answers to name lookups of the container that had this address before may still arrive.
+    got() { docker exec e2e-b awk '/^Udp: [0-9]/ {print $2 + $3}' /proc/net/snmp; }; sleep 1; local was; was=$(got)
     nc -u -l 127.0.0.1 18098 > "$T/heard" & local heard=$!
     vmnet "sh $T/stranger.sh $VM_IP $(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' e2e-b)"
-    echo "container=$(docker exec e2e-b awk '/^Udp: [0-9]/ {print $2 + $3}' /proc/net/snmp)" # the published port's one
+    echo "container=$(($(got) - was))" # the published port's one
     docker run --rm alpine:3.23 sh -c 'echo ours | nc -u -w 1 host.docker.internal 18098'
     echo "the Mac=$(cat "$T/heard")"; kill $heard; docker rm -f e2e-b >/dev/null; }
 no_way() { strangers 2>&1 | tr '\n' ' ' | sed -E 's/stopped=([2-9]|1[0-9]) /stopped=some /'; }
