@@ -10,25 +10,33 @@
 
 <p align="center">
   <a href="https://github.com/FirasLatrech/firdock/releases/latest"><b>Download</b></a> &nbsp;·&nbsp;
+  <a href="https://firaslatrech.github.io/firdock/">Video in HD</a> &nbsp;·&nbsp;
   <a href="docs/guide.md">Guide</a> &nbsp;·&nbsp;
   <a href="docs/performance.md">Speed</a> &nbsp;·&nbsp;
   <a href="docs/compatibility.md">What runs on it</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/FirasLatrech/firdock/releases/download/v0.1.0/firdock-launch.mp4"><img src="docs/images/launch.webp" width="800" alt="From the launch video: docker run in 34 ms, three Compose services in 212 ms, 0 MB while asleep, and the app"></a><br>
-  <sub><a href="https://github.com/FirasLatrech/firdock/releases/download/v0.1.0/firdock-launch.mp4">Get the whole video, with sound</a> (2 minutes, 28 MB)</sub>
-</p>
+https://github.com/user-attachments/assets/9ac9b5b9-c599-4a3c-9e44-00a462210876
+
+<p align="center"><sub>The launch video, with sound. <a href="https://firaslatrech.github.io/firdock/">Watch it in full HD</a></sub></p>
 
 Firdock runs containers, Compose projects, Linux machines and Kubernetes in a small virtual machine, with a native Mac app around it. You keep using the `docker` command you know. When nothing runs, the virtual machine is off.
 
-| | |
-| :---: | :---: |
-| ![A Compose project and the logs of its four services](docs/images/containers.webp) | ![CPU, memory, network and disk of every container](docs/images/activity.webp) |
-| Every project, with its logs, terminal and files | What each container uses, live |
-| ![The pods and services of a cluster, with the log of one](docs/images/kubernetes.webp) | ![The steps of a build and how long each took](docs/images/builds.webp) |
-| Kubernetes, one click away | Every step of every build |
+<p align="center"><img src="docs/images/containers.webp" width="860" alt="The app with two Compose projects and the logs of all services of one of them"></p>
+
+<table>
+  <tr>
+    <td width="33%"><a href="docs/images/activity.webp"><img src="docs/images/activity.webp" alt="CPU, memory, network and disk of every container"></a></td>
+    <td width="33%"><a href="docs/images/kubernetes.webp"><img src="docs/images/kubernetes.webp" alt="The pods and services of a cluster, with the log of one pod"></a></td>
+    <td width="33%"><a href="docs/images/builds.webp"><img src="docs/images/builds.webp" alt="The steps of a build and how long each took"></a></td>
+  </tr>
+  <tr>
+    <td align="center">What each container uses, live</td>
+    <td align="center">Kubernetes, one click away</td>
+    <td align="center">Every step of every build</td>
+  </tr>
+</table>
 
 ## What you get
 
@@ -43,7 +51,7 @@ Firdock runs containers, Compose projects, Linux machines and Kubernetes in a sm
 
 ## Speed
 
-| | |
+| | On an M2 Pro |
 | --- | --- |
 | `docker run --rm alpine true` | 34 ms |
 | `docker compose up` with three services | 212 ms |
@@ -52,7 +60,7 @@ Firdock runs containers, Compose projects, Linux machines and Kubernetes in a sm
 | Memory of the VM with Docker started | 252 MB |
 | Memory of the VM asleep | 0 MB |
 
-Measured on an M2 Pro that had nothing else to do. There's no comparison with other apps here, because apart from one test in November (small files in Mac folders, where OrbStack was faster) nobody has measured them side by side. [How fast it is, and why](docs/performance.md) has the rest.
+The Mac had nothing else to do. There's no comparison with other apps here, because apart from one test in November (small files in Mac folders, where OrbStack was faster) nobody has measured them side by side. [How fast it is, and why](docs/performance.md) has the rest.
 
 It doesn't get there by skipping the disk: in 400 simulated power cuts, nothing that Docker had confirmed was lost.
 

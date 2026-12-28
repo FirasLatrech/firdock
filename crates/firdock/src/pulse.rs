@@ -193,7 +193,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_that_started_over_is_noticed() {
-        let p = Paths::new();
+        // A folder that isn't there would be a drive that's gone, and on a Mac without Firdock it isn't.
+        let folder = std::env::temp_dir().join(format!("firdock-pulse-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut p = Paths::new();
+        p.home = folder.display().to_string();
+        p.data = format!("{}/data.img", p.home);
         let (pulse, problems, boots) = (Pulse::new().unwrap(), Problems::default(), Mutex::new(vec!["b", "a", "a"]));
         let tell = |line: String| {
             assert!(line.starts_with("time "));
@@ -208,5 +213,6 @@ mod tests {
         // Without being asked, it would take half a minute.
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(follow, ask) }).await.unwrap();
         assert!(boots.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

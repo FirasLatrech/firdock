@@ -1,0 +1,37 @@
+name: Site
+
+# https://firaslatrech.github.io/firdock/. The video is a file of the first release, too big for git.
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/site.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: site
+  cancel-in-progress: true
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          cp ui/assets/fonts/CalSans-Regular.ttf docs/images/icon.png docs/images/social.png site/
+          gh release download v0.1.0 --pattern firdock-launch-hd.mp4 --output site/launch.mp4
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

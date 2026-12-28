@@ -1,0 +1,117 @@
+WEBVTT
+
+1
+00:00:06.750 --> 00:00:08.284
+Hi. This is Firdock.
+
+2
+00:00:11.600 --> 00:00:14.589
+It's Docker for your Mac, and it's written in Rust.
+
+3
+00:00:16.250 --> 00:00:17.560
+First, some numbers.
+
+4
+00:00:17.900 --> 00:00:22.948
+Starting a container used to take us 558 milliseconds.
+
+5
+00:00:22.950 --> 00:00:24.641
+Now it takes 34.
+
+6
+00:00:25.950 --> 00:00:27.767
+That's 16 times faster.
+
+7
+00:00:30.400 --> 00:00:34.990
+Compose brings up three services in 212 milliseconds.
+
+8
+00:00:38.400 --> 00:00:41.834
+A four-step build takes about three quarters of a second.
+
+9
+00:00:45.900 --> 00:00:49.634
+And reading your Mac's files again is 40 times faster.
+
+10
+00:00:52.700 --> 00:00:55.605
+When nothing is running, Firdock goes to sleep.
+
+11
+00:00:57.000 --> 00:00:59.412
+The VM uses zero megabytes.
+
+12
+00:01:00.750 --> 00:01:03.547
+Your next command wakes it up, in about a second.
+
+13
+00:01:05.200 --> 00:01:09.348
+We also cut the power. 400 times, in simulation.
+
+14
+00:01:10.000 --> 00:01:12.578
+Nothing Docker had confirmed was lost.
+
+15
+00:01:13.650 --> 00:01:15.424
+And you get a real Mac app.
+
+16
+00:01:15.900 --> 00:01:17.966
+Every container, with its logs.
+
+17
+00:01:19.200 --> 00:01:21.162
+Every core, and every megabyte.
+
+18
+00:01:24.200 --> 00:01:26.041
+Every step, of every build.
+
+19
+00:01:28.520 --> 00:01:29.658
+Kubernetes.
+
+20
+00:01:29.550 --> 00:01:30.483
+Compose.
+
+21
+00:01:30.550 --> 00:01:31.865
+Linux machines.
+
+22
+00:01:32.050 --> 00:01:32.995
+Rosetta.
+
+23
+00:01:33.030 --> 00:01:34.574
+HTTPS.
+
+24
+00:01:34.550 --> 00:01:35.631
+SSH.
+
+25
+00:01:35.600 --> 00:01:36.745
+It's all in there.
+
+26
+00:01:37.400 --> 00:01:40.768
+We build our own kernel, and our own Docker engine.
+
+27
+00:01:41.750 --> 00:01:44.082
+And Firdock itself is written in Rust.
+
+28
+00:01:51.000 --> 00:01:51.910
+Firdock.
+
+29
+00:01:52.300 --> 00:01:53.887
+Fast Docker for the Mac.

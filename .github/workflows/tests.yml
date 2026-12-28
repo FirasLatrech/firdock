@@ -1,0 +1,44 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "site/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "site/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: The Mac's side
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --release --locked -p firdock
+
+  app:
+    name: The app
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --locked
+        working-directory: ui
+
+  vm:
+    name: What runs in the VM
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      # Alpine, like the VM itself. Some tests mount things and make network devices.
+      - run: >
+          docker run --rm --privileged -v "$PWD":/src -w /src rust:alpine
+          sh -c "apk add -q --no-cache build-base && cargo test --locked -p firdock-agent"
