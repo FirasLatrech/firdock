@@ -2,9 +2,19 @@
 
 Fast Docker on macOS, written in Rust. Runs on Apple Silicon and can run beside OrbStack or Docker Desktop.
 
-Rust owns the VM, the guest agent, port forwarding, file events, DNS and HTTPS. Containers run on the stock Docker Engine inside a small Alpine VM with [our own Linux kernel](image/kernel/README.md).
+Rust owns the VM, the guest agent, port forwarding, file events, DNS and HTTPS. Containers run on [our own build of Docker's engine](image/moby/README.md) inside a small Alpine VM with [our own Linux kernel](image/kernel/README.md).
 
 See [docs/orbstack-feature-map.md](docs/orbstack-feature-map.md) for the full roadmap.
+
+## Install
+
+You need a Mac with Apple Silicon and macOS 14 or later. It's tested on macOS 26.
+
+1. Download `Firdock-<version>.dmg` from [Releases](https://github.com/FirasLatrech/firdock/releases/latest), open it, and drag Firdock to Applications.
+2. Open Firdock. It isn't signed by Apple yet, so the first time macOS says that it can't check it. Click Done.
+3. Open System Settings > Privacy & Security, scroll down, click "Open Anyway" next to Firdock, and confirm with your password.
+
+That's only once. Firdock updates itself from then on, and installs only what's signed with its own key.
 
 ## Two apps: daily and dev
 
