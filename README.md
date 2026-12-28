@@ -10,7 +10,6 @@
 
 <p align="center">
   <a href="https://github.com/FirasLatrech/firdock/releases/latest"><b>Download</b></a> &nbsp;·&nbsp;
-  <a href="https://firaslatrech.github.io/firdock/">Video in HD</a> &nbsp;·&nbsp;
   <a href="docs/guide.md">Guide</a> &nbsp;·&nbsp;
   <a href="docs/performance.md">Speed</a> &nbsp;·&nbsp;
   <a href="docs/compatibility.md">What runs on it</a> &nbsp;·&nbsp;
@@ -19,7 +18,7 @@
 
 https://github.com/user-attachments/assets/9ac9b5b9-c599-4a3c-9e44-00a462210876
 
-<p align="center"><sub>The launch video, with sound. <a href="https://firaslatrech.github.io/firdock/">Watch it in full HD</a></sub></p>
+<p align="center"><sub>The launch video, with sound. <a href="https://github.com/FirasLatrech/firdock/releases/download/v0.1.0/firdock-launch-hd.mp4">Download it in full HD</a></sub></p>
 
 Firdock runs containers, Compose projects, Linux machines and Kubernetes in a small virtual machine, with a native Mac app around it. You keep using the `docker` command you know. When nothing runs, the virtual machine is off.
 

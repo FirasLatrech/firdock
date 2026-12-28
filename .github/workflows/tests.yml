@@ -3,9 +3,9 @@ name: Tests
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**", "site/**"]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "site/**"]
+    paths-ignore: ["**.md", "docs/**"]
 
 permissions:
   contents: read
