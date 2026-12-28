@@ -1,5 +1,8 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Firdock <firdock@localhost>
-Subject: [PATCH 17] c8d: Write a new image's files to the disk before saying it's there
+Date: Mon, 28 Dec 2026 07:15:12 +0000
+Subject: [PATCH] c8d: Write a new image's files to the disk before saying it's
+ there
 
 Docker's records of an image are flushed, its files aren't. After a power cut
 within some seconds of "docker pull", "docker load" or "docker build", the
@@ -7,12 +10,23 @@ image was listed and its programs were empty files, and pulling it again found
 nothing to do. containerd can write each layer to the disk before it notes the
 layer, so that a cut in the middle leaves nothing half done. BuildKit can't, so
 all of the disk is written when a build has ended.
+---
+ daemon/build.go                     |  1 +
+ daemon/containerd/image_exporter.go |  2 +-
+ daemon/containerd/image_import.go   |  2 +-
+ daemon/containerd/image_pull.go     |  2 +-
+ daemon/containerd/image_snapshot.go |  2 +-
+ daemon/containerd/on_disk.go        | 10 ++++++++++
+ daemon/on_disk_linux.go             | 16 ++++++++++++++++
+ 7 files changed, 31 insertions(+), 4 deletions(-)
+ create mode 100644 daemon/containerd/on_disk.go
+ create mode 100644 daemon/on_disk_linux.go
 
 diff --git a/daemon/build.go b/daemon/build.go
-index c1d15d7..4d909d2 100644
+index c1d15d7281..4d909d22c5 100644
 --- a/daemon/build.go
 +++ b/daemon/build.go
-@@ -13,6 +13,7 @@ import (
+@@ -13,6 +13,7 @@
  // When no tag is given, buildkit doesn't call the image service so it has no
  // way of knowing the image was created.
  func (daemon *Daemon) ImageExportedByBuildkit(ctx context.Context, id string, desc ocispec.Descriptor) {
@@ -21,20 +35,20 @@ index c1d15d7..4d909d2 100644
  }
  
 diff --git a/daemon/containerd/image_exporter.go b/daemon/containerd/image_exporter.go
-index 4733599..e1a6944 100644
+index 83e3d9490d..b11da726b3 100644
 --- a/daemon/containerd/image_exporter.go
 +++ b/daemon/containerd/image_exporter.go
-@@ -382,7 +382,7 @@ func (i *ImageService) LoadImage(ctx context.Context, inTar io.ReadCloser, platf
- 			}
+@@ -446,7 +446,7 @@ func (i *ImageService) unpackLoadedImage(ctx context.Context, img c8dimages.Imag
+ 		}
  
- 			if !unpacked {
--				err = platformImg.Unpack(ctx, i.snapshotter)
-+				err = platformImg.Unpack(ctx, i.snapshotter, onDisk)
- 				if err != nil {
- 					return errdefs.System(err)
- 				}
+ 		if !unpacked {
+-			err = platformImg.Unpack(ctx, i.snapshotter)
++			err = platformImg.Unpack(ctx, i.snapshotter, onDisk)
+ 			if err != nil {
+ 				return errdefs.System(err)
+ 			}
 diff --git a/daemon/containerd/image_import.go b/daemon/containerd/image_import.go
-index b539211..dd96e71 100644
+index b5392116f8..dd96e713b0 100644
 --- a/daemon/containerd/image_import.go
 +++ b/daemon/containerd/image_import.go
 @@ -300,7 +300,7 @@ func (i *ImageService) unpackImage(ctx context.Context, snapshotter string, img
@@ -47,10 +61,10 @@ index b539211..dd96e71 100644
  			return errdefs.System(fmt.Errorf("failed to unpack image: %w", err))
  		}
 diff --git a/daemon/containerd/image_pull.go b/daemon/containerd/image_pull.go
-index 01e202d..a9b7ceb 100644
+index aee19bd250..e8dce7b03b 100644
 --- a/daemon/containerd/image_pull.go
 +++ b/daemon/containerd/image_pull.go
-@@ -223,7 +223,7 @@ func (i *ImageService) pullTag(ctx context.Context, ref reference.Named, platfor
+@@ -221,7 +221,7 @@ func (i *ImageService) pullTag(ctx context.Context, ref reference.Named, platfor
  	})
  	opts = append(opts, containerd.WithImageHandler(ah))
  
@@ -60,7 +74,7 @@ index 01e202d..a9b7ceb 100644
  	opts = append(opts, containerd.WithPullSnapshotter(i.snapshotter))
  
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
-index fcac54c..33db169 100644
+index fcac54c639..33db169c29 100644
 --- a/daemon/containerd/image_snapshot.go
 +++ b/daemon/containerd/image_snapshot.go
 @@ -127,7 +127,7 @@ func (i *ImageService) getImageSnapshot(ctx context.Context, descriptor *ocispec
@@ -74,7 +88,7 @@ index fcac54c..33db169 100644
  	}
 diff --git a/daemon/containerd/on_disk.go b/daemon/containerd/on_disk.go
 new file mode 100644
-index 0000000..6c526e0
+index 0000000000..6c526e06cc
 --- /dev/null
 +++ b/daemon/containerd/on_disk.go
 @@ -0,0 +1,10 @@
@@ -90,7 +104,7 @@ index 0000000..6c526e0
 +var onDisk = containerd.WithUnpackApplyOpts(diff.WithSyncFs(true))
 diff --git a/daemon/on_disk_linux.go b/daemon/on_disk_linux.go
 new file mode 100644
-index 0000000..2ea9114
+index 0000000000..2ea9114b9c
 --- /dev/null
 +++ b/daemon/on_disk_linux.go
 @@ -0,0 +1,16 @@

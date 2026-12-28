@@ -12,9 +12,15 @@ happen at the same time.
 The runtime still makes it when that matters: with user namespaces, for
 checkpoints (experimental), for sysctls of the network, which have to be set
 before there are interfaces, and for runtimes that aren't like runc.
+---
+ daemon/container_operations.go |  2 +-
+ daemon/start.go                |  9 +++++
+ daemon/start_linux.go          | 70 +++++++++++++++++++++++++++++++++-
+ daemon/start_notlinux.go       |  8 ++++
+ 4 files changed, 87 insertions(+), 2 deletions(-)
 
 diff --git a/daemon/container_operations.go b/daemon/container_operations.go
-index 80079ed..589c003 100644
+index d1b378e410..1bd1006188 100644
 --- a/daemon/container_operations.go
 +++ b/daemon/container_operations.go
 @@ -43,7 +43,7 @@ func buildSandboxOptions(cfg *config.Config, ctr *container.Container) ([]libnet
@@ -27,10 +33,10 @@ index 80079ed..589c003 100644
  		// But optional for non-userns support
  		sboxOptions = append(sboxOptions, libnetwork.OptionUseExternalKey())
 diff --git a/daemon/start.go b/daemon/start.go
-index 4af333e..1c1087e 100644
+index 7c125dd22f..22bad834af 100644
 --- a/daemon/start.go
 +++ b/daemon/start.go
-@@ -174,6 +174,8 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+@@ -180,6 +180,8 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
  		return errdefs.System(err)
  	}
  
@@ -39,7 +45,7 @@ index 4af333e..1c1087e 100644
  	if resetRestartManager {
  		container.ResetRestartManager(true)
  		container.HasBeenManuallyStopped = false
-@@ -225,11 +227,15 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+@@ -231,11 +233,15 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
  		}
  	}()
  
@@ -55,7 +61,7 @@ index 4af333e..1c1087e 100644
  	if err != nil {
  		return setExitCodeFromError(container.State.SetExitCode, err)
  	}
-@@ -242,6 +248,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+@@ -248,6 +254,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
  		}
  	}()
  
@@ -66,10 +72,10 @@ index 4af333e..1c1087e 100644
  		return err
  	}
 diff --git a/daemon/start_linux.go b/daemon/start_linux.go
-index eb7cba6..41e69ae 100644
+index eb7cba6c57..41e69ae3a4 100644
 --- a/daemon/start_linux.go
 +++ b/daemon/start_linux.go
-@@ -3,6 +3,7 @@ package daemon
+@@ -3,6 +3,7 @@
  import (
  	"context"
  	"fmt"
@@ -165,10 +171,10 @@ index eb7cba6..41e69ae 100644
 +	return func() error { return <-done }
 +}
 diff --git a/daemon/start_notlinux.go b/daemon/start_notlinux.go
-index 7dc01de..af178ab 100644
+index 7dc01deaf2..af178abe18 100644
 --- a/daemon/start_notlinux.go
 +++ b/daemon/start_notlinux.go
-@@ -16,3 +16,11 @@ import (
+@@ -16,3 +16,11 @@
  func (daemon *Daemon) initializeCreatedTask(ctx context.Context, cfg *config.Config, tsk types.Task, container *container.Container, spec *specs.Spec) error {
  	return nil
  }

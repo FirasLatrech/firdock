@@ -66,7 +66,7 @@ ip addr add 198.19.250.1/24 dev firdock0
 # tell which one to use.
 ip addr add 198.19.249.1/32 dev firdock0
 ip link set firdock0 up
-# The container DNS isn't for other VMs on the Mac's virtual network. FIRDOCK-GATEWAY is for containers only
+# FIRDOCK-GATEWAY is for containers only
 # (crates/agent/src/gateway.rs).
 iptables-restore <<RULES
 *nat
@@ -78,7 +78,8 @@ COMMIT
 # For other VMs this one is no way to anywhere: from there only answers, and what's meant for a published port, go
 # on. All else is allowed here, because Docker can keep its own rules in nftables, and then a packet has to pass both.
 -A FORWARD -i eth0 -m conntrack ! --ctstate RELATED,ESTABLISHED,DNAT -j DROP
--A INPUT -i eth0 -d 198.19.249.1 -j DROP
+# Nor to the VM's inner addresses: the containers' DNS server, the cluster's API and the machines' bridge.
+-A INPUT -i eth0 -d 198.19.248.0/22 -m conntrack ! --ctstate RELATED,ESTABLISHED -j DROP
 COMMIT
 RULES
 

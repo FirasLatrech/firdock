@@ -10,9 +10,14 @@ about a hundred.
 After a boot there's nothing of Docker in the tables. Then one process makes
 all of it, after two that make sure. If there is something, because the daemon
 is started again, it's done step by step as before.
+---
+ .../bridge/internal/iptabler/iptabler.go      | 75 +++++++++++++++++--
+ .../bridge/internal/iptabler/iptabler_test.go | 25 +++++++
+ daemon/libnetwork/iptables/iptables.go        | 23 ++++++
+ 3 files changed, 118 insertions(+), 5 deletions(-)
 
 diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
-index ad8fbf4..83dcc6e 100644
+index b5ac9ce5a9..32569bd95b 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler.go
 @@ -3,8 +3,10 @@
@@ -26,7 +31,7 @@ index ad8fbf4..83dcc6e 100644
  
  	"github.com/containerd/log"
  	"github.com/moby/moby/v2/daemon/libnetwork/drivers/bridge/internal/firewaller"
-@@ -43,10 +45,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
+@@ -41,10 +43,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
  	ipt := &Iptabler{config: config}
  
  	if ipt.config.IPv4 {
@@ -42,7 +47,7 @@ index ad8fbf4..83dcc6e 100644
  		}
  
  		// Make sure on firewall reload, first thing being re-played is chains creation
-@@ -67,9 +71,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
+@@ -65,9 +69,12 @@ func NewIptabler(ctx context.Context, config firewaller.Config) (*Iptabler, erro
  			log.G(ctx).WithError(err).Debug("Loading ip6_tables")
  		}
  
@@ -57,7 +62,7 @@ index ad8fbf4..83dcc6e 100644
  		if err != nil {
  			// If the chains couldn't be set up, it's probably because the kernel has no IPv6
  			// support, or it doesn't have module ip6_tables loaded. It won't be possible to
-@@ -118,6 +125,64 @@ func (ipt *Iptabler) FilterForwardDrop(ctx context.Context, ipv firewaller.IPVer
+@@ -116,6 +123,64 @@ func (ipt *Iptabler) FilterForwardDrop(ctx context.Context, ipv firewaller.IPVer
  	return nil
  }
  
@@ -86,12 +91,12 @@ index ad8fbf4..83dcc6e 100644
 +		},
 +		{
 +			table:  iptables.Filter,
-+			chains: []string{dockerChain, DockerForwardChain, dockerBridgeChain, dockerCTChain, dockerInternalChain},
++			chains: []string{dockerChain, dockerForwardChain, dockerBridgeChain, dockerCTChain, dockerInternalChain},
 +			rules: []string{
-+				"-I FORWARD -j " + DockerForwardChain,
-+				"-A " + DockerForwardChain + " -j " + dockerCTChain,
-+				"-A " + DockerForwardChain + " -j " + dockerInternalChain,
-+				"-A " + DockerForwardChain + " -j " + dockerBridgeChain,
++				"-I FORWARD -j " + dockerForwardChain,
++				"-A " + dockerForwardChain + " -j " + dockerCTChain,
++				"-A " + dockerForwardChain + " -j " + dockerInternalChain,
++				"-A " + dockerForwardChain + " -j " + dockerBridgeChain,
 +			},
 +		},
 +	} {
@@ -123,10 +128,10 @@ index ad8fbf4..83dcc6e 100644
  	iptable := iptables.GetIptable(version)
  
 diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
-index 0124938..2bb6b86 100644
+index 61efe9f533..468adc22bb 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/iptabler_test.go
-@@ -7,6 +7,7 @@ import (
+@@ -6,6 +6,7 @@
  	"fmt"
  	"net"
  	"net/netip"
@@ -134,15 +139,7 @@ index 0124938..2bb6b86 100644
  	"slices"
  	"strings"
  	"testing"
-@@ -16,6 +17,7 @@ import (
- 	"github.com/moby/moby/v2/daemon/libnetwork/types"
- 	"github.com/moby/moby/v2/internal/testutil/netnsutils"
- 	"gotest.tools/v3/assert"
-+	is "gotest.tools/v3/assert/cmp"
- 	"gotest.tools/v3/golden"
- 	"gotest.tools/v3/icmd"
- 	"gotest.tools/v3/skip"
-@@ -148,6 +150,30 @@ func TestIptabler(t *testing.T) {
+@@ -231,6 +232,30 @@ func TestIptabler(t *testing.T) {
  	}
  }
  
@@ -153,7 +150,7 @@ index 0124938..2bb6b86 100644
 +
 +	for _, version := range []iptables.IPVersion{iptables.IPv4, iptables.IPv6} {
 +		config := firewaller.Config{IPv4: true, IPv6: true}
-+		assert.Check(t, setupFirstIPChains(context.Background(), version, config))
++		assert.Check(t, setupFirstIPChains(t.Context(), version, config))
 +		cmd := "iptables-save"
 +		if version == iptables.IPv6 {
 +			cmd = "ip6tables-save"
@@ -163,9 +160,9 @@ index 0124938..2bb6b86 100644
 +			return regexp.MustCompile("(?m)^#.*$").ReplaceAllString(out, "")
 +		}
 +		first := rules()
-+		assert.Check(t, !setupFirstIPChains(context.Background(), version, config), "there's something of Docker in the tables")
-+		removeIPChains(context.Background(), version)
-+		assert.NilError(t, setupIPChains(context.Background(), version, config))
++		assert.Check(t, !setupFirstIPChains(t.Context(), version, config), "there's something of Docker in the tables")
++		removeIPChains(t.Context(), version)
++		assert.NilError(t, setupIPChains(t.Context(), version, config))
 +		assert.Check(t, is.Equal(rules(), first))
 +	}
 +}
@@ -174,10 +171,10 @@ index 0124938..2bb6b86 100644
  	defer netnsutils.SetupTestOSContext(t, netnsutils.WithSetNsHandles(false))()
  
 diff --git a/daemon/libnetwork/iptables/iptables.go b/daemon/libnetwork/iptables/iptables.go
-index f6a53d2..4cfa306 100644
+index 91ef2c58e2..1dcc830f4e 100644
 --- a/daemon/libnetwork/iptables/iptables.go
 +++ b/daemon/libnetwork/iptables/iptables.go
-@@ -403,6 +403,28 @@ func (iptable IPTable) RawCombinedOutputNative(args ...string) error {
+@@ -379,6 +379,29 @@ func (iptable IPTable) RawCombinedOutputNative(args ...string) error {
  	return nil
  }
  
@@ -185,15 +182,16 @@ index f6a53d2..4cfa306 100644
 +// with a single process: all of those to a table, or none. It leaves everything
 +// else that's in the tables alone.
 +func (iptable IPTable) Restore(rules string) error {
-+	if err := initCheck(); err != nil {
-+		return err
++	if UsingFirewalld() {
++		return errors.New("firewalld has to make the changes")
 +	}
-+	path := iptablesPath
++	find := iptablesPath
 +	if iptable.ipVersion == IPv6 {
-+		path = ip6tablesPath
++		find = ip6tablesPath
 +	}
-+	if path == "" || firewalldRunning {
-+		return errors.New("iptables-restore can't be used")
++	path, err := find()
++	if err != nil {
++		return err
 +	}
 +	cmd := exec.CommandContext(context.TODO(), path+"-restore", "--wait", "--noflush")
 +	cmd.Stdin = strings.NewReader(rules)

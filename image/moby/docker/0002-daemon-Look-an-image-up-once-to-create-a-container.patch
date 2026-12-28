@@ -5,12 +5,15 @@ Subject: [PATCH] daemon: Look an image up once to create a container
 
 It was looked up to compare its platform with the host's, and then again for
 the container, with the same arguments.
+---
+ daemon/create.go | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
 
 diff --git a/daemon/create.go b/daemon/create.go
-index 65c0928..998563d 100644
+index 69ee518480..5463cf31e3 100644
 --- a/daemon/create.go
 +++ b/daemon/create.go
-@@ -37,6 +37,8 @@ type createOpts struct {
+@@ -38,6 +38,8 @@ type createOpts struct {
  	params                  backend.ContainerCreateConfig
  	managed                 bool
  	ignoreImagesArgsEscaped bool
@@ -19,15 +22,15 @@ index 65c0928..998563d 100644
  }
  
  // CreateManagedContainer creates a container that is managed by a Service
-@@ -97,6 +99,7 @@ func (daemon *Daemon) containerCreate(ctx context.Context, daemonCfg *configStor
+@@ -98,6 +100,7 @@ func (daemon *Daemon) containerCreate(ctx context.Context, daemonCfg *configStor
  		if err != nil {
  			return containertypes.CreateResponse{}, err
  		}
 +		opts.img = img
  		if img != nil {
- 			p := maximumSpec()
+ 			p := platform.MaximumSpec()
  			imgPlat := ocispec.Platform{
-@@ -174,9 +177,12 @@ func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts
+@@ -179,9 +182,12 @@ func (daemon *Daemon) create(ctx context.Context, daemonCfg *config.Config, opts
  	)
  
  	if opts.params.Config.Image != "" {

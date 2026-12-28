@@ -14,9 +14,17 @@ combination of present and missing ones.
 
 Nothing is remembered from one lookup to the next. An index that doesn't tell
 enough, because it's nested or doesn't name the platforms, is still walked.
+---
+ daemon/containerd/image.go           |  22 ++-
+ daemon/containerd/image_best.go      |  69 ++++++++++
+ daemon/containerd/image_best_test.go | 198 +++++++++++++++++++++++++++
+ daemon/containerd/image_manifest.go  |  28 ++--
+ 4 files changed, 295 insertions(+), 22 deletions(-)
+ create mode 100644 daemon/containerd/image_best.go
+ create mode 100644 daemon/containerd/image_best_test.go
 
 diff --git a/daemon/containerd/image.go b/daemon/containerd/image.go
-index 15461b9..31b6978 100644
+index 15461b95d7..31b69787f5 100644
 --- a/daemon/containerd/image.go
 +++ b/daemon/containerd/image.go
 @@ -83,6 +83,14 @@ func (i *ImageService) getBestPresentImageManifest(ctx context.Context, img c8di
@@ -62,7 +70,7 @@ index 15461b9..31b6978 100644
  // the image, which could be a manifest list, manifest, or config.
 diff --git a/daemon/containerd/image_best.go b/daemon/containerd/image_best.go
 new file mode 100644
-index 0000000..13c431a
+index 0000000000..13c431a88b
 --- /dev/null
 +++ b/daemon/containerd/image_best.go
 @@ -0,0 +1,69 @@
@@ -137,10 +145,10 @@ index 0000000..13c431a
 +}
 diff --git a/daemon/containerd/image_best_test.go b/daemon/containerd/image_best_test.go
 new file mode 100644
-index 0000000..f0d640b
+index 0000000000..aaf702bfac
 --- /dev/null
 +++ b/daemon/containerd/image_best_test.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,198 @@
 +package containerd
 +
 +import (
@@ -232,7 +240,8 @@ index 0000000..f0d640b
 +
 +	cs := &countingStore{Store: &blobsDirContentStore{blobs: blobs}}
 +	service := fakeImageService(t, ctx, cs)
-+	service.defaultPlatformOverride = platforms.Only(platforms.MustParse("linux/arm64"))
++	host := platforms.MustParse("linux/arm64")
++	service.defaultPlatformOverride = &host
 +
 +	matchers := map[string]platforms.MatchComparer{"any": service.matchRequestedOrDefault(platforms.OnlyStrict, nil)}
 +	for _, s := range []string{"linux/arm64", "linux/amd64", "linux/arm/v7", "linux/riscv64", "windows/amd64"} {
@@ -330,7 +339,7 @@ index 0000000..f0d640b
 +
 +	cs := &countingStore{Store: &blobsDirContentStore{blobs: filepath.Join(dir, "blobs/sha256")}}
 +	service := fakeImageService(t, ctx, cs)
-+	service.defaultPlatformOverride = platforms.Only(stored[0])
++	service.defaultPlatformOverride = &stored[0]
 +
 +	img := imagesFromIndex(idx)[0]
 +	best, err := service.getBestPresentImageManifest(ctx, img, service.matchRequestedOrDefault(platforms.OnlyStrict, nil))
@@ -339,10 +348,10 @@ index 0000000..f0d640b
 +	assert.Check(t, is.Equal(cs.calls, 2), "the index and one manifest")
 +}
 diff --git a/daemon/containerd/image_manifest.go b/daemon/containerd/image_manifest.go
-index 5093578..3c14eba 100644
+index 5093578e94..3c14eba459 100644
 --- a/daemon/containerd/image_manifest.go
 +++ b/daemon/containerd/image_manifest.go
-@@ -2,10 +2,8 @@ package containerd
+@@ -2,10 +2,8 @@
  
  import (
  	"context"

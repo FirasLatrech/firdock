@@ -11,12 +11,18 @@ waits for it. That was possible before, and likely with a containerd that starts
 in a tenth of a second.
 
 So look at the processes that should be running once there's a new stream.
+---
+ .../internal/libcontainerd/remote/client.go   | 19 ++++++
+ daemon/monitor.go                             | 51 +++++++++++++++
+ daemon/monitor_test.go                        | 65 +++++++++++++++++++
+ 3 files changed, 135 insertions(+)
+ create mode 100644 daemon/monitor_test.go
 
 diff --git a/daemon/internal/libcontainerd/remote/client.go b/daemon/internal/libcontainerd/remote/client.go
-index af129df..3ac986f 100644
+index 13b4b44fe3..e95a6af35a 100644
 --- a/daemon/internal/libcontainerd/remote/client.go
 +++ b/daemon/internal/libcontainerd/remote/client.go
-@@ -594,6 +594,24 @@ func (c *client) waitServe(ctx context.Context) bool {
+@@ -592,6 +592,24 @@ func (c *client) waitServe(ctx context.Context) bool {
  	}
  }
  
@@ -41,19 +47,19 @@ index af129df..3ac986f 100644
  func (c *client) processEventStream(ctx context.Context, ns string) {
  	// Create a new context specifically for this subscription.
  	// The context must be cancelled to cancel the subscription.
-@@ -618,6 +636,7 @@ func (c *client) processEventStream(ctx context.Context, ns string) {
- 					c.logger.Info("Waiting for containerd to be ready to restart event processing")
- 					if c.waitServe(ctx) {
- 						go c.processEventStream(ctx, ns)
-+						c.reportMissed(ctx)
- 						return
- 					}
+@@ -622,6 +640,7 @@ func (c *client) processEventStream(ctx context.Context, ns string) {
+ 				c.logger.Info("Waiting for containerd to be ready to restart event processing")
+ 				if c.waitServe(ctx) {
+ 					go c.processEventStream(ctx, ns)
++					c.reportMissed(ctx)
  				}
+ 			}
+ 			return
 diff --git a/daemon/monitor.go b/daemon/monitor.go
-index 54f5db8..8720cf5 100644
+index 8a20ad855b..4c62462b3d 100644
 --- a/daemon/monitor.go
 +++ b/daemon/monitor.go
-@@ -348,6 +348,57 @@ func (daemon *Daemon) ProcessEvent(id string, e libcontainerdtypes.EventType, ei
+@@ -358,6 +358,57 @@ func (daemon *Daemon) ProcessEvent(id string, e libcontainerdtypes.EventType, ei
  	}
  }
  
@@ -113,7 +119,7 @@ index 54f5db8..8720cf5 100644
  	ar := c.HostConfig.AutoRemove
 diff --git a/daemon/monitor_test.go b/daemon/monitor_test.go
 new file mode 100644
-index 0000000..df61cc3
+index 0000000000..df61cc3969
 --- /dev/null
 +++ b/daemon/monitor_test.go
 @@ -0,0 +1,65 @@

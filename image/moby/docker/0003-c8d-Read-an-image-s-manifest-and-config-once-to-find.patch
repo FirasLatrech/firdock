@@ -5,9 +5,12 @@ Subject: [PATCH] c8d: Read an image's manifest and config once to find its
  snapshot
 
 `IsUnpacked` and `RootFS` each read the manifest again, and the config too.
+---
+ daemon/containerd/image_snapshot.go | 16 +++++++---------
+ 1 file changed, 7 insertions(+), 9 deletions(-)
 
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
-index c59fa60..bb9a0e9 100644
+index c59fa6098b..bb9a0e926b 100644
 --- a/daemon/containerd/image_snapshot.go
 +++ b/daemon/containerd/image_snapshot.go
 @@ -115,24 +115,22 @@ func (i *ImageService) getImageSnapshot(ctx context.Context, descriptor *ocispec

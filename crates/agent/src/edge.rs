@@ -371,7 +371,8 @@ async fn bind_retry(port: u16) -> TcpListener {
 }
 
 // Other VMs share the Mac's virtual network. Only the Mac itself (the gateway) and this VM's own
-// containers may use domains, or a peer could reach unpublished services.
+// containers may use domains, or a peer could reach unpublished services. Whoever comes from further away has been
+// turned back by the firewall already (ports.rs), which knows on which side they knocked.
 fn allowed(peer: IpAddr) -> bool {
     let IpAddr::V4(p) = peer.to_canonical() else { return true };
     let Some(ip) = crate::address::current() else { return false };

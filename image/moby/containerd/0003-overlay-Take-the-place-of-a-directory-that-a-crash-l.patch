@@ -7,11 +7,16 @@ A new snapshot's directory gets its place before the database is saved. If the
 power goes in between, the directory stays, and the database gives its number to
 the next snapshot. Creating that one failed once with "failed to rename: file
 exists", so the first "docker run" after such a power cut did.
+---
+ plugins/snapshots/overlay/overlay.go      | 11 ++++++++++-
+ plugins/snapshots/overlay/overlay_test.go | 21 +++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 1 deletion(-)
 
 diff --git a/plugins/snapshots/overlay/overlay.go b/plugins/snapshots/overlay/overlay.go
+index c56ffe5ba..66546922a 100644
 --- a/plugins/snapshots/overlay/overlay.go
 +++ b/plugins/snapshots/overlay/overlay.go
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,7 @@ package overlay
  
  import (
  	"context"
@@ -19,7 +24,7 @@ diff --git a/plugins/snapshots/overlay/overlay.go b/plugins/snapshots/overlay/ov
  	"fmt"
  	"os"
  	"path/filepath"
-@@ -518,7 +519,15 @@
+@@ -521,7 +522,15 @@ func (o *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
  		}
  
  		path = filepath.Join(snapshotDir, s.ID)
@@ -37,9 +42,10 @@ diff --git a/plugins/snapshots/overlay/overlay.go b/plugins/snapshots/overlay/ov
  		}
  		td = ""
 diff --git a/plugins/snapshots/overlay/overlay_test.go b/plugins/snapshots/overlay/overlay_test.go
+index 440dff90e..d186cb0d7 100644
 --- a/plugins/snapshots/overlay/overlay_test.go
 +++ b/plugins/snapshots/overlay/overlay_test.go
-@@ -48,6 +48,27 @@
+@@ -71,6 +71,27 @@ func TestOverlayConfiguredIndexNotOverridden(t *testing.T) {
  	}
  }
  

@@ -70,7 +70,11 @@ fn doors(vm: Ipv4Addr, first: bool) -> String {
 
 // What stays ours when a container publishes the same port: domains on the VM's address (edge.rs) and the
 // containers' DNS server. Docker can have its rules in iptables or in nftables, and this comes before both.
+//
+// Domains lead to what nobody has published, so from outside only the Mac may use them. Other VMs share its virtual
+// network, and because macOS passes packets on, so can everyone else on the networks the Mac is in.
 fn ours(vm: Ipv4Addr) -> String {
+    let mac = crate::address::mac(vm);
     let (http, https, dns) = (crate::edge::HTTP_PORT, crate::edge::HTTPS_PORT, crate::DNS_ADDR);
     let server = dns.split(':').next().unwrap_or_default();
     let ask = format!("ip daddr {server} udp dport 53 dnat to {dns}; ip daddr {server} tcp dport 53 dnat to {dns}");
@@ -78,7 +82,8 @@ fn ours(vm: Ipv4Addr) -> String {
         "table ip firdock-ours\ndelete table ip firdock-ours\ntable ip firdock-ours {{\n\
          chain arrives {{ type nat hook prerouting priority dstnat - 1; {ask}\n\
          ip daddr {vm} tcp dport 80 dnat to {vm}:{http}; ip daddr {vm} tcp dport 443 dnat to {vm}:{https}; }}\n\
-         chain starts {{ type nat hook output priority dstnat - 1; {ask}; }}\n}}\n"
+         chain starts {{ type nat hook output priority dstnat - 1; {ask}; }}\n\
+         chain enters {{ type filter hook input priority filter; iifname \"eth0\" ip saddr != {mac} tcp dport {{ {http}, {https} }} drop; }}\n}}\n"
     )
 }
 
@@ -132,6 +137,12 @@ pub async fn publish(containers: &[Value]) -> Direct {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn from_outside_only_the_mac_may_use_domains() {
+        let rules = ours(Ipv4Addr::new(192, 168, 64, 7));
+        assert!(rules.contains("iifname \"eth0\" ip saddr != 192.168.64.1 tcp dport { 28080, 28443 } drop;"), "{rules}");
+    }
 
     #[test]
     fn ports_lead_to_their_container() {

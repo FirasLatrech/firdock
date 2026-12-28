@@ -7,12 +7,15 @@ containerd's client takes out a lease while it creates a container, to protect
 what is made along with it, and deletes it afterwards. That's two calls and two
 writes to its database. Docker makes only the record, which no lease applies to.
 A context that has a lease already keeps the client from taking out another.
+---
+ daemon/start.go | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/daemon/start.go b/daemon/start.go
-index c979e0b..4af333e 100644
+index 6b85f4ccff..7c125dd22f 100644
 --- a/daemon/start.go
 +++ b/daemon/start.go
-@@ -6,6 +6,7 @@ import (
+@@ -6,6 +6,7 @@
  
  	containerd "github.com/containerd/containerd/v2/client"
  	"github.com/containerd/containerd/v2/core/containers"
@@ -20,7 +23,7 @@ index c979e0b..4af333e 100644
  	"github.com/containerd/log"
  	"github.com/moby/moby/api/types/events"
  	"github.com/moby/moby/v2/daemon/container"
-@@ -194,7 +195,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
+@@ -200,7 +201,9 @@ func (daemon *Daemon) containerStart(ctx context.Context, daemonCfg *configStore
  		return err
  	}
  

@@ -8,22 +8,27 @@ For each RUN step, the runtime made a network namespace and then ran the whole
 dockerd binary once more, as a hook, only to tell the daemon where it is.
 libnetwork can make the namespace itself, and the runtime joins it. With user
 namespaces the runtime still has to make it.
+---
+ daemon/internal/builder-next/executor.go        | 17 +++++++++++------
+ daemon/internal/builder-next/executor_linux.go  |  9 ++++++++-
+ .../internal/builder-next/executor_windows.go   |  2 +-
+ 3 files changed, 20 insertions(+), 8 deletions(-)
 
 diff --git a/daemon/internal/builder-next/executor.go b/daemon/internal/builder-next/executor.go
-index dd263c8..41c9738 100644
+index 2213a640a5..315adf2f2e 100644
 --- a/daemon/internal/builder-next/executor.go
 +++ b/daemon/internal/builder-next/executor.go
-@@ -19,6 +19,9 @@ import (
- type bridgeProvider struct {
+@@ -22,6 +22,9 @@ type bridgeProvider struct {
  	*libnetwork.Controller
- 	Root string
+ 	Hooks *ocihook.Server
+ 	Root  string
 +	// externalNetNS makes the runtime make the network namespace, which has to
 +	// belong to the user namespace if there is one.
 +	externalNetNS bool
  }
  
  type lnInterface struct {
-@@ -58,24 +61,26 @@ func (iface *lnInterface) init(c *libnetwork.Controller, n *libnetwork.Network)
+@@ -68,24 +71,26 @@ func (iface *lnInterface) init(c *libnetwork.Controller, n *libnetwork.Network)
  		return
  	}
  
@@ -32,8 +37,8 @@ index dd263c8..41c9738 100644
 -		id,
 -		libnetwork.OptionUseExternalKey(),
 +	options := []libnetwork.SandboxOption{
- 		libnetwork.OptionHostsPath(filepath.Join(iface.provider.Root, id, "hosts")),
- 		libnetwork.OptionResolvConfPath(filepath.Join(iface.provider.Root, id, "resolv.conf")),
+ 		libnetwork.OptionWriteHostsFile(filepath.Join(iface.provider.Root, id, "hosts")),
+ 		libnetwork.OptionWriteResolvConf(filepath.Join(iface.provider.Root, id, "resolv.conf")),
 -	)
 +	}
 +	if iface.provider.externalNetNS {
@@ -57,27 +62,27 @@ index dd263c8..41c9738 100644
  }
  
 diff --git a/daemon/internal/builder-next/executor_linux.go b/daemon/internal/builder-next/executor_linux.go
-index 39fb27e..1752761 100644
+index 26587f446c..4c78ef7e0b 100644
 --- a/daemon/internal/builder-next/executor_linux.go
 +++ b/daemon/internal/builder-next/executor_linux.go
-@@ -6,6 +6,7 @@ import (
+@@ -8,6 +8,7 @@
  	"path/filepath"
- 	"strconv"
+ 	"strings"
  
 +	ctdoci "github.com/containerd/containerd/v2/pkg/oci"
  	"github.com/containerd/log"
  	"github.com/moby/buildkit/executor"
  	"github.com/moby/buildkit/executor/resources"
-@@ -21,7 +22,7 @@ const networkName = "bridge"
- func newExecutor(opts executorOpts) (executor.Executor, error) {
+@@ -24,7 +25,7 @@
+ func newExecutor(opts executorOpts) (executor.Executor, network.ProxyProvider, error) {
  	netRoot := filepath.Join(opts.root, "net")
  	networkProviders := map[pb.NetMode]network.Provider{
--		pb.NetMode_UNSET: &bridgeProvider{Controller: opts.networkController, Root: netRoot},
-+		pb.NetMode_UNSET: &bridgeProvider{Controller: opts.networkController, Root: netRoot, externalNetNS: !opts.identityMapping.Empty()},
+-		pb.NetMode_UNSET: &bridgeProvider{Controller: opts.networkController, Hooks: opts.ociHooks, Root: netRoot},
++		pb.NetMode_UNSET: &bridgeProvider{Controller: opts.networkController, Hooks: opts.ociHooks, Root: netRoot, externalNetNS: !opts.identityMapping.Empty()},
  		pb.NetMode_HOST:  network.NewHostProvider(),
  		pb.NetMode_NONE:  network.NewNoneProvider(),
  	}
-@@ -81,6 +82,12 @@ func (iface *lnInterface) Set(s *specs.Spec) error {
+@@ -165,6 +166,12 @@ func (iface *lnInterface) Set(s *specs.Spec) error {
  		log.G(context.TODO()).WithError(iface.err).Error("failed to set networking spec")
  		return iface.err
  	}
@@ -87,15 +92,15 @@ index 39fb27e..1752761 100644
 +			Path: iface.sbx.Key(),
 +		})(nil, nil, nil, s)
 +	}
- 	shortNetCtlrID := stringid.TruncateID(iface.provider.Controller.ID())
- 	// attach netns to bridge within the container namespace, using reexec in a prestart hook
- 	s.Hooks = &specs.Hooks{
+ 	if iface.unregisterHook != nil {
+ 		iface.unregisterHook()
+ 	}
 diff --git a/daemon/internal/builder-next/executor_windows.go b/daemon/internal/builder-next/executor_windows.go
-index 202dda0..a62e974 100644
+index f29159ade6..02e2d15b90 100644
 --- a/daemon/internal/builder-next/executor_windows.go
 +++ b/daemon/internal/builder-next/executor_windows.go
-@@ -19,7 +19,7 @@ const networkName = "nat"
- func newExecutor(opts executorOpts) (executor.Executor, error) {
+@@ -20,7 +20,7 @@
+ func newExecutor(opts executorOpts) (executor.Executor, network.ProxyProvider, error) {
  	netRoot := filepath.Join(opts.root, "net")
  	np := map[pb.NetMode]network.Provider{
 -		pb.NetMode_UNSET: &bridgeProvider{Controller: opts.networkController, Root: netRoot},

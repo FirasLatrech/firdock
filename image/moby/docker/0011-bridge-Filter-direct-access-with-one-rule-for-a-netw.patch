@@ -13,21 +13,29 @@ address in the network, which isn't a container's. Networks where direct access
 is allowed still have no rule.
 
 The recorded rules of iptabler's test change with it: `go test -update`.
+---
+ .../bridge/internal/iptabler/cleaner.go       | 13 ++----
+ .../bridge/internal/iptabler/endpoint.go      | 45 ++++++++-----------
+ .../bridge/internal/iptabler/network.go       |  7 +++
+ 3 files changed, 28 insertions(+), 37 deletions(-)
 
 diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
-index 1de527b..98960d6 100644
+index b6a7312534..e659d57155 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/cleaner.go
-@@ -74,24 +74,17 @@ func (ic iptablesCleaner) DelNetwork(ctx context.Context, nc firewaller.NetworkC
- 	if ic.config.IPv4 && nc.Config4.Prefix.IsValid() {
+@@ -75,27 +75,20 @@ func (ic iptablesCleaner) DelNetwork(ctx context.Context, nc firewaller.NetworkC
  		_ = deleteLegacyFilterRules(iptables.IPv4, nc.IfName)
- 		_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv4, nc.Config4, false)
-+		_ = n.filterDirectAccess(ctx, iptables.IPv4, nc.Config4, false)
+ 		if !nc.Internal {
+ 			_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv4, nc.Config4, false)
++			_ = n.filterDirectAccess(ctx, iptables.IPv4, nc.Config4, false)
+ 		}
  	}
  	if ic.config.IPv6 && nc.Config6.Prefix.IsValid() {
  		_ = deleteLegacyFilterRules(iptables.IPv6, nc.IfName)
- 		_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv6, nc.Config6, false)
-+		_ = n.filterDirectAccess(ctx, iptables.IPv6, nc.Config6, false)
+ 		if !nc.Internal {
+ 			_ = n.setupNonInternalNetworkRules(ctx, iptables.IPv6, nc.Config6, false)
++			_ = n.filterDirectAccess(ctx, iptables.IPv6, nc.Config6, false)
+ 		}
  	}
  }
  
@@ -47,10 +55,10 @@ index 1de527b..98960d6 100644
  
  func (ic iptablesCleaner) DelPorts(ctx context.Context, nc firewaller.NetworkConfig, pbs []types.PortBinding) {
 diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
-index 69a5bbc..938567a 100644
+index 69a5bbc4d2..938567afbb 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/endpoint.go
-@@ -10,30 +10,23 @@ import (
+@@ -10,30 +10,23 @@
  	"github.com/moby/moby/v2/daemon/libnetwork/iptables"
  )
  
@@ -133,10 +141,10 @@ index 69a5bbc..938567a 100644
 +	return appendOrDelChainRule(drop, "DIRECT ACCESS FILTERING - DROP", enable)
  }
 diff --git a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
-index 5eef4d6..a611994 100644
+index 9dd0a684c9..4e70b431e0 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/iptabler/network.go
-@@ -130,6 +130,13 @@ func (n *network) setupIPTables(ctx context.Context, ipVersion iptables.IPVersio
+@@ -134,6 +134,13 @@ func (n *network) setupIPTables(ctx context.Context, ipVersion iptables.IPVersio
  		n.registerCleanFunc(func() error {
  			return appendOrDelChainRule(jumpToDockerRule, "jump to docker", false)
  		})

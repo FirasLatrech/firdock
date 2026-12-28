@@ -6,9 +6,13 @@ Subject: [PATCH] gc: Schedule nothing while there's nothing to collect
 After every collection the next one was scheduled, and when there was nothing to
 do then, another one, for ever. That wakes an idle machine every few seconds.
 Now the next deletion schedules it.
+---
+ plugins/gc/scheduler.go      | 10 +++++++---
+ plugins/gc/scheduler_test.go | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 3 deletions(-)
 
 diff --git a/plugins/gc/scheduler.go b/plugins/gc/scheduler.go
-index 65fc5d9..48bcd0d 100644
+index 42bf406ff..1f895c7a7 100644
 --- a/plugins/gc/scheduler.go
 +++ b/plugins/gc/scheduler.go
 @@ -256,11 +256,12 @@ func (s *gcScheduler) run(ctx context.Context) {
@@ -38,10 +42,10 @@ index 65fc5d9..48bcd0d 100644
  
  			continue
 diff --git a/plugins/gc/scheduler_test.go b/plugins/gc/scheduler_test.go
-index 643d376..79bf7f4 100644
+index d58c6839b..8d826389c 100644
 --- a/plugins/gc/scheduler_test.go
 +++ b/plugins/gc/scheduler_test.go
-@@ -147,6 +147,36 @@ func TestTrigger(t *testing.T) {
+@@ -140,6 +140,36 @@ func TestTrigger(t *testing.T) {
  	}
  }
  

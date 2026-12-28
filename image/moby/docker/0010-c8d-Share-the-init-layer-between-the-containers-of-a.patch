@@ -10,12 +10,15 @@ time with the same content.
 The first container of an image makes it now, and the others use it. It's read
 only for all of them, like the image's own layers. A label ties it to the
 image's topmost layer, so containerd deletes it along with the image.
+---
+ daemon/containerd/image_snapshot.go | 35 +++++++++++++++++++++++++----
+ 1 file changed, 31 insertions(+), 4 deletions(-)
 
 diff --git a/daemon/containerd/image_snapshot.go b/daemon/containerd/image_snapshot.go
-index bb9a0e9..ca9ec46 100644
+index bb9a0e926b..ca9ec469a4 100644
 --- a/daemon/containerd/image_snapshot.go
 +++ b/daemon/containerd/image_snapshot.go
-@@ -16,6 +16,7 @@ import (
+@@ -16,6 +16,7 @@
  	"github.com/moby/moby/v2/daemon/internal/image"
  	"github.com/moby/moby/v2/daemon/internal/layer"
  	"github.com/moby/moby/v2/daemon/snapshotter"

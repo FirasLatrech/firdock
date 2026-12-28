@@ -7,17 +7,22 @@ Subject: [PATCH] bridge: Ask the kernel for tables of the other firewall
 At each start the daemon ran nft twice, to delete what it may have left in
 nftables before it was told to use iptables. The kernel says in one message
 that there's nothing.
+---
+ .../bridge/internal/nftabler/cleaner.go       | 20 ++++++++++++++++
+ .../bridge/internal/nftabler/cleaner_test.go  | 24 +++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+ create mode 100644 daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go
 
 diff --git a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
-index 94aa9ce..53e1d0c 100644
+index 227dfe975b..434326b3fc 100644
 --- a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
 +++ b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner.go
-@@ -5,11 +5,14 @@ package nftabler
+@@ -4,11 +4,14 @@
+ 
  import (
- 	"bytes"
  	"context"
 +	"errors"
- 	"os/exec"
+ 	"fmt"
  
  	"github.com/containerd/log"
  	"github.com/moby/moby/v2/daemon/libnetwork/drivers/bridge/internal/firewaller"
@@ -27,19 +32,19 @@ index 94aa9ce..53e1d0c 100644
  )
  
  // Cleanup deletes all rules created by Nftabler; it's intended to be used
-@@ -25,6 +28,9 @@ func Cleanup(ctx context.Context, config firewaller.Config) {
+@@ -24,6 +27,9 @@ func Cleanup(ctx context.Context, config firewaller.Config) {
  }
  
  func tryCleanup(ctx context.Context, family nftables.Family, label string) {
 +	if !mayExist(family, dockerTable) {
 +		return
 +	}
- 	cmd := exec.CommandContext(ctx, "nft", "delete", "table", string(family), dockerTable)
- 	out, err := cmd.CombinedOutput()
+ 	err := nftables.RunCmd(ctx, fmt.Appendf(nil, "delete table %s %s", family, dockerTable))
  	if err != nil {
-@@ -42,3 +48,17 @@ func tryCleanup(ctx context.Context, family nftables.Family, label string) {
- func (nft *Nftabler) SetFirewallCleaner(fc firewaller.FirewallCleaner) {
- 	nft.cleaner = fc
+ 		// May not exist ("Error: Could not process rule: No such file or directory")
+@@ -46,3 +52,17 @@ func (nft *Nftabler) FinishCleanup(ctx context.Context) {
+ 		nft.cleaner = nil
+ 	}
  }
 +
 +// mayExist returns false if the kernel says that there's no such table, which
@@ -57,7 +62,7 @@ index 94aa9ce..53e1d0c 100644
 +}
 diff --git a/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go
 new file mode 100644
-index 0000000..0891d32
+index 0000000000..0891d32178
 --- /dev/null
 +++ b/daemon/libnetwork/drivers/bridge/internal/nftabler/cleaner_test.go
 @@ -0,0 +1,24 @@

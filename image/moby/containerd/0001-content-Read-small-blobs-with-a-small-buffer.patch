@@ -5,9 +5,12 @@ Subject: [PATCH] content: Read small blobs with a small buffer
 
 Every read took a buffer of 1 MB, for manifests and configs of a few KB as well.
 They come from a pool, but Go empties that at each garbage collection.
+---
+ .../content/contentserver/contentserver.go    | 21 +++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
 
 diff --git a/plugins/services/content/contentserver/contentserver.go b/plugins/services/content/contentserver/contentserver.go
-index cfa00bf..9abab42 100644
+index d39755607..f741b44e6 100644
 --- a/plugins/services/content/contentserver/contentserver.go
 +++ b/plugins/services/content/contentserver/contentserver.go
 @@ -41,6 +41,9 @@ type service struct {

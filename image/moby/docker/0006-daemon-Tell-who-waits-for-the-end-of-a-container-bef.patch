@@ -14,12 +14,19 @@ asks for it only for containers that are deleted when they end and have nothing
 another one could want, and holds back every request that could notice that the
 container is still being removed. Without someone who waits like this, nothing
 changes.
+---
+ daemon/container/state.go                     | 33 +++++++++++-
+ daemon/containerd/image_best_test.go          | 51 +++++++++++++++++--
+ daemon/internal/stream/streams.go             | 17 +++++++
+ daemon/monitor.go                             | 11 ++++
+ .../router/container/container_routes.go      |  3 ++
+ 5 files changed, 109 insertions(+), 6 deletions(-)
 
 diff --git a/daemon/container/state.go b/daemon/container/state.go
-index 0bc84b6..11abb02 100644
+index f35ea16859..a67aca2101 100644
 --- a/daemon/container/state.go
 +++ b/daemon/container/state.go
-@@ -12,6 +12,12 @@ import (
+@@ -12,6 +12,12 @@
  	libcontainerdtypes "github.com/moby/moby/v2/daemon/internal/libcontainerd/types"
  )
  
@@ -33,14 +40,14 @@ index 0bc84b6..11abb02 100644
  // set the state. State is embedded in the [Container] struct.
  //
 @@ -48,6 +54,7 @@ type State struct {
- 
+ 	removed           bool // used internally for container.WaitConditionRemoved
  	stopWaiters       []chan<- StateStatus
  	removeOnlyWaiters []chan<- StateStatus
 +	endWaiters        []chan<- StateStatus
  
- 	// The libcontainerd reference fields are unexported to force consumers
- 	// to access them through the getter methods with multi-valued returns
-@@ -174,9 +181,12 @@ func (s *State) Wait(ctx context.Context, condition container.WaitCondition) <-c
+ 	// lastStatus is the last status change. It lives in memory only.
+ 	lastStatus StatusResult
+@@ -183,9 +190,12 @@ func (s *State) Wait(ctx context.Context, condition container.WaitCondition) <-c
  	// Removal wakes up both removeOnlyWaiters and stopWaiters
  	// Container could be removed while still in "created" state
  	// in which case it is never actually stopped
@@ -55,13 +62,14 @@ index 0bc84b6..11abb02 100644
  		s.stopWaiters = append(s.stopWaiters, waitC)
  	}
  
-@@ -288,6 +298,23 @@ func (s *State) SetStopped(exitStatus *ExitStatus) {
- 	s.ExitCode = exitStatus.ExitCode
+@@ -304,9 +314,26 @@ func (s *State) SetStopped(exitStatus *ExitStatus) {
+ 		}
  
- 	s.notifyAndClear(&s.stopWaiters)
-+	s.notifyAndClear(&s.endWaiters)
-+}
-+
+ 		s.notifyAndClear(&s.stopWaiters)
++		s.notifyAndClear(&s.endWaiters)
+ 	})
+ }
+ 
 +// EndAwaited returns whether someone waits for [WaitConditionEnded]. Take lock
 +// before if state may be shared.
 +func (s *State) EndAwaited() bool {
@@ -76,30 +84,32 @@ index 0bc84b6..11abb02 100644
 +		c <- StateStatus{exitCode: exitCode, err: err}
 +	}
 +	s.endWaiters = nil
- }
- 
++}
++
  // SetRestarting sets the container state to "restarting" without locking.
-@@ -307,6 +334,7 @@ func (s *State) SetRestarting(exitStatus *ExitStatus) {
- 	s.ExitCode = exitStatus.ExitCode
+ // It also sets the container PID to 0.
+ func (s *State) SetRestarting(exitStatus *ExitStatus) {
+@@ -331,6 +358,7 @@ func (s *State) SetRestarting(exitStatus *ExitStatus) {
+ 		}
  
- 	s.notifyAndClear(&s.stopWaiters)
-+	s.notifyAndClear(&s.endWaiters)
+ 		s.notifyAndClear(&s.stopWaiters)
++		s.notifyAndClear(&s.endWaiters)
+ 	})
  }
  
- // SetError sets the container's error state. This is useful when we want to
-@@ -404,6 +432,7 @@ func (s *State) SetRemovalError(err error) {
- 	s.Removed = true
+@@ -460,6 +488,7 @@ func (s *State) setRemovalError(err error) {
+ 	s.removed = true
  	s.notifyAndClear(&s.removeOnlyWaiters)
  	s.notifyAndClear(&s.stopWaiters)
 +	s.notifyAndClear(&s.endWaiters)
- 	s.Unlock()
  }
  
+ // Err returns an error if there is one.
 diff --git a/daemon/containerd/image_best_test.go b/daemon/containerd/image_best_test.go
-index f0d640b..5b92886 100644
+index aaf702bfac..66fbf11f9f 100644
 --- a/daemon/containerd/image_best_test.go
 +++ b/daemon/containerd/image_best_test.go
-@@ -146,19 +146,19 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
+@@ -147,19 +147,19 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
  	ctx := namespaces.WithNamespace(t.Context(), "testing")
  	for name, imageFunc := range map[string]specialimage.SpecialImageFunc{
  		"one manifest":                specialimage.MultiLayer,
@@ -123,7 +133,7 @@ index f0d640b..5b92886 100644
  			for _, img := range imagesFromIndex(idx) {
  				pm := service.matchRequestedOrDefault(platforms.OnlyStrict, nil)
  				want, wantErr := bestOfAll(ctx, service, img, pm)
-@@ -169,6 +169,10 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
+@@ -170,6 +170,10 @@ func TestBestPresentImageManifestOfOddImages(t *testing.T) {
  				}
  				assert.NilError(t, gotErr)
  				assert.Check(t, is.DeepEqual(got.Target(), want.Target()))
@@ -134,7 +144,7 @@ index f0d640b..5b92886 100644
  			}
  		})
  	}
-@@ -195,3 +199,42 @@ func TestBestPresentImageManifestAsksOnce(t *testing.T) {
+@@ -196,3 +200,42 @@ func TestBestPresentImageManifestAsksOnce(t *testing.T) {
  	assert.Check(t, is.DeepEqual(best.Target().Platform, &stored[0]))
  	assert.Check(t, is.Equal(cs.calls, 2), "the index and one manifest")
  }
@@ -178,10 +188,10 @@ index f0d640b..5b92886 100644
 +	})
 +}
 diff --git a/daemon/internal/stream/streams.go b/daemon/internal/stream/streams.go
-index 928774f..566c587 100644
+index 928774f759..566c5872b7 100644
 --- a/daemon/internal/stream/streams.go
 +++ b/daemon/internal/stream/streams.go
-@@ -7,6 +7,7 @@ import (
+@@ -7,6 +7,7 @@
  	"io"
  	"sync"
  	"sync/atomic"
@@ -213,10 +223,10 @@ index 928774f..566c587 100644
  // Wait supports timeouts via the context to unblock and forcefully
  // close the io streams
 diff --git a/daemon/monitor.go b/daemon/monitor.go
-index b2631c5..54f5db8 100644
+index 2d187e1a7d..8a20ad855b 100644
 --- a/daemon/monitor.go
 +++ b/daemon/monitor.go
-@@ -20,6 +20,11 @@ import (
+@@ -21,6 +21,11 @@
  	"github.com/pkg/errors"
  )
  
@@ -228,7 +238,7 @@ index b2631c5..54f5db8 100644
  func (daemon *Daemon) setStateCounter(c *container.Container) {
  	switch c.State.State() {
  	case containertypes.StatePaused:
-@@ -62,6 +67,12 @@ func (daemon *Daemon) handleContainerExit(c *container.Container, e *libcontaine
+@@ -63,6 +68,12 @@ func (daemon *Daemon) handleContainerExit(c *container.Container, e *libcontaine
  	// container is started again.
  	daemon.stopHealthchecks(c)
  
@@ -242,10 +252,10 @@ index b2631c5..54f5db8 100644
  	if ok {
  		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 diff --git a/daemon/server/router/container/container_routes.go b/daemon/server/router/container/container_routes.go
-index 3011ef9..b8809da 100644
+index c985fc3b47..37a73c521d 100644
 --- a/daemon/server/router/container/container_routes.go
 +++ b/daemon/server/router/container/container_routes.go
-@@ -19,6 +19,7 @@ import (
+@@ -19,6 +19,7 @@
  	"github.com/moby/moby/api/types/container"
  	"github.com/moby/moby/api/types/mount"
  	"github.com/moby/moby/api/types/network"
