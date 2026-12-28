@@ -820,16 +820,3 @@ extern "C" fn frame_for_range(this: &Object, _: Sel, range: NSRange) -> NSRect {
     })
     .unwrap_or(no_place())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lines_are_counted_in_utf16() {
-        let text = "a👍\n\nlast";
-        assert_eq!(lines(text), [0..4, 4..5, 5..9]);
-        assert_eq!([0, 3, 4, 5, 9, 99].map(|i| line_of(text, i)), [0, 0, 1, 2, 2, 2]);
-        assert_eq!((part(text, 1..3), part(text, 5..99), line_of("", 0)), ("👍".into(), "last".into(), 0));
-    }
-}

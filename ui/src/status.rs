@@ -311,7 +311,9 @@ impl Shown {
             let button: Id = msg_send![status, button];
             let idle = !s.running || s.asleep;
             let _: () = msg_send![button, setAppearsDisabled: idle];
-            let _: () = msg_send![button, setToolTip: ns_string(&format!("{}: {}", crate::channel::name(), s.summary()))];
+            let words = format!("{}: {}", crate::channel::name(), s.summary());
+            let _: () = msg_send![button, setToolTip: ns_string(&words)];
+            let _: () = msg_send![button, setAccessibilityLabel: ns_string(&words)];
         }
         if !old.is_null() {
             let _: () = msg_send![old, release];

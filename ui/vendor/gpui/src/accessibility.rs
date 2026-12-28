@@ -412,9 +412,13 @@ impl AccessTree {
             }
             return self.dissolve(at, children);
         }
+        // The frame of a field only leads into it, and has other things in it that don't belong together.
+        if self.nodes[at].plain && others.iter().any(|c| self.nodes[*c].access.role.types()) {
+            return self.dissolve(at, children);
+        }
         let texts: Vec<SharedString> = texts.iter().filter_map(|t| self.nodes[*t].access.value.clone()).collect();
         let first = if role == AccessRole::Dialog { self.first_words(at) } else { None };
-        if self.nodes[at].plain {
+        if role == AccessRole::Button {
             // A button says in words how far it is.
             others.retain(|c| self.nodes[*c].access.role != AccessRole::Progress);
         }
@@ -488,7 +492,8 @@ impl AccessTree {
     }
 
     fn find_focus(&self) -> Option<usize> {
-        let at = self.index.values().copied().filter(|n| self.nodes[*n].focused).max()?;
+        // Who opens a dialog without a field in it is in there too, though the keyboard has nothing to do yet.
+        let at = self.index.values().copied().filter(|n| self.nodes[*n].focused).max().or(self.dialog)?;
         if !self.nodes[at].access.role.passes_focus() {
             return Some(at);
         }

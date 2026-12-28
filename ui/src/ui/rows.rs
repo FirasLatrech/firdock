@@ -344,8 +344,9 @@ impl Root {
     /// A row in words. The dot on its badge says in a colour whether it runs.
     fn words_of(&self, row: &Row, face: &Face) -> String {
         let state = match row {
-            Row::Container(id, _) => self.containers.iter().find(|c| c.id == *id).filter(|c| c.state != "paused" && c.trouble().is_none()).map(Container::running),
-            Row::Machine(m) => self.machines.iter().find(|x| x.name == *m).map(Machine::running),
+            // What it says about it instead: that it's just being stopped, that it's paused, or why it ended.
+            Row::Container(id, _) => self.containers.iter().find(|c| c.id == *id).filter(|c| c.state != "paused" && c.trouble().is_none() && !self.busy.contains_key(id)).map(Container::running),
+            Row::Machine(m) => self.machines.iter().find(|x| x.name == *m).filter(|_| !self.busy.contains_key(&format!("machine:{m}"))).map(Machine::running),
             _ => None,
         };
         let state = state.map(|on| if on { "running" } else { "stopped" });

@@ -109,6 +109,7 @@ pub(super) fn hint(words: impl Into<SharedString>, wrong: bool) -> Div {
 pub(super) fn notice(name: &str, color: Rgba, title: impl Into<SharedString>, body: impl Into<SharedString>) -> Div {
     let body: SharedString = body.into();
     div()
+        .access(|a| a.role(AccessRole::Status).said(color == red()))
         .flex()
         .items_start()
         .gap_3()

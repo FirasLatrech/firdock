@@ -53,10 +53,11 @@ quit() { kill "$(cat "$T/pid")"; while kill -0 "$(cat "$T/pid")" 2>/dev/null; do
 export T
 start
 python3 scripts/e2e-ui.py "$T/ui.sock" first; first=$?
+python3 scripts/e2e-ui-voice.py "$T/ui.sock"; voice=$?
 # What was open comes back.
 quit
 export FIRDOCK_UI_REFRESH=1
 start
 python3 scripts/e2e-ui.py "$T/ui.sock" again; again=$?
 grep -iE "panicked|error" "$T/log" && again=1
-[ $first = 0 ] && [ $again = 0 ]
+[ $first = 0 ] && [ $voice = 0 ] && [ $again = 0 ]

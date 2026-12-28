@@ -342,7 +342,7 @@ impl LogView {
                 d.child(div().flex().flex_none().p(px(2.)).gap(px(2.)).rounded_lg().bg(white(0.04)).children(segments.into_iter().map(|(k, label)| {
                     let alarm = k == Keep::Errors && errors > 0 && level != k;
                     let many = (k == Keep::Errors && errors > 0).then(|| div().ml(px(4.)).child(data::fmt_count(errors)));
-                    chip(("level", k as usize), label, level == k).children(many).when(alarm, |d| d.text_color(red())).on_click(cx.listener(move |t, _, _, cx| t.set_keep(k, cx)))
+                    chip(("level", k as usize), label, level == k).access(|a| a.role(AccessRole::Radio).selected(level == k)).children(many).when(alarm, |d| d.text_color(red())).on_click(cx.listener(move |t, _, _, cx| t.set_keep(k, cx)))
                 })))
             })
             .when(errors > 0, |d| {

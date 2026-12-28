@@ -113,6 +113,8 @@ fn walk(window: Id, o: Id, depth: usize, out: &mut Vec<(usize, Id)>) {
     if !is_a(o, "GPUIAccessElement") {
         return;
     }
+    let parent: Id = unsafe { msg_send![o, accessibilityParent] };
+    assert!(depth > 0 || parent == window, "something in the window that doesn't know it's there");
     out.push((depth, o));
     for child in list(unsafe { msg_send![o, accessibilityChildren] }) {
         let parent: Id = unsafe { msg_send![child, accessibilityParent] };
