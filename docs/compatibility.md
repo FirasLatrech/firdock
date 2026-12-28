@@ -1,6 +1,6 @@
 # What runs on Firdock
 
-Tried on 27 December 2026 on an M2 Pro with macOS 26, Docker Engine 29.5.2 and Firdock's kernel 6.18.71. 69 entries work, and only what was really tried is listed.
+Tried on 27 December 2026 on an M2 Pro with macOS 26, Docker Engine 29.5.2 and Firdock's kernel 6.18.71. Firdock has Docker Engine 29.10.2 since the 28th, and all of its own tests ran again with that. 69 entries work, and only what was really tried is listed.
 
 Databases and other services were written to, restarted and read again, not just started. Tools did their job through Docker's socket. Where nothing else is said, the data was in a Docker volume. When something failed, the same was tried with `--runtime runc` or with stock Docker (`docker:dind`) on the same kernel, to find out whose fault it is.
 

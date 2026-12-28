@@ -1,6 +1,6 @@
 # Firdock's Docker engine
 
-Docker Engine 29.5.2 and containerd 2.2.0, the versions Alpine ships, built by `image/Dockerfile` with the patches here. Everything else (`docker-proxy`, `runc`, `iptables`) comes from Alpine. `docker version` shows a commit that ends in `-firdock`.
+Docker Engine 29.10.2 and containerd 2.4.4, the versions Alpine 3.25 ships, built by `image/Dockerfile` with the patches here. Everything else (`docker-proxy`, `runc`, `iptables`) comes from Alpine. `docker version` shows a commit that ends in `-firdock`.
 
 It's our own so that `docker run` is quick. Docker asked containerd 164 things for one `docker run --rm alpine true`, and did most of its work twice or for nothing.
 
@@ -26,6 +26,7 @@ Nothing here remembers an answer to give it again later: what Docker says about 
 | 15 | The kernel is asked whether the other firewall backend left something, instead of running `nft` twice |
 | 16 | What ended while containerd was away is found, so nothing waits for it for ever |
 | 17 | A pulled, loaded or built image has its files on the disk before Docker says it's there, so a power cut can't leave it with empty ones |
+| 18 | A download goes on where it stopped when its connection is lost or silent for 20 seconds. Before, a pull waited 150 seconds and then failed |
 
 | containerd | What for |
 | --- | --- |
@@ -37,10 +38,10 @@ Each file starts with what it changes and why that's safe. Most have a test, whi
 
 ## Update
 
-Docker's security fixes come out about once a month, and this engine only gets them if somebody builds it again.
+Docker's security fixes come out about once a month, and this engine only gets them if somebody builds it again. `scripts/versions.py` says when that's due, and `scripts/release.sh` asks it first.
 
 1. Take the versions, commits and Go version that Alpine's `docker` and `containerd` packages use, and put them and the sums of the sources in `image/Dockerfile`.
-2. Build. It stops if a patch no longer applies.
+2. Build. It stops if a patch no longer applies. Then it's easiest in a clone of moby: apply them to the old version with `git am`, `git rebase --onto` the new one, and write them back with `git format-patch --zero-commit --no-signature -N`.
 3. Run the tests of the packages that the patches change, `scripts/e2e.sh`, `scripts/e2e-engine.sh` and `scripts/e2e-power-cut.sh`.
 
 ## License
