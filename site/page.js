@@ -90,6 +90,8 @@ let cuts = 400, busy = false; $("#lever").onclick = () => { if (busy) return; bu
 
 /* 6. The app */
 const app = $(".app"), shots = $$(".shots img"), items = $$(".app li");
+// Fetched as soon as the page itself is done, so they are there before the reader is.
+const fetchShots = () => shots.forEach(s => s.loading = "eager"); document.readyState === "complete" ? fetchShots() : addEventListener("load", fetchShots);
 function windowsTurn() {
   const raw = through(app) * shots.length - .5, low = Math.floor(raw), at = low + ease(part(raw - low, .3, .7)), now = clamp(Math.round(at), 0, shots.length - 1); items.forEach((li, i) => li.classList.toggle("on", i === now));
   shots.forEach((s, i) => { const d = i - clamp(at, 0, shots.length - 1); s.style.opacity = clamp(1.25 - Math.abs(d) * 1.7); s.style.zIndex = 9 - Math.abs(Math.round(d));
