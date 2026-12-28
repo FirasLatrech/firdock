@@ -83,7 +83,7 @@ fn ours(vm: Ipv4Addr) -> String {
          chain arrives {{ type nat hook prerouting priority dstnat - 1; {ask}\n\
          ip daddr {vm} tcp dport 80 dnat to {vm}:{http}; ip daddr {vm} tcp dport 443 dnat to {vm}:{https}; }}\n\
          chain starts {{ type nat hook output priority dstnat - 1; {ask}; }}\n\
-         chain enters {{ type filter hook input priority filter; iifname \"eth0\" ip saddr != {mac} tcp dport {{ {http}, {https} }} drop; }}\n}}\n"
+         chain enters {{ type filter hook input priority filter; iifname \"eth0\" ip saddr != {mac} tcp dport {{ {http}, {https} }} ct state new drop; }}\n}}\n"
     )
 }
 
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn from_outside_only_the_mac_may_use_domains() {
         let rules = ours(Ipv4Addr::new(192, 168, 64, 7));
-        assert!(rules.contains("iifname \"eth0\" ip saddr != 192.168.64.1 tcp dport { 28080, 28443 } drop;"), "{rules}");
+        assert!(rules.contains("iifname \"eth0\" ip saddr != 192.168.64.1 tcp dport { 28080, 28443 } ct state new drop;"), "{rules}");
     }
 
     #[test]

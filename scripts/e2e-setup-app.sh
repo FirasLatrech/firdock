@@ -5,7 +5,7 @@
 #   cargo build --manifest-path ui/Cargo.toml --features drive
 #   ./scripts/e2e-setup-app.sh [folder]   with a picture of every step in that folder
 cd "$(dirname "$0")/.."
-APP="$PWD/ui/target/debug/Firdock"; D="$PWD/target/release/firdock"; SHOTS="$1"
+APP="${APP:-$PWD/ui/target/debug/Firdock}"; D="$PWD/target/release/firdock"; SHOTS="$1"
 pass=0; fail=0
 eq() { if [ "$2" == "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1: wanted [${2:0:300}], got [${3:0:300}]"; fi; }
 T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fda.XXXX")" && pwd -P)"
@@ -13,7 +13,7 @@ T="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fda.XXXX")" && pwd -P)"
 M="$T/m"; H="$M/home"
 export FIRDOCK_ROOT="$M" FIRDOCK_HOME="$T/f" SHELL=/bin/zsh FIRDOCK_IMAGE_DIR="${FIRDOCK_IMAGE_DIR:-$PWD/image/out}"
 unset DOCKER_CONTEXT DOCKER_HOST DOCKER_CONFIG FIRDOCK_MEMORY_GIB FIRDOCK_IDLE_SECS FIRDOCK_CPUS
-ln -sf "$D" ui/target/debug/firdock-cli
+ln -sf "$D" "$(dirname "$APP")/firdock-cli"
 app() { FIRDOCK_UI_DRIVE="$T/ui" "$APP" >"$T/log" 2>&1 </dev/null & PID=$!; }
 do_() { python3 scripts/ui.py "$T/ui" "$@" || { fail=$((fail+1)); echo "FAIL $*"; }; }
 shot() { [ -z "$SHOTS" ] || do_ 'move 5 5' 'sleep 0.3' "shot $SHOTS/$1.png"; }
@@ -48,6 +48,12 @@ do_ 'scroll 600 400 -900'; shot 06-general-more; do_ 'scroll 600 400 900'
 switch_of() { set -- $(place "$1"); echo "$((${1%.*} + 620)) $((${2%.*} + 20))"; }
 do_ "click $(switch_of 'Use Firdock Dev for docker')" 'wait "docker goes to Firdock Dev." 20'
 eq "a switch does what it says" "true" "$(state current)"
+mkdir -p "$H/.ssh"; echo "Host elsewhere" > "$H/.ssh/config"
+do_ "click $(switch_of 'ssh into Linux machines')" 'wait "ssh ubuntu@firdock-dev" 20'; shot 07-general-ssh
+eq "ssh gets one line of ours, before what was there" "true Include Host" "$(state ssh) $(grep -oE '^(Include|Host)' "$H/.ssh/config" | xargs)"
+do_ "click $(switch_of 'ssh into Linux machines')" 'wait "know your Linux machines" 20'
+eq "and is as it was once that's turned off" "false Host elsewhere" "$(state ssh) $(cat "$H/.ssh/config")"
+do_ "click $(switch_of 'ssh into Linux machines')" 'wait "ssh ubuntu@firdock-dev" 20'
 touch "$M/cancel"; do_ "click $(switch_of 'Domains for containers')" 'wait "was cancelled" 20'; shot 07-general-error
 eq "and stays on when the Mac says no" "true" "$(state domains)"
 rm "$M/cancel"; DOCKER_CONFIG="$H/.docker" docker context use orbstack >/dev/null 2>&1

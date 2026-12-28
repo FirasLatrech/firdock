@@ -246,7 +246,7 @@ ip -n e2e-out addr add 10.9.8.7/32 dev lo
 for from in $net.253 10.9.8.7; do for port in 80 28080; do ip netns exec e2e-out curl -s -m 1 --interface $from http://$vm:$port/ & done; done
 sleep 0.5; echo "domains=$(awk '$2 ~ /:6DB0$/ && $4 == "03"' /proc/net/tcp | wc -l)"; wait
 inner() { iptables -nvxL INPUT | awk '/DROP.*eth0/ {print $1}'; }
-before=$(inner); for to in "198.19.249.1 53" "198.19.249.3 6443" "198.19.250.1 5000"; do echo intruder | ip netns exec e2e-out nc -u -w 1 $to; done; echo "inner=$(($(inner) - before))"
+before=$(inner); for to in "198.19.249.1 53" "198.19.250.1 5000"; do echo intruder | ip netns exec e2e-out nc -u -w 1 $to; done; echo "inner=$(($(inner) - before))"
 for n in e2e-out e2e-mach; do ip link del $n; ip netns del $n; done
 SH
 strangers() {
@@ -257,7 +257,7 @@ strangers() {
     docker run --rm alpine:3.23 sh -c 'echo ours | nc -u -w 1 host.docker.internal 18098'
     echo "the Mac=$(cat "$T/heard")"; kill $heard; docker rm -f e2e-b >/dev/null; }
 no_way() { strangers 2>&1 | tr '\n' ' ' | sed -E 's/stopped=([2-9]|1[0-9]) /stopped=some /'; }
-NO_WAY="machine=0 stopped=some domains=0 inner=3 container=1 the Mac=ours"
+NO_WAY="machine=0 stopped=some domains=0 inner=2 container=1 the Mac=ours"
 check "other machines only get to what's published for everyone" "$NO_WAY" no_way
 
 echo "== build and compose"

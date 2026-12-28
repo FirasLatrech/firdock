@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Firdock <firdock@localhost>
+Date: Mon, 28 Dec 2026 07:49:42 +0000
+Subject: [PATCH] c8d: Go on with a download whose connection is lost
+
+A pull that lost its connection failed, unless the server had closed it in an
+orderly way. And when a connection was gone without a word, as after a laptop has
+slept or changed networks, it took 150 seconds to notice.
+
+However the connection ends, and when nothing has come for 20 seconds, the rest
+is asked for again, from where it stopped. If the network is away at that moment,
+that's tried for a minute. What arrives is checked against its digest as before.
+Builds load their images the same way.
+---
+ daemon/containerd/resume_test.go              | 104 ++++++++++++++++++
+ .../v2/core/remotes/docker/fetcher.go         |  12 +-
+ .../v2/core/remotes/docker/httpreadseeker.go  |   2 +
+ .../v2/core/remotes/docker/resume.go          |  84 ++++++++++++++
+ 4 files changed, 198 insertions(+), 4 deletions(-)
+ create mode 100644 daemon/containerd/resume_test.go
+ create mode 100644 vendor/github.com/containerd/containerd/v2/core/remotes/docker/resume.go
+
+diff --git a/daemon/containerd/resume_test.go b/daemon/containerd/resume_test.go
+new file mode 100644
+index 0000000000..ef128a3f43
+--- /dev/null
++++ b/daemon/containerd/resume_test.go
+@@ -0,0 +1,104 @@
++package containerd
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/containerd/containerd/v2/core/remotes/docker"
++	"github.com/opencontainers/go-digest"
++	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
++	"gotest.tools/v3/assert"
++	is "gotest.tools/v3/assert/cmp"
++)
++
++// A download goes on where it stopped, however its connection was lost.
++func TestDownloadGoesOn(t *testing.T) {
++	blob := bytes.Repeat([]byte("firdock!"), 1<<17)
++	for _, tc := range []struct {
++		name string
++		lose func(w http.ResponseWriter, r *http.Request)
++		slow bool
++	}{
++		{name: "cut off", lose: func(w http.ResponseWriter, _ *http.Request) { panic(http.ErrAbortHandler) }},
++		{name: "reset", lose: func(w http.ResponseWriter, _ *http.Request) {
++			c, _, err := w.(http.Hijacker).Hijack()
++			assert.Check(t, err)
++			assert.Check(t, c.(interface{ SetLinger(int) error }).SetLinger(0))
++			_ = c.Close()
++		}},
++		{name: "silent", slow: true, lose: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++			if tc.slow && testing.Short() {
++				t.Skip("takes 20 seconds")
++			}
++			var requests atomic.Int32
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if !strings.Contains(r.URL.Path, "/blobs/") {
++					return
++				}
++				from, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-"))
++				w.Header().Set("Content-Length", strconv.Itoa(len(blob)-from))
++				if from > 0 {
++					w.Header().Set("Content-Range", "bytes "+strconv.Itoa(from)+"-"+strconv.Itoa(len(blob)-1)+"/"+strconv.Itoa(len(blob)))
++					w.WriteHeader(http.StatusPartialContent)
++				}
++				if requests.Add(1) > 1 {
++					_, _ = w.Write(blob[from:])
++					return
++				}
++				_, _ = w.Write(blob[:len(blob)/2])
++				w.(http.Flusher).Flush()
++				tc.lose(w, r)
++			}))
++			defer server.Close()
++
++			host := strings.TrimPrefix(server.URL, "http://")
++			resolver := docker.NewResolver(docker.ResolverOptions{Hosts: docker.ConfigureDefaultRegistries(docker.WithPlainHTTP(docker.MatchAllHosts))})
++			fetcher, err := resolver.Fetcher(t.Context(), host+"/some/image:latest")
++			assert.NilError(t, err)
++			rc, err := fetcher.Fetch(t.Context(), ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: digest.FromBytes(blob), Size: int64(len(blob))})
++			assert.NilError(t, err)
++			defer rc.Close()
++			got, err := io.ReadAll(rc)
++			assert.NilError(t, err)
++			assert.Check(t, bytes.Equal(got, blob))
++			assert.Check(t, is.Equal(requests.Load(), int32(2)))
++		})
++	}
++}
++
++// Whoever gives up isn't kept waiting.
++func TestDownloadGivenUp(t *testing.T) {
++	stop := make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Length", "100")
++		_, _ = w.Write([]byte("only this"))
++		w.(http.Flusher).Flush()
++		<-stop
++	}))
++	defer server.Close()
++	defer close(stop)
++
++	ctx, cancel := context.WithCancel(t.Context())
++	resolver := docker.NewResolver(docker.ResolverOptions{Hosts: docker.ConfigureDefaultRegistries(docker.WithPlainHTTP(docker.MatchAllHosts))})
++	fetcher, err := resolver.Fetcher(ctx, strings.TrimPrefix(server.URL, "http://")+"/some/image:latest")
++	assert.NilError(t, err)
++	rc, err := fetcher.Fetch(ctx, ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: digest.FromString("x"), Size: 100})
++	assert.NilError(t, err)
++	defer rc.Close()
++	time.AfterFunc(200*time.Millisecond, cancel)
++	begin := time.Now()
++	_, err = io.ReadAll(rc)
++	assert.Check(t, is.ErrorIs(err, context.Canceled))
++	assert.Check(t, time.Since(begin) < 5*time.Second)
++}
+diff --git a/vendor/github.com/containerd/containerd/v2/core/remotes/docker/fetcher.go b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/fetcher.go
+index 6642fbe364..ce1ba27008 100644
+--- a/vendor/github.com/containerd/containerd/v2/core/remotes/docker/fetcher.go
++++ b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/fetcher.go
+@@ -272,7 +272,7 @@ func (r dockerFetcher) Fetch(ctx context.Context, desc ocispec.Descriptor) (io.R
+ 		})
+ 	}
+ 
+-	return newHTTPReadSeeker(desc.Size, func(offset int64) (io.ReadCloser, error) {
++	return newHTTPReadSeeker(desc.Size, keepTrying(ctx, func(offset int64) (io.ReadCloser, error) {
+ 		// firstly try fetch via external urls
+ 		for _, us := range desc.URLs {
+ 			u, err := url.Parse(us)
+@@ -369,7 +369,7 @@ func (r dockerFetcher) Fetch(ctx context.Context, desc ocispec.Descriptor) (io.R
+ 		}
+ 
+ 		return nil, firstErr
+-	})
++	}))
+ }
+ 
+ func (r dockerFetcher) createGetReq(ctx context.Context, host RegistryHost, lastHost bool, mediatype string, ps ...string) (*request, int64, error) {
+@@ -511,7 +511,9 @@ func (r dockerFetcher) open(ctx context.Context, req *request, mediatype string,
+ 		return nil, 0, err
+ 	}
+ 	var remaining int64
+-	resp, err := req.doWithRetries(ctx, lastHost, withErrorCheck, withOffsetCheck(offset, parallelism))
++	// Only this request ends with it, not those for other parts.
++	reqCtx, end := context.WithCancel(ctx)
++	resp, err := req.doWithRetries(reqCtx, lastHost, withErrorCheck, withOffsetCheck(offset, parallelism))
+ 	switch err {
+ 	case nil:
+ 		// all good
+@@ -524,15 +526,17 @@ func (r dockerFetcher) open(ctx context.Context, req *request, mediatype string,
+ 		remaining = resp.ContentLength - offset
+ 	default:
+ 		log.G(ctx).WithError(err).Debug("fetch failed")
++		end()
+ 		r.Release(1)
+ 		return nil, 0, err
+ 	}
+ 
+ 	body := &fnOnClose{
+ 		BeforeClose: func() {
++			end()
+ 			r.Release(1)
+ 		},
+-		ReadCloser: resp.Body,
++		ReadCloser: newSteadyBody(ctx, end, resp.Body),
+ 	}
+ 	defer func() {
+ 		if retErr != nil {
+diff --git a/vendor/github.com/containerd/containerd/v2/core/remotes/docker/httpreadseeker.go b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/httpreadseeker.go
+index 439ece2cd9..33e8d27be7 100644
+--- a/vendor/github.com/containerd/containerd/v2/core/remotes/docker/httpreadseeker.go
++++ b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/httpreadseeker.go
+@@ -100,6 +100,8 @@ func (hrs *httpReadSeeker) Read(p []byte) (n int, err error) {
+ 		}
+ 		if _, err2 := hrs.reader(); err2 == nil {
+ 			return n, nil
++		} else {
++			return n, err2
+ 		}
+ 	case io.EOF:
+ 		// The CRI's imagePullProgressTimeout relies on responseBody.Close to
+diff --git a/vendor/github.com/containerd/containerd/v2/core/remotes/docker/resume.go b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/resume.go
+new file mode 100644
+index 0000000000..8f1e393d33
+--- /dev/null
++++ b/vendor/github.com/containerd/containerd/v2/core/remotes/docker/resume.go
+@@ -0,0 +1,84 @@
++/*
++   Copyright The containerd Authors.
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++*/
++
++package docker
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"time"
++)
++
++const (
++	// silence is how long a server may send nothing before the rest is asked for
++	// again. A connection that's gone without a word would take TCP 150 seconds to
++	// notice.
++	silence = 20 * time.Second
++	// longestWait is the last pause between two attempts to go on with a download.
++	// All of them together take a minute.
++	longestWait = 32 * time.Second
++)
++
++// steadyBody is the body of a response. However its connection is lost, it ends
++// with io.ErrUnexpectedEOF, for which httpReadSeeker opens the rest again.
++type steadyBody struct {
++	io.ReadCloser
++	ctx    context.Context
++	silent *time.Timer
++}
++
++// newSteadyBody returns the body of a request that end ends, and ctx only if
++// whoever wants the download has given up.
++func newSteadyBody(ctx context.Context, end context.CancelFunc, body io.ReadCloser) *steadyBody {
++	silent := time.AfterFunc(silence, end)
++	silent.Stop()
++	return &steadyBody{ReadCloser: body, ctx: ctx, silent: silent}
++}
++
++func (b *steadyBody) Read(p []byte) (int, error) {
++	b.silent.Reset(silence)
++	n, err := b.ReadCloser.Read(p)
++	b.silent.Stop()
++	if err != nil && err != io.EOF && b.ctx.Err() == nil {
++		err = io.ErrUnexpectedEOF
++	}
++	return n, err
++}
++
++// keepTrying makes open try again when it's for the rest of a download and the
++// network is away for a moment, as after a laptop has slept or has changed to
++// another network.
++func keepTrying(ctx context.Context, open func(offset int64) (io.ReadCloser, error)) func(offset int64) (io.ReadCloser, error) {
++	return func(offset int64) (io.ReadCloser, error) {
++		rc, err := open(offset)
++		for wait := time.Second; offset > 0 && isNetworkError(err) && wait <= longestWait; wait *= 2 {
++			select {
++			case <-ctx.Done():
++				return nil, err
++			case <-time.After(wait):
++			}
++			rc, err = open(offset)
++		}
++		return rc, err
++	}
++}
++
++func isNetworkError(err error) bool {
++	var netErr net.Error
++	return errors.As(err, &netErr) && !errors.Is(err, context.Canceled)
++}

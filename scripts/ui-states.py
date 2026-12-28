@@ -4,6 +4,8 @@ pretends (fake_engine.py), checks what they say and takes pictures. Needs no VM 
 
   cargo build --manifest-path ui/Cargo.toml --features drive
   scripts/ui-states.py [FOLDER_FOR_PICTURES]
+
+ONLY=networks,builds runs only these parts, and APP says where the app is if it isn't in ui/target/debug.
 """
 import os, subprocess, sys, tempfile, time
 
@@ -12,6 +14,7 @@ from fake_engine import *
 from ui import App
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP = os.environ.get("APP", f"{ROOT}/ui/target/debug/Firdock")
 SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 SIZES = [(760, 460), (1080, 680), (1600, 1000)]
 passed = failed = 0
@@ -261,10 +264,65 @@ def builds_first(a, e):
     a.says("builds with a Docker that is too old", "Not with this engine", seconds=6)
 
 
+def pull(a, e, seconds):
+    """Something that runs for this long, and that quitting would cut off."""
+    e.slow["POST /images/create"] = seconds
+    a.do("key cmd-2")
+    a.wait("No images yet")
+    a.do('click "Pull an image"')
+    a.wait("Processor")
+    a.do("type busybox")
+    a.do("key enter")
+    a.wait("Pulling busybox")
+
+
+def ended(seconds=5):
+    try:
+        return app.wait(seconds * float(os.environ.get("PATIENCE", 1))) == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def quit_at_once(a, e):
+    began = time.time()
+    a.do("dock-quit")
+    check("with nothing running the Dock's Quit and a log out get their way at once", ended(), f"after {time.time() - began:.1f} s")
+
+
+def quit_asks(a, e):
+    pull(a, e, 60)
+    a.do("dock-quit")
+    a.says("the Dock's Quit asks while something runs", "Quit Firdock Dev now?", "Pulling busybox", "Stop and quit")
+    # As when someone tries again, since nothing seems to happen.
+    a.do("dock-quit")
+    time.sleep(0.5)
+    a.do("key escape")
+    a.says("Escape says no, and the app goes on", "Pulling busybox", never=["Stop and quit"])
+    a.do("key cmd-4")
+    a.says("and can be used as before", "made by Docker", never=["Stop and quit"])
+    a.do("dock-quit")
+    a.wait("Stop and quit")
+    a.do("key cmd-w")
+    time.sleep(0.5)
+    check("closing the window says no as well", app.poll() is None)
+    a.do("dock-quit")
+    time.sleep(1)
+    a.says("without a window it opens one to ask in", "Quit Firdock Dev now?", "Stop and quit")
+    a.do('click "Stop and quit"')
+    check("a yes ends it", ended())
+
+
+def quit_waits(a, e):
+    pull(a, e, 4)
+    a.do("dock-quit")
+    a.wait("Stop and quit")
+    check("nobody answers, the work gets done, and then it ends by itself", ended(10))
+
+
 T = tempfile.mkdtemp(prefix="fd-states.", dir="/tmp")
 if SHOTS:
     os.makedirs(SHOTS, exist_ok=True)
-for n, part in enumerate([activity, networks, networks_first, builds, builds_first]):
+for n, part in enumerate([activity, networks, networks_first, builds, builds_first, quit_at_once, quit_asks, quit_waits]):
     if os.environ.get("ONLY") and part.__name__ not in os.environ["ONLY"].split(","):
         continue
     print(f"== {part.__name__}")
@@ -273,7 +331,8 @@ for n, part in enumerate([activity, networks, networks_first, builds, builds_fir
     if part is networks_first:
         # An engine from before an update doesn't pass the list on, so Docker is asked, and may refuse.
         e.old, e.slow["GET /networks"], e.refuse["GET /networks"] = True, 1.5, "Error response from daemon: context deadline exceeded"
-    app = subprocess.Popen([f"{ROOT}/ui/target/debug/Firdock"], env={**os.environ, "FIRDOCK_HOME": home, "FIRDOCK_UI_DRIVE": f"{home}/ui.sock", "BUILDX_CONFIG": home}, stdout=subprocess.DEVNULL, stderr=open(f"{home}/app.log", "w"))
+    e.networks = BUILT_IN if part is quit_asks else []
+    app = subprocess.Popen([APP], env={**os.environ, "FIRDOCK_HOME": home, "FIRDOCK_UI_DRIVE": f"{home}/ui.sock", "BUILDX_CONFIG": home}, stdout=subprocess.DEVNULL, stderr=open(f"{home}/app.log", "w"))
     try:
         a = Screen(f"{home}/ui.sock")
         a.do("size 1080 680")
