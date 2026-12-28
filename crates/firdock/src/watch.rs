@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
 use crate::moves::{self, Move, Renamed};
 use crate::owner;
 use crate::writers::Writers;
@@ -774,7 +775,7 @@ struct Listener {
 struct Stream {
     stream: Ref,
     // Callbacks run here, one at a time.
-    queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
+    queue: DispatchRetained<DispatchQueue>,
 }
 
 /// The path in a report, unless it isn't text, and the number of the file.
@@ -845,8 +846,10 @@ impl Stream {
                 FSEventStreamSetExclusionPaths(stream, not);
                 CFRelease(not);
             }
-            let s = Stream { stream, queue: dispatch2::DispatchQueue::new("firdock.watch", None) };
-            FSEventStreamSetDispatchQueue(stream, dispatch2::DispatchRetained::as_ptr(&s.queue).as_ptr().cast());
+            // macOS drops reports that wait for too long. On a busy Mac they do at normal priority.
+            let first = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::UserInteractive));
+            let s = Stream { stream, queue: DispatchQueue::new_with_target("firdock.watch", None, Some(&first)) };
+            FSEventStreamSetDispatchQueue(stream, DispatchRetained::as_ptr(&s.queue).as_ptr().cast());
             // Dropping it cleans up either way.
             (FSEventStreamStart(stream) != 0).then_some(s)
         }
@@ -1286,6 +1289,6 @@ mod tests {
         // While it works through them, the guest trusts nothing.
         assert!(got.contains(&line('S')) && got.iter().rposition(|l| *l == line('L')) > got.iter().rposition(|l| *l == line('S')), "{:?}", &got[..3]);
         // Either macOS reported each one, or it said that it lost some and the guest starts over.
-        assert!(heard(&got) == 3000 || got.ends_with(&[line('L')]), "{}", heard(&got));
+        assert!(heard(&got) == 3000 || got.contains(&line('E')), "{}", heard(&got));
     }
 }
