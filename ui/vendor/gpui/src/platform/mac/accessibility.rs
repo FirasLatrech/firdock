@@ -98,6 +98,7 @@ pub(super) unsafe fn build_element_class() {
         decl.add_method(sel!(isAccessibilityEnabled), is_enabled as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(isAccessibilitySelected), is_selected as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(isAccessibilityExpanded), is_expanded as extern "C" fn(&Object, Sel) -> BOOL);
+        decl.add_method(sel!(isAccessibilityModal), is_modal as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(isAccessibilityFocused), is_focused as extern "C" fn(&Object, Sel) -> BOOL);
         decl.add_method(sel!(setAccessibilityFocused:), set_focused as extern "C" fn(&Object, Sel, BOOL));
         decl.add_method(sel!(accessibilityPerformPress), press as extern "C" fn(&Object, Sel) -> BOOL);
@@ -534,6 +535,7 @@ extern "C" fn is_allowed(this: &Object, _: Sel, what: Sel) -> BOOL {
                 sel!(accessibilityTopLevelUIElement),
                 sel!(accessibilityFrame),
                 sel!(isAccessibilityEnabled),
+                sel!(isAccessibilityModal),
                 sel!(isAccessibilityFocused),
             ]
             .contains(&what)
@@ -648,6 +650,10 @@ extern "C" fn is_selected(this: &Object, _: Sel) -> BOOL {
 
 extern "C" fn is_expanded(this: &Object, _: Sel) -> BOOL {
     with(this, |n, _, _| n.access.expanded == Some(true)).unwrap_or(false).to_objc()
+}
+
+extern "C" fn is_modal(this: &Object, _: Sel) -> BOOL {
+    with(this, |n, _, _| n.access.role == AccessRole::Dialog).unwrap_or(false).to_objc()
 }
 
 extern "C" fn is_focused(this: &Object, _: Sel) -> BOOL {

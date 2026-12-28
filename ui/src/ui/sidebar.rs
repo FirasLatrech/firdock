@@ -16,7 +16,11 @@ impl Root {
         let color = if selected { text() } else { muted() };
         div()
             .id(SharedString::from(format!("nav-{label}")))
-            .access(|a| a.role(AccessRole::Tab).selected(selected))
+            .access(|a| {
+                let a = a.role(AccessRole::Tab).selected(selected);
+                // The number stands for those that run, which only who sees the list can tell.
+                if count > 0 && matches!(section, Section::Containers | Section::Machines) { a.label(format!("{label}, {} running", data::fmt_count(count))) } else { a }
+            })
             .flex()
             .items_center()
             .rounded_lg()
