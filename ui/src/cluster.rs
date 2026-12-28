@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Between two watches of the same thing.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// What the daemon knows without asking the VM, so looking never wakes it.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -436,11 +440,13 @@ pub fn follow<T: Clone + PartialEq + Send + 'static>(path: &str, read: fn(&Value
         if line.over {
             return;
         }
+        drop(line);
         // Every hour or so Kubernetes ends a watch, and expects a new one.
         if !(well && complete) {
             tell(Err(said.trim().trim_start_matches("firdock: ").to_string()));
             return;
         }
+        std::thread::sleep(AGAIN);
     });
     follow
 }

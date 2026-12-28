@@ -892,7 +892,7 @@ impl Root {
                 Some(b) => self.render_build(b, cx),
                 None => nothing("hammer", "Select a build to see its steps, its log and what went wrong."),
             },
-            Section::Kubernetes => self.render_cluster_page(window, cx),
+            Section::Kubernetes => self.render_cluster_page(cx),
             Section::Activity => div().into_any_element(),
             Section::Settings => div().into_any_element(),
         }

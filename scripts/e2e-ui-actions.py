@@ -732,11 +732,11 @@ def leave(app, process):
     check("quitting asks first, and names what runs", "Updating t-slow" in asked and any("t-big" in t for t in asked) and process.poll() is None, asked)
     app.shot("quit")
     app.click("Stop and quit")
-    end = time.time() + 30
-    while process.poll() is None and time.time() < end:
+    began = time.time()
+    while process.poll() is None and time.time() < began + 30 * float(os.environ.get("PATIENCE", 1)):
         time.sleep(0.1)
     now = inspect("t-slow")
-    check("then the app quits", process.poll() is not None)
+    check("then the app quits", process.poll() is not None, f"not after {time.time() - began:.0f} s, on the screen: {[t[0] for t in app.texts()] if process.poll() is None else ''}")
     check("the half copied volume is gone", "t-big-copy" not in names("volumes") and "t-big" in names("volumes"), names("volumes"))
     check("and the container runs again under its own name", now.get("Id") == was and now["State"]["Running"], names("containers"))
     docker("rm", "-f", "t-slow")
@@ -787,7 +787,7 @@ def main():
     for i in (SMALL, "nginx:alpine", "postgres:16-alpine"):
         docker("pull", "-q", i)
 
-    binary = HERE.parent / "ui/target/debug/Firdock"
+    binary = os.environ.get("APP", HERE.parent / "ui/target/debug/Firdock")
     log = open(tmp / "app.log", "w")
     process = subprocess.Popen([binary], env={**os.environ, "FIRDOCK_UI_DRIVE": str(tmp / "ui.sock")}, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     begin = time.time()

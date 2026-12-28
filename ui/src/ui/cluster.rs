@@ -45,7 +45,6 @@ pub(super) struct Cluster {
     /// The window has drawn itself since the last tick.
     drawn: bool,
     ticking: bool,
-    shared: bool,
 }
 
 enum Heard {
@@ -173,9 +172,10 @@ impl Root {
     /// What the daemon says about the cluster, each time something has changed.
     pub(super) fn take_cluster(&mut self, known: Known, cx: &mut Context<Self>) {
         let c = &mut self.cluster;
-        // Whatever happened may be a new pod.
+        // Whatever happened may be a new pod, and what couldn't be reached may be back.
         if known.mark != c.known.mark {
             c.resting = false;
+            c.trouble = None;
         }
         if known == c.known {
             return;
@@ -210,7 +210,6 @@ impl Root {
         c.waking = wake;
         c.turn += 1;
         let turn = c.turn;
-        c.shared = cluster::is_shared();
         let (tx, mut rx) = unbounded();
         let (pods, services) = (tx.clone(), tx);
         c.follow = Some([
@@ -390,7 +389,6 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let r = cx.background_spawn(async move { cluster::share(on) }).await;
             let _ = this.update(cx, |t, cx| {
-                t.cluster.shared = cluster::is_shared();
                 match r {
                     Ok(()) if on => t.show_info(format!("Use it with kubectl --context {}. Your current context hasn't changed.", crate::channel::context()), cx),
                     Ok(()) => t.show_info("Your kubectl is as it was before".into(), cx),
@@ -476,8 +474,7 @@ impl Root {
     }
 
     fn cluster_items(&mut self, cx: &mut Context<Self>) -> Vec<Item> {
-        self.cluster.shared = cluster::is_shared();
-        let (on, shared) = (self.cluster.known.on, self.cluster.shared);
+        let (on, shared) = (self.cluster.known.on, cluster::is_shared());
         let label = if shared { "Take out of my kubectl" } else { "Add to my kubectl" };
         let run = if on { "Stop" } else { "Start" };
         vec![
@@ -646,11 +643,11 @@ impl Root {
     }
 
     /// The page on the right, or all of it while there's no list.
-    pub(super) fn render_cluster_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_cluster_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.cluster.has_list() {
             let key = self.cluster.selected.clone().unwrap_or_default();
             if let Some(p) = self.cluster.pod(&key).cloned() {
-                return self.render_pod(p, window, cx);
+                return self.render_pod(p, cx);
             }
             if let Some(s) = self.cluster.service(&key).cloned() {
                 return self.render_service(s, cx);
@@ -704,7 +701,7 @@ impl Root {
             .into_any_element()
     }
 
-    fn render_pod(&mut self, p: Pod, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pod(&mut self, p: Pod, cx: &mut Context<Self>) -> AnyElement {
         self.follow_events(&p, cx);
         let row = Row::Kube(pod_key(&p));
         let bar = top_bar()
@@ -713,7 +710,6 @@ impl Root {
             .child(div().flex_none().w(px(4.)))
             .child(icon_button("pod-del", "delete", 14., tip_keys("Delete pod", "⌘⌫")).on_click(cx.listener(move |t, _, _, cx| t.ask_delete(&row, cx))));
         let body = if self.tab == Tab::Logs { self.render_pod_logs(&p, cx) } else { self.render_pod_info(&p, cx) };
-        let _ = window;
         div().flex().flex_col().flex_1().min_w_0().min_h_0().child(bar).child(body).children(self.pod_trouble(&p)).into_any_element()
     }
 
