@@ -260,6 +260,19 @@ no_way() { strangers 2>&1 | tr '\n' ' ' | sed -E 's/stopped=([2-9]|1[0-9]) /stop
 NO_WAY="machine=0 stopped=some domains=0 inner=2 container=1 the Mac=ours"
 check "other machines only get to what's published for everyone" "$NO_WAY" no_way
 
+echo "== a shell in a container that has none"
+printf 'FROM alpine:3.23 AS a\nRUN apk add -q --no-cache busybox-static\nFROM scratch\nCOPY --from=a /bin/busybox.static /only\nCMD ["/only", "nc", "-lk", "-p", "7000", "-e", "/only", "echo", "bare"]\n' | docker build -q -t e2e-bare - >/dev/null 2>&1
+docker run -d --name e2e-a e2e-bare >/dev/null; d() { "$D" debug e2e-a "$@" </dev/null 2>&1; }
+check "it has no shell" "not found" docker exec e2e-a sh
+check "its files are there" "/container only" d sh -c 'echo $(pwd) $(ls | grep only)'
+check "it's among its processes" "/only nc -lk" d sh -c 'ps -o args | grep "[o]nly"'
+check "and in its network" "bare" d sh -c 'nc -w 2 127.0.0.1 7000 </dev/null'
+check "with tools" "4" sh -c "$D debug e2e-a sh -c 'command -v curl tcpdump strace ss' </dev/null | wc -l"
+check "exit codes" "exit=7" sh -c "$D debug e2e-a sh -c 'exit 7' </dev/null; echo exit=\$?"
+check "nothing of it stays" "0" vm 'grep -c " /container " /proc/1/mountinfo'
+docker rm -f e2e-a >/dev/null; docker rmi e2e-bare >/dev/null
+check "one that doesn't exist" "no such container" d true
+
 echo "== build and compose"
 printf 'FROM alpine:3.23\nRUN echo built > /b\nCMD cat /b\n' > "$T/Dockerfile"
 docker build -q -t e2e-img "$T" >/dev/null 2>&1
@@ -304,7 +317,7 @@ greedy() {
     docker run --rm -v /var/run/docker.sock:/s nginx:alpine curl -s --unix-socket /s -X POST http://d/containers/e2e-b/start; sleep 1
     echo "published=$(docker run --rm alpine:3.23 sh -c 'wget -T 3 -qO- http://$(ip route | awk "/default/ {print \$3}")' | grep -c "<h1>Welcome")"
     for s in http https; do echo "$s=$(c firdock.local "$s://firdock.local" | grep -c "^e2e-b.firdock.local")"; done
-    docker run --rm alpine:3.23 sh -c 'echo "inside=$(wget -T 3 -qO- http://firdock.local | grep -c "^e2e-b.firdock.local")"; nslookup host.docker.internal | tail -2'
+    docker run --rm alpine:3.23 sh -c 'echo "inside=$(wget -T 3 -qO- http://firdock.local | grep -c "^e2e-b.firdock.local")"; nslookup host.docker.internal | grep Address | tail -1'
     docker rm -f e2e-b >/dev/null; }
 OURS_STAY="published=1 http=1 https=1 inside=1 Address: 198.19.249.2"; stay() { greedy 2>&1 | tr '\n' ' '; }
 check "a container that publishes 80, 443 and 53 takes nothing over" "$OURS_STAY" stay

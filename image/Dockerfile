@@ -53,8 +53,8 @@ RUN tar -xzf /openssh-10.6p2.tar.gz && cd /openssh-10.6p2 && cat /openssh-*.patc
 FROM alpine:3.25 AS rootfs
 # runc stays for containers that were made with it, and for machines.
 RUN apk add --no-cache docker-engine containerd runc json-c dnsmasq curl coreutils tar iptables ip6tables nftables e2fsprogs \
-      git iproute2 util-linux ca-certificates kmod pigz xz \
-    && mkdir -p /mnt/mac /mnt/firdock /mnt/rosetta /opt/firdock/bin /data /Users /Volumes /private /var/lib/docker /var/lib/containerd /etc/docker \
+      git iproute2 util-linux ca-certificates kmod pigz xz strace tcpdump \
+    && mkdir -p /container /mnt/mac /mnt/firdock /mnt/rosetta /opt/firdock/bin /data /Users /Volumes /private /var/lib/docker /var/lib/containerd /etc/docker \
     && ln -s /private/var/folders /var/folders && ln -s /run/firdock/certs.d /etc/docker/certs.d \
     && rm -rf /var/log /var/tmp /var/cache/apk/* \
     && mkdir -p /var/log /var/tmp

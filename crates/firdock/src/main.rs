@@ -70,6 +70,7 @@ Usage: firdock <command>
   ca            Print the local HTTPS CA certificate
   version       Print the version and which VM image is used
   docker ...    Run docker against this engine
+  debug <name>  Open a shell with tools in a container, also in one that has no shell. Its files are in /container
   import        Copy images, volumes and containers from OrbStack or Docker Desktop
   k8s ...       Run a Kubernetes cluster (see `firdock k8s`)
   kubectl ...   Run kubectl in that cluster
@@ -373,6 +374,10 @@ fn main() {
         Some("pull") => exit_with(machine::transfer(&p, &args[1..], false)),
         // What it was called before.
         Some("setup-domains") => setup::command(&p, &["domains".into()]),
+        Some("debug") => match args.get(1).filter(|a| !a.starts_with('-')) {
+            Some(name) => exit_with(machine::run_there(&p, serde_json::json!({"op": "debug", "name": name, "argv": args[2..]}))),
+            None => Err("which container? Usage: firdock debug <name> [command...]".into()),
+        },
         Some("docker") => {
             let e = Command::new(setup::docker_command().unwrap_or("docker".into()))
                 .env("DOCKER_HOST", format!("unix://{}", p.docker_sock))

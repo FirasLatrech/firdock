@@ -116,7 +116,7 @@ pub async fn serve(mut s: UnixStream) {
             Ok(v) => json!({"ok": v}),
             Err(e) => json!({"error": e}),
         },
-        "exec" | "kubectl" => return exec(req, s).await,
+        "exec" | "kubectl" | "debug" => return exec(req, s).await,
         "ssh" => return crate::ssh::serve(&req, s).await,
         _ => json!({"error": "unknown operation"}),
     };
@@ -166,8 +166,10 @@ pub fn inside(name: &str, pid: i32) -> Command {
 }
 
 fn exec_command(req: &Value, pid: i32, user: &str) -> Command {
-    if req["op"] == "kubectl" {
-        return crate::k8s::kubectl(req);
+    match req["op"].as_str() {
+        Some("kubectl") => return crate::k8s::kubectl(req),
+        Some("debug") => return crate::debug::command(req),
+        _ => {}
     }
     let mut c = inside(req["name"].as_str().unwrap_or(""), pid);
     if let Some(t) = req["term"].as_str() {
@@ -259,10 +261,11 @@ fn machine(req: &Value) -> Result<(i32, String), String> {
     Ok((pid, user.map_or_else(|| machines::default_user(name), Ok)?))
 }
 
-async fn exec(req: Value, mut s: UnixStream) {
-    let target = match req["op"] == "kubectl" {
-        true => crate::k8s::wake().await.map(|_| (1, "root".into())),
-        false => machine(&req),
+async fn exec(mut req: Value, mut s: UnixStream) {
+    let target = match req["op"].as_str() {
+        Some("kubectl") => crate::k8s::wake().await.map(|_| (1, "root".into())),
+        Some("debug") => crate::debug::find(&mut req).await.map(|_| (1, "root".into())),
+        _ => machine(&req),
     };
     let (pid, user) = match target {
         Ok(t) => t,

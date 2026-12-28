@@ -1,6 +1,7 @@
 // Guest agent: PID 1 of the VM. Supervises dockerd and serves the host over vsock.
 mod address;
 mod api;
+mod debug;
 mod door;
 mod down;
 mod edge;
@@ -867,6 +868,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("__run") && args.len() >= 4 {
         api::run_as_user(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("__debug") {
+        debug::enter(&args[1..]);
     }
     raise_limits();
     // PID 1 only reaps. The agent runs as its child, so its own commands keep their exit codes.

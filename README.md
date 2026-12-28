@@ -84,6 +84,8 @@ What your Mac knows works in Docker too:
 - **SSH keys:** mount `/run/host-services/ssh-auth.sock` to use your Mac's SSH agent. Machines have it already.
 - **Certificates** you've added to macOS, and your Mac's **proxy**, count for pulls, pushes and builds. Containers' connections to web servers go through the proxy as well. `proxies` in `daemon.json` replaces the Mac's.
 
+`firdock debug web` opens a shell in a container, also in one that has none, like those made from `scratch` or a distroless image. It brings curl, ss, tcpdump, strace and an editor along, is in the container's network and among its processes, and has its files in `/container`. Nothing is installed in the container.
+
 Linux machines are full distros that share your Mac folders:
 
 ```bash
