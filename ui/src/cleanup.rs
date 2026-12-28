@@ -60,6 +60,18 @@ fn bytes(v: &Value) -> u64 {
     v.as_i64().unwrap_or(0).max(0) as u64
 }
 
+/// What a piece of the build cache frees at least. Docker calls it shared when an image has it too, and leaves it out.
+/// But of a layer that was built here, packed and unpacked, the cache has an unpacked copy of its own. Only what was
+/// pulled is there once.
+fn comes_back(piece: &Value) -> u64 {
+    let built = piece["Description"].as_str().is_some_and(|d| !d.is_empty() && !d.starts_with("pulled from"));
+    match piece["Shared"] == true {
+        false => bytes(&piece["Size"]),
+        true if built => bytes(&piece["Size"]) / 2,
+        true => 0,
+    }
+}
+
 impl Usage {
     /// Reads Docker's own account. `layers` gives the size of each layer of an image, the bottom one first,
     /// with a name that says which layers are below it.
@@ -109,14 +121,8 @@ impl Usage {
         u.layers = all.into_values().collect();
         u.totals[1].0 += u.layers.iter().map(|l| l.size).sum::<u64>();
         let entries: Vec<&Value> = list(df, "BuildCache", "BuildCacheUsage").collect();
-        let kept: u64 = entries.iter().filter(|b| b["InUse"] == true).map(|b| bytes(&b["Size"])).sum();
-        // Docker calls a piece of the cache shared when another piece builds on it, and then counts it as if it
-        // couldn't go. What's in the store and belongs to no image and no container is the cache.
-        let one_store = list(df, "Images", "ImageUsage").any(|i| i["Descriptor"].is_object());
-        let cache = match one_store {
-            true => bytes(&df["LayersSize"]).saturating_sub(u.totals[1].0 + u.totals[0].0),
-            false => entries.iter().filter(|b| b["Shared"] != true).map(|b| bytes(&b["Size"])).sum(),
-        };
+        let cache: u64 = entries.iter().map(|b| comes_back(b)).sum();
+        let kept: u64 = entries.iter().filter(|b| b["InUse"] == true).map(|b| comes_back(b)).sum();
         if !entries.is_empty() {
             u.totals[2] = (cache, entries.len());
         }
@@ -351,20 +357,23 @@ mod tests {
 
     fn df() -> Value {
         json!({
-            // The images' 1000, the containers' 12 and the cache's 40.
-            "LayersSize": 1052,
             "Containers": [
                 {"Id": "c1", "Names": ["/web"], "Image": "web:1", "ImageID": "web", "State": "running", "SizeRw": 5, "Mounts": [{"Type": "volume", "Name": "data"}]},
                 {"Id": "c2", "Names": ["/job"], "Image": "job:1", "ImageID": "job", "State": "exited", "Status": "Exited (0) 2 hours ago", "SizeRw": 7, "Mounts": []},
             ],
             // `old` and `job` share a base of 100 with `web`, and 200 more with each other.
             "Images": [
-                {"Id": "web", "RepoTags": ["web:1"], "Size": 300, "SharedSize": 100, "Descriptor": {}},
+                {"Id": "web", "RepoTags": ["web:1"], "Size": 300, "SharedSize": 100},
                 {"Id": "job", "RepoTags": ["job:1"], "Size": 400, "SharedSize": 300},
                 {"Id": "old", "RepoTags": ["old:2", "old:1"], "Size": 350, "SharedSize": 300},
                 {"Id": "sha256:lost", "RepoTags": ["<none>:<none>"], "Size": 350, "SharedSize": 0},
             ],
-            "BuildCache": [{"Size": 10, "InUse": false, "Shared": false}, {"Size": 30, "InUse": false, "Shared": true}, {"Size": 999, "InUse": false, "Shared": true}],
+            // Only in the cache, in an image too, and pulled with one.
+            "BuildCache": [
+                {"Size": 10, "InUse": false, "Shared": false, "Description": "local source for context"},
+                {"Size": 60, "InUse": false, "Shared": true, "Description": "mount / from exec /bin/sh -c make"},
+                {"Size": 999, "InUse": false, "Shared": true, "Description": ""},
+            ],
             "Volumes": [
                 {"Name": "data", "UsageData": {"Size": 11, "RefCount": 1}},
                 {"Name": "left", "UsageData": {"Size": 13, "RefCount": 0}, "Labels": {"com.docker.volume.anonymous": ""}},
@@ -398,10 +407,9 @@ mod tests {
         assert_eq!(of(Kind::Cache), [("Build cache", 40)]);
         assert_eq!(of(Kind::Volume), [("left", 13), ("unmeasured", 0)]);
         assert_eq!(u.totals, [(12, 2), (1000, 4), (40, 3), (24, 3)]);
-        // Docker's older way to store images keeps the cache apart, and says itself what's an image's too.
-        let mut old = df();
-        old["Images"][0].as_object_mut().unwrap().remove("Descriptor");
-        assert_eq!(Usage::read(&old, |_| Vec::new()).totals[2], (10, 3));
+        let mut busy = df();
+        busy["BuildCache"][1]["InUse"] = true.into();
+        assert_eq!(Usage::read(&busy, |_| Vec::new()).items.iter().find(|i| i.kind == Kind::Cache).map(|i| i.size), Some(10));
     }
 
     /// As measured: `docker build` made two images on alpine, one on top of the other.
