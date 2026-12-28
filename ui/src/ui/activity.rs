@@ -4,6 +4,8 @@ use crate::menu::{At, Item};
 use crate::usage::{self, fmt_cpu, fmt_rate, Line, Meter, Reading, Silence, Use, Who};
 
 const ROW: f32 = 36.;
+/// Between the number of one column and the graph of the next.
+const APART: f32 = 12.;
 /// Below this a graph next to a number says nothing.
 const MIN_SPARK: f32 = 36.;
 const MAX_SPARK: f32 = 140.;
@@ -363,7 +365,7 @@ impl Root {
             .border_color(border())
             .child(self.column_head(Column::Name, "Name", None, cx))
             .child(self.column_head(Column::Cpu, "CPU", Some(56. + spark.unwrap_or(0.)), cx))
-            .child(self.column_head(Column::Memory, "Memory", Some(68. + spark.unwrap_or(0.)), cx))
+            .child(self.column_head(Column::Memory, "Memory", Some(68. + spark.map_or(0., |w| w + APART)), cx))
             .child(self.column_head(Column::Network, "Network", Some(84.), cx))
             .child(self.column_head(Column::Disk, "Disk", Some(84.), cx))
             .child(div().flex_none().w(px(32.)));
@@ -460,7 +462,7 @@ impl Root {
             .items_center()
             .children(graph(Column::Cpu, tops.0))
             .child(number(Column::Cpu, 56.))
-            .children(graph(Column::Memory, tops.1))
+            .children(graph(Column::Memory, tops.1).map(|g| div().flex_none().pl(px(APART)).child(g)))
             .child(number(Column::Memory, 68.))
             // What the VM's own parts read or send isn't known.
             .map(|d| if matches!(row.who, Who::Brief | Who::Linux) { d.child(div().w(px(168.))) } else { d.child(network).child(disk) });
