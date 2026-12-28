@@ -200,6 +200,10 @@ pub fn layer(window: &Window, cx: &App) -> Option<impl IntoElement> {
         let mark = if item.checked { Some("icons/check.svg".into()) } else { item.icon.clone() };
         div()
             .id(("item", i))
+            .access(|a| {
+                let words = if item.checked { format!("{}, on", item.label) } else { item.label.to_string() };
+                a.role(AccessRole::MenuItem).label(words).selected(on).disabled(item.run.is_none())
+            })
             .flex()
             .items_center()
             .gap_2()
@@ -230,6 +234,7 @@ pub fn layer(window: &Window, cx: &App) -> Option<impl IntoElement> {
     });
     let list = div()
         .id("menu")
+        .access(|a| a.role(AccessRole::Menu).label("Menu"))
         .occlude()
         .track_focus(&open.focus)
         .on_key_down(key_down)

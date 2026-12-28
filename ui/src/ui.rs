@@ -902,6 +902,7 @@ impl Root {
         let on = self.tab == tab;
         div()
             .id(SharedString::from(format!("tab-{label}")))
+            .access(|a| a.role(AccessRole::Tab).selected(on))
             .flex()
             .items_center()
             .h(px(26.))
@@ -1067,6 +1068,7 @@ impl Root {
         Some(
             div()
                 .id("toast")
+                .access(|a| a.role(AccessRole::Status).said(!toast.info))
                 .occlude()
                 .flex()
                 .items_center()

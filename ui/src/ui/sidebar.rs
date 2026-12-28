@@ -16,6 +16,7 @@ impl Root {
         let color = if selected { text() } else { muted() };
         div()
             .id(SharedString::from(format!("nav-{label}")))
+            .access(|a| a.role(AccessRole::Tab).selected(selected))
             .flex()
             .items_center()
             .rounded_lg()
@@ -136,6 +137,7 @@ impl Root {
                 .pb_1()
                 .child(
                     row.when(narrow, |d| d.justify_center().px_0())
+                        .access(|a| a.label(label.clone()))
                         .tooltip(tip(if available { "Show the update" } else { "Check for updates" }))
                         .text_color(color)
                         .hover(|s| s.bg(white(0.035)))
@@ -174,6 +176,7 @@ impl Root {
         };
         div()
             .id("engine-status")
+            .access(|a| a.label(status.clone()).help(hint.clone()).disabled(!on).expanded(self.resources))
             .when(!self.resources, |d| d.tooltip(tip(hint)))
             .when(on, |d| d.hover(|s| s.bg(white(0.035))).active(|s| s.bg(white(0.06))))
             .when(self.resources, |d| d.bg(white(0.05)))

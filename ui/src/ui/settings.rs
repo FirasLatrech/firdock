@@ -261,7 +261,7 @@ impl Root {
         let page = self.setup.page;
         let mut bar = top_bar().child(pane_title("Settings".into()));
         for (p, label) in PAGES {
-            bar = bar.child(choice(format!("page-{label}"), label, p == page).on_click(cx.listener(move |t, _, window, cx| {
+            bar = bar.child(choice(format!("page-{label}"), label, p == page).access(|a| a.role(AccessRole::Tab)).on_click(cx.listener(move |t, _, window, cx| {
                 t.setup.page = p;
                 t.setup.applied = false;
                 if p == Page::Resources {
@@ -432,7 +432,7 @@ impl Root {
         // The VM only takes what it needs, but a program gone wild needs everything.
         lines.extend((name == "memory_gib" && value * 4 > s.most * 3).then(|| Line::Problem("That leaves little for macOS itself.".into())));
         lines.extend(s.source.as_ref().filter(|f| f.starts_with("FIRDOCK_")).map(|f| Line::Problem(format!("The variable {f} is set, and wins over this."))));
-        setting_row(title, lines, div().flex().items_center().gap_3().child(control).child(div().w(px(56.)).text_sm().text_color(text()).child(word(value)))).into_any_element()
+        setting_row(title, lines, div().flex().items_center().gap_3().child(control.access(|a| a.value(word(value)))).child(div().w(px(56.)).text_sm().text_color(text()).child(word(value)))).into_any_element()
     }
 
     /// Says that something counts only after a restart, and offers one.
@@ -456,7 +456,7 @@ impl Root {
                 .border_1()
                 .border_color(Hsla::from(accent()).opacity(0.3))
                 .child(div().flex_1().min_w_0().text_sm().text_color(text()).child(says))
-                .child(button("set-restart", "Restart now", true).when(working, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                .child(button("set-restart", "Restart now", true).when(working, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                     if !working {
                         t.ask_or_do(Question::Restart, cx);
                     }
@@ -502,7 +502,7 @@ impl Root {
                         t.setup.editor.update(cx, |e, cx| e.set(&text, cx));
                     }))))
                     .when(!changed && c.docker_own && !working, |d| d.child(button("docker-built-in", "Use Firdock's own", false).on_click(cx.listener(|t, _, _, cx| t.ask_or_do(Question::BuiltInDocker, cx)))))
-                    .child(button("docker-apply", "Apply", true).when(!can_apply, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                    .child(button("docker-apply", "Apply", true).when(!can_apply, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                         if can_apply {
                             t.ask_or_do(Question::ApplyDocker, cx);
                         }
@@ -568,7 +568,7 @@ impl Root {
         let busy = self.setup.working;
         let row = |title: &str, says: String, id: &'static str, label: &str, q: Question, working: &'static str, cx: &mut Context<Self>| {
             let doing = busy == Some(working);
-            setting_row(title, vec![Line::Says(if doing { "One moment…".into() } else { says })], button(id, label, false).when(q == Question::Reset, |b| b.text_color(red())).when(busy.is_some(), |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| if t.setup.working.is_none() { t.ask_or_do(q, cx) }))).into_any_element()
+            setting_row(title, vec![Line::Says(if doing { "One moment…".into() } else { says })], button(id, label, false).when(q == Question::Reset, |b| b.text_color(red())).when(busy.is_some(), |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| if t.setup.working.is_none() { t.ask_or_do(q, cx) }))).into_any_element()
         };
         let all = vec![
             row("Settings", "Puts everything under Resources and Updates back to how it was on the first day.".into(), "reset-settings", "Use defaults", Question::Defaults, "defaults", cx),
@@ -706,7 +706,7 @@ impl Root {
                         t.setup.question = None;
                         cx.notify();
                     })))
-                    .child(button("q-go", label, true).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4)).on_click(cx.listener(move |t, _, _, cx| {
+                    .child(button("q-go", label, true).when(q == Question::Reset, |b| b.bg(red())).when(!ready, |b| b.opacity(0.4).access(|a| a.disabled(true))).on_click(cx.listener(move |t, _, _, cx| {
                         if ready {
                             t.do_it(q, cx);
                         }

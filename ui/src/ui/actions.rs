@@ -344,6 +344,15 @@ impl Root {
                 .child(
                     div()
                         .id("work")
+                        .access(|a| {
+                            let a = a.label(label.clone());
+                            match fraction {
+                                Some(f) => a.value(format!("{:.0}%", f * 100.)),
+                                // How it goes on changes all the time, that it failed is news.
+                                None if running.is_empty() => a.said(false),
+                                None => a,
+                            }
+                        })
                         .flex()
                         .flex_col()
                         .justify_center()
@@ -431,6 +440,7 @@ impl Root {
         }));
         let popover = div()
             .id("work-popover")
+            .access(|a| a.role(AccessRole::Dialog).label("Running work"))
             .absolute()
             .left(px(10.))
             .bottom(px(46.))
