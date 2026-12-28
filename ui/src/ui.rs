@@ -1198,9 +1198,9 @@ impl Render for Root {
         self.page_width = room + PAGE_WIDTH - if with_list { list_width } else { 0. };
         let sidebar = self.render_sidebar(window, cx);
         self.leave_builds();
+        self.leave_cluster();
         // What uses the CPU takes the whole page. Until there is an engine, it's like the others.
         let pages: Vec<AnyElement> = if self.section == Section::Activity && self.engine == Engine::Running {
-        self.leave_cluster();
             vec![self.render_activity(window, cx)]
         } else {
             let list = with_list.then(|| self.render_list_pane(list_width, window, cx).into_any_element());
