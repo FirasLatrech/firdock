@@ -18,7 +18,7 @@ wait_port() { for _ in $(seq 1 100); do curl -s -m 1 -o /dev/null "http://$1:$2/
 
 T="$PWD/target/e2e"; rm -rf "$T"; mkdir -p "$T"
 VM_IP="$($D status | awk '{print $2}')"
-cleanup() { docker rm -f e2e-db e2e-restart e2e-low e2e-watch e2e-web e2e-udp e2e-a e2e-b e2e-domain e2e-https >/dev/null 2>&1
+cleanup() { docker rm -f e2e-db e2e-restart e2e-low e2e-watch e2e-web e2e-udp e2e-pong e2e-a e2e-b e2e-domain e2e-https >/dev/null 2>&1
     docker compose -p e2ecomp -f "$T/compose.yml" down -v >/dev/null 2>&1
     docker network rm e2e-net >/dev/null 2>&1; docker volume rm e2e-vol >/dev/null 2>&1
     rm -rf "$TMPD"; }
@@ -261,13 +261,13 @@ NO_WAY="machine=0 stopped=some domains=0 inner=2 container=1 the Mac=ours"
 check "other machines only get to what's published for everyone" "$NO_WAY" no_way
 
 echo "== a shell in a container that has none"
-printf 'FROM alpine:3.23 AS a\nRUN apk add -q --no-cache busybox-static\nFROM scratch\nCOPY --from=a /bin/busybox.static /only\nCMD ["/only", "nc", "-lk", "-p", "7000", "-e", "/only", "echo", "bare"]\n' | docker build -q -t e2e-bare - >/dev/null 2>&1
+printf 'FROM alpine:3.23 AS a\nRUN apk add -q --no-cache busybox-static\nFROM scratch\nCOPY --from=a /bin/busybox.static /busybox-only\nCMD ["/busybox-only", "nc", "-lk", "-p", "7000", "-e", "/busybox-only", "echo", "bare"]\n' | docker build -q -t e2e-bare - >/dev/null 2>&1
 docker run -d --name e2e-a e2e-bare >/dev/null; d() { "$D" debug e2e-a "$@" </dev/null 2>&1; }
 check "it has no shell" "not found" docker exec e2e-a sh
-check "its files are there" "/container only" d sh -c 'echo $(pwd) $(ls | grep only)'
-check "it's among its processes" "/only nc -lk" d sh -c 'ps -o args | grep "[o]nly"'
+check "its files are there" "/container busybox-only" d sh -c 'echo $(pwd) $(ls | grep only)'
+check "it's among its processes" "/busybox-only nc -lk" d sh -c 'ps -o args | grep "[o]nly"'
 check "and in its network" "bare" d sh -c 'nc -w 2 127.0.0.1 7000 </dev/null'
-check "with tools" "4" sh -c "$D debug e2e-a sh -c 'command -v curl tcpdump strace ss' </dev/null | wc -l"
+check "with tools" "4" sh -c "$D debug e2e-a sh -c 'for t in curl tcpdump strace ss; do command -v \$t; done' </dev/null | wc -l"
 check "exit codes" "exit=7" sh -c "$D debug e2e-a sh -c 'exit 7' </dev/null; echo exit=\$?"
 check "nothing of it stays" "0" vm 'grep -c " /container " /proc/1/mountinfo'
 docker rm -f e2e-a >/dev/null; docker rmi e2e-bare >/dev/null
@@ -332,8 +332,8 @@ later() { for _ in $(seq 40); do [ "$(own "$1")" "$2" none ] && break; sleep 0.1
 pong() { printf 'PING\r\n' | nc -w 3 "$1" 6379 | tr -d '\r'; }
 OWN=; [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ] || OWN=yes
 if [ -z "$OWN" ]; then echo "skipped: only macOS 26 and later have networks for this"; else
-    docker run -d --name e2e-db --network e2e-net redis:7-alpine >/dev/null; docker run -d --name e2e-udp alpine:3.23 nc -u -l -p 5000 -e cat >/dev/null
-    docker run -d --name e2e-web nginx:alpine >/dev/null; DB="$(later e2e-db !=)"; UDP="$(later e2e-udp !=)"; WEB="$(later e2e-web !=)"
+    docker run -d --name e2e-db --network e2e-net redis:7-alpine >/dev/null; docker run -d --name e2e-pong alpine:3.23 nc -u -l -p 5000 -e cat >/dev/null
+    docker run -d --name e2e-web nginx:alpine >/dev/null; DB="$(later e2e-db !=)"; UDP="$(later e2e-pong !=)"; WEB="$(later e2e-web !=)"
     check "a port that nobody has published" "PONG" pong "$DB"
     check "a closed one is refused" "refused" sh -c "nc -z -w 3 $DB 6380 || echo refused"
     check "UDP" "hello" sh -c "echo hello | nc -u -w 4 $UDP 5000"
@@ -343,7 +343,7 @@ if [ -z "$OWN" ]; then echo "skipped: only macOS 26 and later have networks for 
     docker rm -f e2e-db >/dev/null; check "it's gone with its container" "none refused" sh -c "echo $(later e2e-db =) \$(nc -z -w 3 $DB 6379 || echo refused)"
     docker run -d --name e2e-db redis:7-alpine >/dev/null
     check "made again, it has the same one" "$DB" later e2e-db !=
-    docker rm -f e2e-db e2e-udp e2e-web >/dev/null
+    docker rm -f e2e-db e2e-pong e2e-web >/dev/null
 fi
 
 echo "== the VM's address, on the network that all VMs share"
