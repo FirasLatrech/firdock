@@ -40,13 +40,14 @@ s() { f setup "$@"; }
 state() { s --status --json "$1" | jq -r "$2"; }
 D_() { DOCKER_CONFIG="$H/.docker" docker "$@" 2>&1; }
 # Every file with its mode and content, every link with where it leads.
+usual() { readlink "$M/var/run/docker.sock"; }
 tree() { (cd "$H" && find . | sort | while IFS= read -r x; do if [ -L "$x" ]; then echo "$x -> $(readlink "$x")"; else echo "$x $(stat -f %Lp "$x") $([ -f "$x" ] && shasum < "$x")"; fi; done); find "$M/etc" "$M/keychain" "$M/trust.plist" 2>/dev/null | sort; cat "$M/login"; }
 calls() { jq -c '.' "$M/calls" 2>/dev/null; }
 
 echo "== a Mac that has never seen docker"
 new_mac
 CLEAN="$(tree)"
-eq "nothing is on" "false false false false false false false" "$(s --status --json | jq -r .on | xargs)"
+eq "nothing is on" "false false false false false false false false" "$(s --status --json | jq -r .on | xargs)"
 eq "looking changes nothing" "$CLEAN" "$(tree)"
 has "nobody to ask: only a context is added" "docker --context $CTX goes to $NAME." "$(s)"
 has "docker knows it" "$CTX" "$(D_ context ls --format '{{.Name}} {{.DockerEndpoint}}')"
@@ -190,7 +191,7 @@ echo "== everything at once"
 new_mac; other_engine; CLEAN="$(tree)"
 s --yes >/dev/null; s --yes >/dev/null
 (s --yes >/dev/null & s --yes >/dev/null & s --yes current path >/dev/null & wait)
-eq "all but the certificate, which needs a VM" "true true true true true false true" "$(s --status --json | jq -r .on | xargs)"
+eq "all but the certificate, which needs a VM" "true true true true true true false true" "$(s --status --json | jq -r .on | xargs)"
 has "undoing all of it says so" "as it was before the setup" "$(s --undo)"
 eq "and it's true" "$CLEAN" "$(tree)"
 eq "Firdock's own folder keeps no trace either" "" "$(ls "$FIRDOCK_HOME" | grep -E 'bin|setup|ssh')"
@@ -212,10 +213,10 @@ while time.time() < end:
 print(out.decode(errors="replace").replace("\r", ""))
 PY
 talk() { python3 "$T/talk.py" "$1" "$D" "${@:2}"; }
-TALK="$(talk n,y,maybe,n,y,y,y,n,y setup)"
+TALK="$(talk n,y,maybe,n,y,y,y,y,n,y setup)"
 has "it asks, and explains itself again" "Please answer y or n." "$TALK"
 has "says how it went" "Done. New terminal windows know $CTX." "$TALK"
-eq "and does what was answered" "true false true true true false true" "$(s --status --json | jq -r .on | xargs)"
+eq "and does what was answered" "true false true true true true false true" "$(s --status --json | jq -r .on | xargs)"
 has "in a terminal the password is asked for there" '"sudo"' "$(calls)"
 s --undo >/dev/null; eq "undone" "$CLEAN" "$(tree)"
 
@@ -291,6 +292,29 @@ eq "the settings stay" "2" "$(c get cpus)"
 has "and the old certificate no longer counts" "an older certificate" "$(state https .says)"
 f stop >/dev/null
 fi
+
+echo "== the usual socket"
+new_mac; CLEAN="$(tree)"; JOB="$M/Library/LaunchDaemons/dev.firdock.dev.socket.plist"; [ "$CTX" = firdock ] && JOB="$M/Library/LaunchDaemons/dev.firdock.socket.plist"
+has "programs find nothing there" "find nothing." "$(state socket .says)"
+has "it leads them here" "/var/run/docker.sock find $NAME." "$(s socket)"
+eq "with a link" "$FIRDOCK_HOME/run/docker.sock" "$(usual)"
+has "that's made again when the Mac starts" "$FIRDOCK_HOME/run/docker.sock $M/var/run/docker.sock" "$(plutil -extract ProgramArguments json -o - "$JOB" | jq -r '.[2:] | join(" ")')"
+has "the password dialog says why" "where many programs look for Docker" "$(calls | tail -1)"
+rm "$M/var/run/docker.sock"; eq "without the link it isn't on" "false" "$(state socket .on)"
+s socket >/dev/null; s --undo socket >/dev/null
+eq "undone, nothing is left" "$CLEAN gone" "$(tree) $([ -e "$JOB" ] || [ -L "$M/var/run/docker.sock" ] || echo gone)"
+mkdir -p "$H/.orbstack/run"; touch "$H/.orbstack/run/docker.sock"; ln -s "$H/.orbstack/run/docker.sock" "$M/var/run/docker.sock"
+eq "whoever has it is named" "OrbStack" "$(state socket .other)"
+s socket >/dev/null; s socket >/dev/null; eq "it changes hands" "$FIRDOCK_HOME/run/docker.sock" "$(usual)"
+s --undo socket >/dev/null; eq "and back" "$H/.orbstack/run/docker.sock" "$(usual)"
+s socket >/dev/null; ln -sfn /elsewhere "$M/var/run/docker.sock"; s --undo socket >/dev/null
+eq "someone else's stays" "/elsewhere gone" "$(usual) $([ -e "$JOB" ] || echo gone)"
+rm "$M/var/run/docker.sock"; echo theirs > "$M/var/run/docker.sock"
+has "another engine's own socket isn't replaced" "Stop that one first" "$(s socket)"
+eq "it's still there" "theirs" "$(cat "$M/var/run/docker.sock")"
+rm "$M/var/run/docker.sock"; touch "$M/cancel"
+has "a cancelled dialog changes nothing" "Nothing was changed" "$(s socket)"
+eq "really" "gone" "$([ -e "$JOB" ] || [ -L "$M/var/run/docker.sock" ] || echo gone)"
 
 echo "== a report, and the way out"
 new_mac; CLEAN="$(tree)"; export KUBECONFIG="$T/kube"

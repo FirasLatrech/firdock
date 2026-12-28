@@ -63,7 +63,7 @@ The apps aren't signed by Apple. The first open from the DMG needs "Open Anyway"
 
 ## Use
 
-Open Firdock from Applications and follow the first sheet. It asks before each step, shows whether it worked, and Settings (⌘,) can undo all of it: the Docker context, the commands in your terminal, `*.firdock.local` with trusted HTTPS, and starting on login. Then `docker` works in every terminal.
+Open Firdock from Applications and follow the first sheet. It asks before each step, shows whether it worked, and Settings (⌘,) can undo all of it: the Docker context, the commands in your terminal, `*.firdock.local` with trusted HTTPS, and starting on login. Then `docker` works in every terminal. Testcontainers and other programs that only look for Docker at `/var/run/docker.sock` find it there once you've turned on "Docker's usual socket" in Settings, or with `firdock setup socket`.
 
 Everything in the app works from the keyboard. ⌘K finds containers, images, volumes and commands, and the menus show the other shortcuts. You can pull images, start containers and Compose projects, look into volumes, follow builds, and clean up what nothing uses. Nothing is deleted without a question.
 

@@ -8,7 +8,7 @@ use serde_json::Value;
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// What has to be typed before everything is deleted.
 const RESET_WORD: &str = "delete";
-const STEPS: [&str; 7] = ["context", "current", "path", "ssh", "domains", "https", "login"];
+const STEPS: [&str; 8] = ["context", "current", "path", "ssh", "socket", "domains", "https", "login"];
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Page {
@@ -310,7 +310,7 @@ impl Root {
         let (busy, on) = (self.setup.busy.contains(name), step.as_ref().is_some_and(|s| s.on));
         let says = match &step {
             None => "Looking…".into(),
-            Some(_) if busy && matches!(name, "domains" | "https") => "macOS asks for a password in its own window…".into(),
+            Some(_) if busy && matches!(name, "socket" | "domains" | "https") => "macOS asks for a password in its own window…".into(),
             Some(_) if busy => "One moment…".into(),
             Some(s) if s.on || hint.is_empty() => s.says.clone(),
             Some(s) => format!("{} {hint}", s.says),
@@ -329,6 +329,7 @@ impl Root {
             self.setup_row("context", "Docker context", "It leaves the one you use now alone.", cx),
             self.setup_row("path", "Commands in the terminal", &format!("This adds {context} to its PATH, with one line in your shell's startup file."), cx),
             self.setup_row("ssh", "ssh into Linux machines", "This adds one line to ~/.ssh/config. Editors and rsync use it too.", cx),
+            self.setup_row("socket", "Docker's usual socket", "Testcontainers and some editors only look there. macOS asks for an administrator's password.", cx),
         ];
         let browser = vec![
             self.setup_row("domains", "Domains for containers", "This adds a file in /etc/resolver, and macOS asks for an administrator's password.", cx),
