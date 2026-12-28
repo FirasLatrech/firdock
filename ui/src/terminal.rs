@@ -299,6 +299,21 @@ impl TermView {
         cx.notify();
     }
 
+    /// What's in view, row by row, and where in that the cursor is, in UTF-16.
+    fn in_view(&self) -> (Vec<String>, usize) {
+        let (grid, last) = (self.term.grid(), Column(self.term.columns().saturating_sub(1)));
+        let top = -(grid.display_offset() as i32);
+        let mut rows: Vec<String> = (0..self.term.screen_lines() as i32)
+            .map(|i| self.term.bounds_to_string(GridPoint::new(Line(top + i), Column(0)), GridPoint::new(Line(top + i), last)).trim_end().to_string())
+            .collect();
+        let cursor = grid.cursor.point;
+        let at = ((cursor.line.0 - top).max(0) as usize).min(rows.len() - 1);
+        rows.truncate(rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1).max(at + 1));
+        let before: usize = rows[..at].iter().map(|r| r.encode_utf16().count() + 1).sum();
+        let inside: usize = rows[at].chars().take(cursor.column.0).map(char::len_utf16).sum();
+        (rows, before + inside)
+    }
+
     fn grid_point(&self, pos: Point<Pixels>) -> (GridPoint, Side) {
         let g = self.geometry.get();
         let x = f32::from(pos.x - g.origin.x).max(0.) / f32::from(g.cell.width).max(1.);
@@ -408,6 +423,10 @@ impl Render for TermView {
         let geometry = self.geometry.clone();
         div()
             .id("term")
+            .access(|a| {
+                let (rows, cursor) = self.in_view();
+                a.role(AccessRole::TextArea).label("Terminal").value(rows.join("\n")).selection(cursor..cursor)
+            })
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
@@ -447,6 +466,12 @@ impl Render for TermView {
                         let focus = view.focus.clone();
                         let mask = ContentMask { bounds };
                         let lines = window.with_content_mask(Some(mask.clone()), |window| paint_term(&view.term, bounds.origin, cell, font_size, focused, window));
+                        if accessibility_wanted() {
+                            for (i, row) in view.in_view().0.iter().enumerate() {
+                                let top = bounds.top() + cell.height * i as f32;
+                                window.note_access_text(Some(i as u64), row, Bounds::new(point(bounds.left(), top), size(bounds.size.width, cell.height)));
+                            }
+                        }
                         window.with_content_mask(Some(mask), |window| {
                             for (origin, line) in lines {
                                 let _ = line.paint(origin, cell.height, window, cx);

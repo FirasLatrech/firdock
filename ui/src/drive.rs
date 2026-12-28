@@ -4,8 +4,10 @@
 //!
 //!   click X Y | click "text" [n]   double X Y   right X Y   move X Y   drag X Y X2 Y2   scroll X Y DY
 //!   cmd-click X Y   shift-click X Y   drop X Y /path|/other   key cmd-k   type some text
-//!   pick /path|/other   opened   clipboard   size W H   shot /path.png   text   quit
-//!   menu   menu open|close|VERB:TARGET   asked
+//!   pick /path|/other   opened   clipboard   size W H   shot /path.png   text   quit   dock-quit   log-out
+//!   menu   menu open|close|VERB:TARGET   asked   frames
+//!   voice   voice press|focus|menu|more|less|show|actions|lines "NAME" [n]   voice write "NAME" text
+//!   voice at X Y   voice focused   voice news   voice wanted
 //!
 //! `text` lists what's written on the screen, each with its box, as JSON. An icon is there as `[Delete]`, by the
 //! words that show when the pointer rests on it. No file panel, browser or Finder
@@ -13,6 +15,12 @@
 //! cancels it), `opened` lists what would have been opened since the last time, and `clipboard` is what was copied.
 //! `menu` lists the menu of the icon in the menu bar, which isn't there either, and does what its rows do.
 //! `asked` lists what Docker was asked since the last time. Each of these keeps the VM awake a while longer.
+//! `frames` is how many times the window has drawn itself, not counting what a script made it draw.
+//! `voice` lists what VoiceOver is told: how deep, role, name, value, state and place of everything there is, and
+//! does what VoiceOver would do with one of them. `voice news` is what it was told by itself since the last time.
+//! `quit` ends the app. `dock-quit` and `log-out` ask it to end, as the Dock does, and macOS before a log out.
+mod voice;
+
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
 use gpui::*;
@@ -44,7 +52,11 @@ pub fn install(cx: &mut App) {
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some((line, reply)) = rx.next().await {
-            let answer = cx.update(|cx| run(&line, cx)).unwrap_or_else(|e| format!("error: {e}"));
+            let answer = match line.strip_prefix("voice") {
+                // macOS asks between two things the app does, not in the middle of one.
+                Some(rest) => voice::ask(rest.trim()),
+                None => cx.update(|cx| run(&line, cx)).unwrap_or_else(|e| format!("error: {e}")),
+            };
             let _ = reply.send(answer);
         }
     })
@@ -56,6 +68,13 @@ fn run(line: &str, cx: &mut App) -> String {
     if verb == "quit" {
         cx.quit();
         return "ok".into();
+    }
+    if let "dock-quit" | "log-out" = verb {
+        wish_to_quit(verb == "log-out");
+        return "ok".into();
+    }
+    if verb == "frames" {
+        return FRAMES.load(std::sync::atomic::Ordering::Relaxed).to_string();
     }
     let Some(window) = cx.windows().first().copied() else { return "error: no window".into() };
     window.update(cx, |_, window, cx| act(verb, rest, window, cx)).unwrap_or_else(|e| format!("error: {e}"))
@@ -145,6 +164,31 @@ fn act(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -> String {
         _ => return format!("error: unknown action {verb}"),
     }
     "ok".into()
+}
+
+/// Sends the app the event that the Dock sends, or macOS before a log out. As there, it comes from the run loop, also
+/// while the app thinks about an earlier one.
+fn wish_to_quit(session_ends: bool) {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    use std::ffi::c_void;
+    extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopPerformBlock(on: *mut c_void, modes: *const c_void, block: *const c_void);
+    }
+    let code = |name: &[u8; 4]| u32::from_be_bytes(*name);
+    let send = block::ConcreteBlock::new(move || unsafe {
+        let kind = class!(NSAppleEventDescriptor);
+        let here: *mut Object = msg_send![kind, currentProcessDescriptor];
+        let event: *mut Object = msg_send![kind, appleEventWithEventClass: code(b"aevt") eventID: code(b"quit") targetDescriptor: here returnID: -1i16 transactionID: 0i32];
+        if session_ends {
+            let why: *mut Object = msg_send![kind, descriptorWithTypeCode: code(b"rlgo")];
+            let _: () = msg_send![event, setAttributeDescriptor: why forKeyword: code(b"why?")];
+        }
+        let _: *mut Object = msg_send![event, sendEventWithOptions: 1usize timeout: 1f64 error: std::ptr::null_mut::<Object>()];
+    })
+    .copy();
+    unsafe { CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, (&raw const *send).cast()) };
 }
 
 fn split_paths(list: &str) -> Vec<std::path::PathBuf> {

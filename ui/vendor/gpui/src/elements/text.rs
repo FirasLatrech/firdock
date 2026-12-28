@@ -481,6 +481,7 @@ impl TextLayout {
             .unwrap();
         #[cfg(feature = "drive")]
         window.note_text(text, bounds);
+        window.note_access_text(None, text, bounds);
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;

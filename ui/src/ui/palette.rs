@@ -58,6 +58,13 @@ fn score(typed: &str, text: &str) -> Option<i32> {
     Some(sum * 10 - text.chars().count().min(90) as i32 / 3)
 }
 
+/// The keyboard stays in the field, so the one the arrows are on is said.
+fn told(a: Access, hit: &Hit, on: bool) -> Access {
+    let words = if hit.sub.is_empty() { hit.title.clone() } else { format!("{}, {}", hit.title, hit.sub) };
+    let a = a.role(AccessRole::Row).label(words).selected(on);
+    if on { a.said(false) } else { a }
+}
+
 impl Root {
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextInput::new("Search, or type what to do", cx).leave_arrows());
@@ -253,6 +260,7 @@ impl Root {
                         div().h(px(TALL)).px_2().child(
                             div()
                                 .id(("hit", i))
+                                .access(|a| told(a, h, on))
                                 .flex()
                                 .items_center()
                                 .gap_3()
@@ -293,14 +301,15 @@ impl Root {
                         .mt(px((f32::from(window.viewport_size().height) * 0.14).min(110.)))
                         .max_w(window.viewport_size().width - px(48.))
                         .p_0()
+                        .access(|a| a.label("Search and commands"))
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_key_down(cx.listener(Self::palette_key))
                         .child(div().flex().flex_none().items_center().gap_3().h(px(46.)).px_4().border_b_1().border_color(white(0.08)).child(icon("search", 15.).text_color(muted())).child(input))
                         .child(if count == 0 {
-                            div().h(px(64.)).flex().items_center().justify_center().text_sm().text_color(muted()).child("Nothing found").into_any_element()
+                            div().access(|a| a.role(AccessRole::Status).said(false)).h(px(64.)).flex().items_center().justify_center().text_sm().text_color(muted()).child("Nothing found").into_any_element()
                         } else {
-                            div().relative().py(px(6.)).child(list).child(scroll_bar("hits-bar", bar)).into_any_element()
+                            div().id("results").access(|a| a.role(AccessRole::List).label("Results")).relative().py(px(6.)).child(list).child(scroll_bar("hits-bar", bar)).into_any_element()
                         }),
                 )
                 .into_any_element(),

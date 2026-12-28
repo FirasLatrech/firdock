@@ -24,9 +24,10 @@ impl Root {
         self.dialog_open = open;
         if open {
             self.before_dialog = window.focused(cx).filter(|f| *f != self.dialog_focus).map(|f| (f, window.is_focus_visible()));
-            // In a question, a ring says which button Tab has chosen. None is yet.
+            // In a question, a ring says which button Tab has chosen. None is yet, but VoiceOver says which one has
+            // the keyboard, and that's the one Return has to press then.
             if self.confirm.is_some() || self.actions.ask.is_some() || self.setup.question.is_some() {
-                window.set_focus_visible(false);
+                window.set_focus_visible(voice_over_runs());
             }
             // The other ones have a field that takes it.
             if self.confirm.is_some() || self.import.is_some() || self.networks.picks() || self.welcome.is_some() || self.setup.question.is_some() || self.actions.ask.is_some() {
@@ -139,7 +140,7 @@ impl Root {
 
     /// The column of sections, as one stop of Tab.
     pub(super) fn nav(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div().id("nav").rounded_lg().border_1().border_color(white(0.)).track_focus(&self.nav_focus).focus_visible(ring).on_key_down(cx.listener(Self::nav_key))
+        div().id("nav").access(|a| a.role(AccessRole::TabGroup).label("Sections")).rounded_lg().border_1().border_color(white(0.)).track_focus(&self.nav_focus).focus_visible(ring).on_key_down(cx.listener(Self::nav_key))
     }
 
     /// The tabs of the page that's open.
@@ -195,7 +196,7 @@ impl Root {
 
     pub(super) fn tab_bar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let tabs = self.tabs().iter().map(|(tab, label)| self.tab_button(*tab, label, cx).into_any_element()).collect::<Vec<_>>();
-        div().id("tabs").flex().flex_none().gap(px(2.)).rounded_lg().border_1().border_color(white(0.)).track_focus(&self.tabs_focus).focus_visible(ring).on_key_down(cx.listener(Self::tabs_key)).children(tabs)
+        div().id("tabs").access(|a| a.role(AccessRole::TabGroup).label("Views")).flex().flex_none().gap(px(2.)).rounded_lg().border_1().border_color(white(0.)).track_focus(&self.tabs_focus).focus_visible(ring).on_key_down(cx.listener(Self::tabs_key)).children(tabs)
     }
 
     /// Gives the keyboard to what the page shows.

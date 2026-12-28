@@ -15,13 +15,15 @@ pub(super) fn line(l: Line) -> Div {
     match l {
         Line::Says(t) => row(muted(), None, t),
         Line::Problem(t) => row(amber(), Some("alert"), t),
-        Line::Error(t) => row(red(), Some("alert"), t),
+        Line::Error(t) => row(red(), Some("alert"), t).access(|a| a.role(AccessRole::Status).said(true)),
     }
 }
 
 /// One thing that can be set: what it is, how it is now, and what changes it.
 pub(super) fn setting_row(title: &str, lines: Vec<Line>, control: impl IntoElement) -> Div {
+    let says = lines.iter().map(|(Line::Says(t) | Line::Problem(t) | Line::Error(t))| t.as_str()).collect::<Vec<_>>().join(" ");
     div()
+        .access(|a| a.role(AccessRole::Naming).label(title.to_string()).help(says))
         .flex()
         .items_center()
         .gap_4()
@@ -45,6 +47,7 @@ pub(super) fn switch(id: impl Into<SharedString>, on: bool, busy: bool) -> State
     const KNOB: f32 = 14.;
     let id: SharedString = id.into();
     ringed(div().id(id))
+        .access(|a| a.role(AccessRole::Switch).checked(on).disabled(busy))
         .focusable()
         .tab_stop(true)
         .flex()
@@ -73,6 +76,7 @@ pub(super) fn spinner(size: f32) -> AnyElement {
 pub(super) fn choice(id: impl Into<SharedString>, label: &str, on: bool) -> Stateful<Div> {
     let id: SharedString = id.into();
     ringed(div().id(id))
+        .access(|a| a.role(AccessRole::Radio).selected(on))
         .focusable()
         .tab_stop(true)
         .flex()
@@ -91,7 +95,7 @@ pub(super) fn choice(id: impl Into<SharedString>, label: &str, on: bool) -> Stat
 /// How much of something is used: a bar that fills up.
 pub(super) fn meter(part: f32) -> Div {
     let part = part.clamp(0., 1.);
-    div().h(px(4.)).w_full().rounded_full().bg(white(0.08)).child(div().h_full().w(relative(part.max(if part > 0. { 0.01 } else { 0. }))).rounded_full().bg(accent()))
+    div().access(|a| kit::progress(a, Some(part))).h(px(4.)).w_full().rounded_full().bg(white(0.08)).child(div().h_full().w(relative(part.max(if part > 0. { 0.01 } else { 0. }))).rounded_full().bg(accent()))
 }
 
 /// What a slider is about: the least and the most it allows, where it stands, and how much is used now.
@@ -129,10 +133,15 @@ pub(super) fn slider(id: &'static str, range: Reach, dragging: bool, change: imp
         let b = place.get();
         ((x - b.left() - px(KNOB / 2.)) / (b.size.width - px(KNOB)).max(px(1.))).clamp(0., 1.)
     };
-    let (down, key) = (change.clone(), change.clone());
+    let (down, key, told) = (change.clone(), change.clone(), change.clone());
     let at = part_at.clone();
     let knob = range.part(range.value as f32);
     ringed(div().id(id))
+        .access(|a| {
+            a.role(AccessRole::Slider)
+                .number(range.value as f64, range.least as f64, range.most as f64)
+                .on_adjust(move |more, window, cx| told(range.step(if more { 1 } else { -1 }), true, window, cx))
+        })
         .focusable()
         .tab_stop(true)
         .relative()

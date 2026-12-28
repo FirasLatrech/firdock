@@ -274,6 +274,12 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Replaces the text for an assistive tool, which can be undone like typing.
+    fn write(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.editor.replace(0..self.editor.value.len(), &one_line(text), Edit::Other);
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set("", cx);
     }
@@ -545,6 +551,12 @@ impl Render for TextInput {
         let (this, that) = (cx.entity(), cx.entity());
         div()
             .id("input")
+            .access(|a| {
+                let (field, all) = (cx.entity(), self.range_to_utf16(&self.selection()));
+                let a = a.role(if self.search { AccessRole::SearchField } else { AccessRole::TextField }).value(self.value.clone()).placeholder(self.placeholder.clone()).selection(all).menu();
+                let a = a.on_write(move |text, _, cx| field.update(cx, |t, cx| t.write(text, cx)));
+                if self.search { a.label(self.placeholder.clone()) } else { a }
+            })
             .key_context("TextInput")
             .track_focus(&self.focus)
             .flex_1()

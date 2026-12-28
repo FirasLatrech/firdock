@@ -307,6 +307,7 @@ fn paint(this: &Entity<CodeField>, bounds: Bounds<Pixels>, window: &mut Window, 
         let _ = l.paint(point(origin.x, y), px(LINE), window, cx);
         #[cfg(feature = "drive")]
         window.note_text(&l.text, Bounds::new(point(origin.x, y), size(l.width, px(LINE))));
+        window.note_access_text(Some(n as u64), &l.text, Bounds::new(point(origin.x, y), size(l.width, px(LINE))));
     }
     if let Some(c) = caret {
         window.paint_quad(fill(c, theme::accent()));
@@ -358,6 +359,7 @@ impl Render for CodeField {
         let widest = self.drawn.iter().map(|l| l.width).fold(px(0.), Pixels::max);
         div()
             .id("code")
+            .access(|a| a.role(AccessRole::TextArea).label("JSON").value(self.editor.value.clone()).selection(self.editor.range_to_utf16(&self.editor.selection())))
             .key_context("TextInput")
             .track_focus(&self.focus)
             .size_full()

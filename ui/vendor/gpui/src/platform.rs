@@ -76,6 +76,10 @@ pub use keystroke::*;
 pub(crate) use linux::*;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::*;
+#[cfg(target_os = "macos")]
+pub use mac::voice_over_runs;
+#[cfg(all(target_os = "macos", feature = "drive"))]
+pub use mac::ACCESS_NEWS;
 pub use semantic_version::SemanticVersion;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use test::*;
@@ -229,6 +233,8 @@ pub(crate) trait Platform: 'static {
     fn open_with_system(&self, path: &Path);
 
     fn on_quit(&self, callback: Box<dyn FnMut()>);
+    /// Firdock patch: see `App::on_should_quit`.
+    fn on_should_quit(&self, _callback: Box<dyn FnMut() -> Option<oneshot::Receiver<bool>>>) {}
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
 
     fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap);
@@ -493,6 +499,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    /// Firdock patch: what assistive tools are told from now on, and what's to be done for them.
+    fn update_access(&self, _tree: Rc<crate::AccessTree>) {}
+    fn on_access(&self, _callback: Box<dyn FnMut(crate::AccessRequest)>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);

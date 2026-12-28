@@ -453,8 +453,13 @@ impl Element for UniformList {
                         / item_height)
                         .ceil() as usize;
 
-                    let visible_range = first_visible_element_ix
+                    let mut visible_range = first_visible_element_ix
                         ..cmp::min(last_visible_element_ix, self.item_count);
+                    // Firdock patch: an assistive tool goes on to the next one, which scrolls it into sight.
+                    if crate::accessibility_wanted() {
+                        visible_range = visible_range.start.saturating_sub(1)
+                            ..cmp::min(visible_range.end + 1, self.item_count);
+                    }
 
                     let items = if y_flipped {
                         let flipped_range = self.item_count.saturating_sub(visible_range.end)

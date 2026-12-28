@@ -1,5 +1,6 @@
 //! Macos screen have a y axis that goings up from the bottom of the screen and
 //! an origin at the bottom left of the main display.
+mod accessibility;
 mod dispatcher;
 mod display;
 mod display_link;
@@ -45,6 +46,9 @@ use std::{
     ops::Range,
 };
 
+#[cfg(feature = "drive")]
+pub use accessibility::ACCESS_NEWS;
+pub use accessibility::voice_over_runs;
 pub(crate) use dispatcher::*;
 pub(crate) use display::*;
 pub(crate) use display_link::*;

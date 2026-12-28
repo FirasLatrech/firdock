@@ -6,7 +6,8 @@
   scripts/ui.py /tmp/x/ui.sock 'click Images' 'shot /tmp/x/images.png' text
 
 The actions are listed at the top of ui/src/drive.rs. `wait "text" [seconds]` waits for a text to show
-up, `sleep S` just waits, and `text` is printed as one line per text: x y width height text.
+up, `sleep S` just waits, and `text` is printed as one line per text: x y width height text. `voice` is printed the
+same way, with the role, the name, the value and the state of everything VoiceOver is told.
 """
 import json, os, socket, sys, time
 
@@ -61,5 +62,14 @@ if __name__ == "__main__":
         elif verb == "text":
             for t, x, y, w, h in app.texts():
                 print(f"{x:5.0f} {y:5.0f} {w:5.0f} {h:4.0f}  {t}")
+        elif verb == "voice":
+            # What VoiceOver is told, one line for each thing, deeper ones further to the right.
+            answer = app.do(action)
+            for n in json.loads(answer) if not rest else []:
+                print(f"{n[5]:5.0f} {n[6]:5.0f} {n[7]:5.0f} {n[8]:4.0f}  {'  ' * n[0]}{n[1]}: {n[2]!r}" + (f" = {n[3]!r}" if n[3] else "") + (f"  ({n[4]})" if n[4] else ""))
+            if rest:
+                print(answer)
+        elif verb == "frames":
+            print(app.do(action))
         else:
             app.do(action)

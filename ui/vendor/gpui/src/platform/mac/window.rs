@@ -1,4 +1,4 @@
-use super::{BoolExt, MacDisplay, NSRange, NSStringExt, ns_string, renderer};
+use super::{BoolExt, MacDisplay, accessibility, NSRange, NSStringExt, ns_string, renderer};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, DisplayLink, ExternalPaths, FileDropEvent,
     ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
@@ -108,12 +108,14 @@ unsafe extern "C" {
 #[ctor]
 unsafe fn build_classes() {
     unsafe {
+        accessibility::build_element_class();
         WINDOW_CLASS = build_window_class("GPUIWindow", class!(NSWindow));
         PANEL_CLASS = build_window_class("GPUIPanel", class!(NSPanel));
         VIEW_CLASS = {
             let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
             unsafe {
+                accessibility::add_view_methods(&mut decl);
                 decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
 
                 decl.add_method(
@@ -398,16 +400,16 @@ struct FramePacer {
     paused: AtomicBool,
 }
 
-struct MacWindowState {
+pub(super) struct MacWindowState {
     pacer: Arc<FramePacer>,
     handle: AnyWindowHandle,
-    executor: ForegroundExecutor,
+    pub(super) executor: ForegroundExecutor,
     native_window: id,
     native_view: NonNull<Object>,
     blurred_view: Option<id>,
     display_link: Option<DisplayLink>,
     renderer: renderer::Renderer,
-    request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub(super) request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
@@ -521,6 +523,11 @@ impl MacWindowState {
         if let Some(display_link) = self.display_link.as_mut() {
             display_link.start().log_err();
         }
+    }
+
+    /// Whether changes show up by themselves, which they don't while nobody can see the window.
+    pub(super) fn is_drawing(&self) -> bool {
+        self.display_link.is_some()
     }
 
     fn stop_display_link(&mut self) {
@@ -711,6 +718,7 @@ impl MacWindow {
             let native_view: id = msg_send![VIEW_CLASS, alloc];
             let native_view = NSView::initWithFrame_(native_view, NSView::bounds(content_view));
             assert!(!native_view.is_null());
+            accessibility::give_store(native_view);
 
             let mut window = Self(Arc::new(Mutex::new(MacWindowState {
                 pacer: Arc::new(FramePacer { wanted: Mutex::new(Instant::now()), paused: AtomicBool::new(false) }),
@@ -1478,6 +1486,19 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
 
+    fn update_access(&self, tree: Rc<crate::AccessTree>) {
+        let (view, executor) = {
+            let lock = self.0.lock();
+            (lock.native_view.as_ptr(), lock.executor.clone())
+        };
+        accessibility::update(view, tree, &executor);
+    }
+
+    fn on_access(&self, callback: Box<dyn FnMut(crate::AccessRequest)>) {
+        let view = self.0.lock().native_view;
+        accessibility::on_request(unsafe { view.as_ref() }, callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.as_ref().lock().activate_callback = Some(callback);
     }
@@ -1684,7 +1705,7 @@ fn get_scale_factor(native_window: id) -> f32 {
     if factor == 0.0 { 2. } else { factor }
 }
 
-unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
+pub(super) unsafe fn get_window_state(object: &Object) -> Arc<Mutex<MacWindowState>> {
     unsafe {
         let raw: *mut c_void = *object.get_ivar(WINDOW_STATE_IVAR);
         let rc1 = Arc::from_raw(raw as *mut Mutex<MacWindowState>);
@@ -1714,6 +1735,7 @@ extern "C" fn dealloc_window(this: &Object, _: Sel) {
 
 extern "C" fn dealloc_view(this: &Object, _: Sel) {
     unsafe {
+        accessibility::drop_store(this);
         drop_window_state(this);
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
     }

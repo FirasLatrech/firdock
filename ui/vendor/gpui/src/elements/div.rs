@@ -16,7 +16,7 @@
 //! constructed by combining these two systems into an all-in-one element.
 
 use crate::{
-    AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
+    Access, accessibility_wanted, AbsoluteLength, Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, FocusHandle, Global, GlobalElementId,
     Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext,
     KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent,
@@ -608,6 +608,19 @@ pub trait InteractiveElement: Sized {
         self.interactivity().element_id = Some(id.into());
 
         Stateful { element: self }
+    }
+
+    /// Firdock patch: says more about this element to VoiceOver and other assistive tools, see `Access`. It isn't
+    /// even asked while there is none. Once more, it adds to what was said before.
+    fn access(mut self, say: impl FnOnce(Access) -> Access) -> Self
+    where
+        Self: Sized,
+    {
+        if accessibility_wanted() {
+            let access = &mut self.interactivity().access;
+            *access = Some(Box::new(say(access.take().map_or_else(Default::default, |a| *a))));
+        }
+        self
     }
 
     /// Track the focus state of the given focus handle on this element.
@@ -1535,6 +1548,8 @@ pub struct Interactivity {
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
     pub(crate) tab_stop: bool,
+    /// Firdock patch: what assistive tools are told about it.
+    pub(crate) access: Option<Box<Access>>,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
@@ -1835,6 +1850,7 @@ impl Interactivity {
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
                                     window.with_tab_group(tab_group, |window| {
+                                        let told = window.open_access(self, global_id, bounds);
                                         if let Some(hitbox) = hitbox {
                                             #[cfg(debug_assertions)]
                                             self.paint_debug_info(
@@ -1872,7 +1888,17 @@ impl Interactivity {
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
+                                        let scroller = self.scroll_offset.as_ref().filter(|_| accessibility_wanted());
+                                        if let Some(offset) = scroller {
+                                            window.access_scrollers.push(Rc::new((offset.clone(), bounds)));
+                                        }
                                         f(&style, window, cx);
+                                        if scroller.is_some() {
+                                            window.access_scrollers.pop();
+                                        }
+                                        if told {
+                                            window.close_access();
+                                        }
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]

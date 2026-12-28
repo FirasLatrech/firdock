@@ -18,6 +18,7 @@ pub(super) fn sheet(width: f32, title: &str, body: impl IntoElement, foot: impl 
             .max_w(size.width - px(24.))
             .max_h(size.height - px(24.))
             .p_0()
+            .access(|a| a.label(title.to_string()))
             .child(div().flex_none().px_4().pt_4().pb_1().text_color(text()).child(title.to_string()))
             .child(div().id("sheet-body").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().px_4().pb_1().child(body))
             .child(div().flex_none().px_4().pt_3().pb_4().child(foot)),
@@ -31,17 +32,18 @@ pub(super) fn sheet_foot(left: Option<AnyElement>) -> Div {
 
 /// A button that can't be pressed right now.
 pub(super) fn unless(blocked: bool, b: Stateful<Div>) -> Stateful<Div> {
-    if blocked { b.opacity(0.4).cursor_default() } else { b.cursor_pointer() }
+    if blocked { b.opacity(0.4).cursor_default().access(|a| a.disabled(true)) } else { b.cursor_pointer() }
 }
 
 /// Choices side by side, one of them picked.
 pub(super) fn segments<T: Copy + PartialEq + 'static>(id: &'static str, options: &[(T, &'static str)], picked: T, pick: impl Fn(T, &mut Window, &mut App) + 'static) -> Div {
     let pick = std::rc::Rc::new(pick);
-    div().flex().flex_none().p(px(2.)).gap(px(2.)).rounded_lg().bg(white(0.04)).children(options.iter().enumerate().map(|(i, &(value, label))| {
+    div().access(|a| a.role(AccessRole::RadioGroup)).flex().flex_none().p(px(2.)).gap(px(2.)).rounded_lg().bg(white(0.04)).children(options.iter().enumerate().map(|(i, &(value, label))| {
         let on = value == picked;
         let pick = pick.clone();
         div()
             .id((id, i))
+            .access(|a| a.role(AccessRole::Radio).selected(on))
             .flex()
             .items_center()
             .px_2()
@@ -60,6 +62,7 @@ pub(super) fn segments<T: Copy + PartialEq + 'static>(id: &'static str, options:
 pub(super) fn tick_box(on: Option<bool>) -> Div {
     let filled = on != Some(false);
     div()
+        .access(|a| a.role(AccessRole::Tick).checked(on))
         .flex()
         .flex_none()
         .items_center()
@@ -75,7 +78,16 @@ pub(super) fn tick_box(on: Option<bool>) -> Div {
 
 /// How far something is. Without a number it's only a track, and the words beside it say what happens.
 pub(super) fn bar(fraction: Option<f32>, color: Rgba, height: f32) -> Div {
-    div().w_full().h(px(height)).rounded_full().overflow_hidden().bg(white(0.07)).children(fraction.map(|f| div().h_full().w(relative(f.clamp(0., 1.))).rounded_full().bg(color)))
+    div().access(|a| progress(a, fraction).label("Progress")).w_full().h(px(height)).rounded_full().overflow_hidden().bg(white(0.07)).children(fraction.map(|f| div().h_full().w(relative(f.clamp(0., 1.))).rounded_full().bg(color)))
+}
+
+/// Tells an assistive tool how much of something is done or used, if that's known.
+pub(super) fn progress(a: Access, part: Option<f32>) -> Access {
+    let a = a.role(AccessRole::Progress);
+    match part {
+        Some(p) => a.number((p.clamp(0., 1.) * 100.).round() as f64, 0., 100.),
+        None => a,
+    }
 }
 
 pub(super) fn stage_icon(stage: Stage) -> Svg {
@@ -89,7 +101,8 @@ pub(super) fn stage_icon(stage: Stage) -> Svg {
 
 /// A line of small text under a field: a hint, or what's wrong with it.
 pub(super) fn hint(words: impl Into<SharedString>, wrong: bool) -> Div {
-    div().mt_1().px_1().text_xs().text_color(if wrong { red() } else { muted() }).child(words.into())
+    let line = div().mt_1().px_1().text_xs().text_color(if wrong { red() } else { muted() }).child(words.into());
+    if wrong { line.access(|a| a.role(AccessRole::Status).said(false)) } else { line }
 }
 
 /// Something to know before going on, or what went wrong.

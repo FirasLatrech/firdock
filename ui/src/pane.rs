@@ -23,6 +23,8 @@ const TAG: f32 = 44.;
 const MARKS: usize = 60;
 /// Longer lines aren't searched for JSON to colour.
 const COLOURED: usize = 16 * 1024;
+/// So many letters of a line are read out.
+const READ: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Gutter {
@@ -728,6 +730,9 @@ impl Pane {
                 window.paint_quad(fill(Bounds::new(point(b.left(), b.top() + px(y - GAP / 2.)), size(b.size.width - px(BAR), px(height))), Hsla::from(theme::red()).opacity(0.13)));
             }
             self.paint_gutter(&line, n, y, height, window, cx);
+            if accessibility_wanted() {
+                window.note_access_text(Some(id), &self.words_of(&line), Bounds::new(point(b.left(), b.top() + px(y)), size(b.size.width - px(BAR), px(height))));
+            }
             window.with_content_mask(Some(ContentMask { bounds: text }), |window| {
                 let pieces = self.pieces(&line);
                 for (row, start) in starts.iter().enumerate() {
@@ -854,6 +859,14 @@ impl Pane {
             }
         }
         flush(&mut open, window, cx);
+    }
+
+    /// A line as it's read out: where it's from and when, if that's shown, and all of its text.
+    fn words_of(&self, line: &Line) -> String {
+        let of_log = self.gutter == Gutter::Log;
+        let time = (of_log && self.clock).then(|| crate::logs::local_time(line.about.nanos.into()));
+        let name = self.names.get(line.about.source as usize).filter(|_| of_log).map(|n| n.0.to_string());
+        time.into_iter().chain(name).chain([line.text.chars().take(READ).collect()]).collect::<Vec<_>>().join(" ")
     }
 
     fn paint_gutter(&self, line: &Line, n: usize, y: f32, height: f32, window: &mut Window, cx: &mut App) {
@@ -1018,6 +1031,8 @@ impl Render for Pane {
         let (this, that) = (cx.entity(), cx.entity());
         div()
             .id("pane")
+            // Its value is what's in view, from the lines that are painted.
+            .access(|a| a.role(AccessRole::TextArea).label(match self.gutter { Gutter::Log => "Log", Gutter::Numbers => "File", Gutter::None => "Text" }).menu())
             .key_context("Pane")
             .track_focus(&self.focus)
             .size_full()

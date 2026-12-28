@@ -252,6 +252,7 @@ impl Root {
             .track_scroll(self.list_scroll.clone());
             div()
                 .id("list")
+                .access(|a| a.role(AccessRole::List).label(SECTIONS.iter().find(|s| s.0 == self.section).map_or("", |s| s.2)))
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -272,7 +273,8 @@ impl Root {
 
     fn render_row(&mut self, row: &Row, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let section = self.section;
-        let on = self.current().as_ref() == Some(row) || self.is_picked(section, row.key());
+        let current = self.current().as_ref() == Some(row);
+        let on = current || self.is_picked(section, row.key());
         let group = SharedString::from(format!("row-{}", row.key()));
         let Some(face) = self.face(row, &group, cx) else { return div().into_any_element() };
         let (indent, fold) = match row {
@@ -282,8 +284,15 @@ impl Root {
         };
         let folded = fold.as_ref().is_some_and(|p| self.collapsed.contains(p) && self.search.is_empty());
         let (click, menu) = (row.clone(), row.clone());
+        let is_folder = fold.is_some();
         div()
             .id(SharedString::from(format!("r-{}", row.key())))
+            .access(|a| {
+                let a = a.role(AccessRole::Row).label(self.words_of(row, &face)).selected(on).current(current).menu();
+                let (root, row) = (cx.entity(), row.clone());
+                let a = a.on_focus(move |window, cx| root.update(cx, |t, cx| t.go_on_to(&row, window, cx)));
+                if is_folder { a.expanded(!folded) } else { a }
+            })
             .group(group.clone())
             .flex()
             .items_center()
@@ -321,6 +330,24 @@ impl Root {
                 menu::open(At::Point(e.position), items, window, cx);
             }))
             .into_any_element()
+    }
+
+    /// A row in words. The dot on its badge says in a colour whether it runs.
+    fn words_of(&self, row: &Row, face: &Face) -> String {
+        let state = match row {
+            Row::Container(id, _) => self.containers.iter().find(|c| c.id == *id).filter(|c| c.state != "paused" && c.trouble().is_none()).map(Container::running),
+            Row::Machine(m) => self.machines.iter().find(|x| x.name == *m).map(Machine::running),
+            _ => None,
+        };
+        let state = state.map(|on| if on { "running" } else { "stopped" });
+        [Some(face.title.as_str()), state, Some(face.sub.as_str())].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The keyboard goes to a row, as with the arrows.
+    fn go_on_to(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.list_focus);
+        self.walk(cx);
+        self.pick(row, cx);
     }
 
     fn face(&mut self, row: &Row, group: &SharedString, cx: &mut Context<Self>) -> Option<Face> {

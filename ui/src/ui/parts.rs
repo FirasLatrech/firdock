@@ -30,7 +30,9 @@ fn tab_everywhere() -> bool {
 pub(super) fn field(input: &Entity<TextInput>, wrong: Option<&str>, window: &Window, cx: &App) -> Div {
     let focus = input.read(cx).focus.clone();
     let edge = if wrong.is_some() { red().into() } else if focus.is_focused(window) { accent().into() } else { white(0.1) };
+    let trouble = wrong.map(str::to_string).unwrap_or_default();
     div()
+        .access(|a| a.role(AccessRole::Naming).help(trouble))
         .flex()
         .flex_col()
         .child(
@@ -49,7 +51,7 @@ pub(super) fn field(input: &Entity<TextInput>, wrong: Option<&str>, window: &Win
                 .child(input.clone())
                 .on_click(move |_, window, _| window.focus(&focus)),
         )
-        .children(wrong.filter(|w| !w.is_empty()).map(|w| div().mt_1().text_xs().text_color(red()).child(w.to_string())))
+        .children(wrong.filter(|w| !w.is_empty()).map(|w| div().access(|a| a.role(AccessRole::Status).said(false)).mt_1().text_xs().text_color(red()).child(w.to_string())))
 }
 
 pub(super) fn icon(name: &str, size: f32) -> Svg {
@@ -115,6 +117,7 @@ pub(super) fn plural(n: usize, what: &str) -> String {
 pub(super) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .access(|a| a.role(AccessRole::Switch).checked(on))
         .flex()
         .flex_none()
         .items_center()
@@ -130,6 +133,7 @@ pub(super) fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on:
 /// The box of a choice that can be on or off.
 pub(super) fn check_box(on: bool) -> Div {
     div()
+        .access(|a| a.role(AccessRole::Tick).checked(on))
         .flex()
         .flex_none()
         .items_center()
@@ -215,6 +219,7 @@ pub(super) fn icon_button(id: impl Into<SharedString>, name: &str, size: f32, la
         .hover(|s| s.bg(white(0.08)))
         .active(|s| s.bg(white(0.14)))
         .children(named(label.clone()))
+        .access(|a| a.label(label.clone()))
         .tooltip(tip(label))
         .child(icon(name, size).text_color(muted()).group_hover(group, |s| s.text_color(text())))
 }
@@ -418,6 +423,7 @@ pub(super) fn overlay() -> Stateful<Div> {
 pub(super) fn modal_card(width: f32) -> Stateful<Div> {
     div()
         .id("modal")
+        .access(|a| a.role(AccessRole::Dialog))
         .flex()
         .flex_col()
         .w(px(width))
