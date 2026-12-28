@@ -65,7 +65,7 @@ The apps aren't signed by Apple. The first open from the DMG needs "Open Anyway"
 
 Open Firdock from Applications and follow the first sheet. It asks before each step, shows whether it worked, and Settings (⌘,) can undo all of it: the Docker context, the commands in your terminal, `*.firdock.local` with trusted HTTPS, and starting on login. Then `docker` works in every terminal. Testcontainers and other programs that only look for Docker at `/var/run/docker.sock` find it there once you've turned on "Docker's usual socket" in Settings, or with `firdock setup socket`.
 
-Everything in the app works from the keyboard. ⌘K finds containers, images, volumes and commands, and the menus show the other shortcuts. You can pull images, start containers and Compose projects, look into volumes, follow builds, and clean up what nothing uses. Nothing is deleted without a question.
+Everything in the app works from the keyboard and with VoiceOver. ⌘K finds containers, images, volumes and commands, and the menus show the other shortcuts. You can pull images, start containers and Compose projects, look into volumes, follow builds, and clean up what nothing uses. Nothing is deleted without a question.
 
 From a terminal the same setup is `firdock setup`, and `firdock setup --undo` puts everything back. The CLI is inside the app: `/Applications/Firdock.app/Contents/MacOS/firdock-cli`, and `"Firdock Dev.app/Contents/MacOS/firdock-cli"` or `target/release/firdock` for Dev, with the `firdock-dev` context.
 
@@ -111,6 +111,8 @@ Kubernetes is one command, and nothing of it runs or takes memory before that:
 firdock k8s start
 firdock kubectl get pods -A
 ```
+
+In the app it's a button (⌘7). Its page then lists the cluster's pods and services by namespace, with their logs, what happened to them and where your Mac reaches them.
 
 It's [k3s](https://k3s.io) on Docker, so images you've built are there without a registry. Services of type `LoadBalancer`, `NodePort`s and `Ingress` answer on `localhost`. `firdock k8s kubeconfig --merge` adds it to your own kubeconfig, and `--unmerge` takes it out. The first start downloads 85 MB into the VM. An empty cluster takes about 200 MB more memory and 3 to 4% of a core. `firdock k8s stop` keeps everything, and `delete` removes it.
 
@@ -192,7 +194,7 @@ What else there is, each with what it checks in its first lines:
 | `e2e-k8s.sh` | Kubernetes. It downloads k3s into the VM the first time |
 | `e2e-robust.sh` | Crashes, full disks, taken ports and damaged files. It starts VMs of its own |
 | `e2e-setup.sh`, `e2e-mac-settings.sh` | Setup and undo, the Mac's proxy, certificates and SSH keys, all with stand-ins for macOS |
-| `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py` | The app, driven without a window. Build it with `cargo build --features drive` in `ui`. `PATIENCE=4` gives a busy Mac more time |
+| `e2e-ui.sh`, `e2e-ui-actions.py`, `e2e-ui-activity.py`, `e2e-ui-voice.py` | The app, driven without a window, and what VoiceOver finds in it. Build it with `cargo build --features drive` in `ui`. `PATIENCE=4` gives a busy Mac more time |
 
 This one builds a VM of its own, records every write to its disk, and cuts the power at 200 points:
 
