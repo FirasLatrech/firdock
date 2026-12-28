@@ -396,6 +396,7 @@ def kubernetes(a):
     check("and say in plain words how they are", a.has("Running · ", "Can't get its image", "Keeps crashing", "Only inside the cluster", "localhost:18478", seconds=60), a.words())
     a.sizes("k8s-list")
     a.clicked("nope", "There's no image with this name and tag")
+    a.clicked("Logs")  # The app keeps the tab that was open last.
     check("one without an image has no log, but a reason", a.has("No log yet"), a.words())
     crash = next(w for w in a.words() if w.startswith("crash-"))
     a.clicked(crash, "no database at db")
