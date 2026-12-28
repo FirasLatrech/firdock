@@ -20,7 +20,8 @@ const PATIENCE: Duration = Duration::from_millis(100);
 /// Lets these connections pass Docker's own rules, which are against whatever isn't published.
 pub const MARK: u32 = 0x0f1d_0003;
 
-static NETWORK: LazyLock<Option<Ipv4Addr>> = LazyLock::new(|| {
+/// This VM's address on it.
+pub static NETWORK: LazyLock<Option<Ipv4Addr>> = LazyLock::new(|| {
     let line = std::fs::read_to_string("/proc/cmdline").ok()?;
     line.split_whitespace().find_map(|w| w.strip_prefix("firdock.net="))?.parse().ok()
 });

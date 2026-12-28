@@ -32,14 +32,14 @@ mod dns;
 #[path = "../../../common/relay.rs"]
 mod relay;
 
-use std::net::{Ipv4Addr, UdpSocket as StdUdp};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket as StdUdp};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{watch, Semaphore};
@@ -76,6 +76,12 @@ const PUBLIC_SOCK: &str = "/run/docker.sock";
 // Set as the containers' DNS server in daemon.json. firdock-init assigns the address, ports.rs leads its port 53 here,
 // which leaves the real one free for containers that publish it, like Pi-hole.
 const DNS_ADDR: &str = "198.19.249.1:28053";
+// An answer that takes longer may never come.
+const DNS_LATE: Duration = Duration::from_millis(100);
+static UPSTREAM_ANSWERS: AtomicBool = AtomicBool::new(false);
+/// The kinds of address in DNS.
+const A: u16 = 1;
+const AAAA: u16 = 28;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static DOCKERD_PID: AtomicI32 = AtomicI32::new(0);
@@ -652,7 +658,12 @@ async fn dial(mut s: VsockStream) {
     }
 }
 
+/// macOS's DNS server on the VM's network.
 fn upstream_dns() -> Option<String> {
+    // The VM itself asks us then, like everyone else in here (firdock-init).
+    if let Some(vm) = *own::NETWORK {
+        return Some(format!("{}:53", address::mac(vm)));
+    }
     std::fs::read_to_string("/etc/resolv.conf").ok()?.lines().find_map(|l| {
         l.strip_prefix("nameserver").map(|ip| format!("{}:53", ip.trim()))
     })
@@ -676,26 +687,74 @@ fn servfail(query: &[u8]) -> Vec<u8> {
     r
 }
 
-async fn resolve_udp(query: &[u8]) -> Vec<u8> {
-    let forward = async {
-        let up = upstream_dns()?;
-        let u = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-        // A connected socket only accepts replies from the server we asked.
-        u.connect(up).await.ok()?;
-        u.send(query).await.ok()?;
-        let mut r = vec![0u8; 65535];
+/// Answers a query for addresses with those of `all` that are of the kind it asks for. If none are, that's what it
+/// says: the name exists.
+fn addresses(query: &[u8], end: usize, qtype: u16, all: &[IpAddr]) -> Vec<u8> {
+    let mut r = dns::answer(query, end, 0, [0; 4]);
+    // More wouldn't fit into what the oldest clients read.
+    for ip in all.iter().filter(|ip| qtype == if ip.is_ipv4() { A } else { AAAA }).take(8) {
+        let data = match ip {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        r[7] += 1;
+        r.extend_from_slice(&[0xc0, 0x0c, 0, qtype as u8, 0, 1, 0, 0, 0, 5, 0, data.len() as u8]);
+        r.extend_from_slice(&data);
+    }
+    r
+}
+
+/// Asks macOS's DNS server, and again whenever there's no answer for a while: a datagram can get lost.
+async fn ask_upstream(up: &str, query: &[u8]) -> Option<Vec<u8>> {
+    let u = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    // A connected socket only accepts replies from the server we asked.
+    u.connect(up).await.ok()?;
+    let (mut r, mut wait) = (vec![0u8; 65535], DNS_LATE);
+    loop {
+        let _ = u.send(query).await;
+        let again = tokio::time::Instant::now() + wait;
         loop {
-            let n = u.recv(&mut r).await.ok()?;
-            if n >= 2 && r[..2] == query[..2] {
-                r.truncate(n);
-                return Some(r);
+            match tokio::time::timeout_at(again, u.recv(&mut r)).await {
+                Ok(Ok(n)) if n >= 2 && r[..2] == query[..2] => {
+                    r.truncate(n);
+                    UPSTREAM_ANSWERS.store(true, Ordering::Relaxed);
+                    return Some(r);
+                }
+                Ok(Ok(_)) => {}
+                // Nobody listens there yet.
+                Ok(Err(_)) => tokio::time::sleep_until(again).await,
+                Err(_) => break,
             }
         }
-    };
-    match tokio::time::timeout(Duration::from_secs(5), forward).await {
-        Ok(Some(r)) => r,
-        _ => servfail(query),
+        wait = (wait * 2).min(Duration::from_secs(1));
     }
+}
+
+/// A network of our own is made anew with each start, and it takes macOS a second or two until its DNS server answers
+/// there. Until it has for the first time, the Mac looks names up itself (crates/firdock/src/lend.rs).
+async fn ask_mac(query: &[u8], name: &str, end: usize, qtype: u16) -> Option<Vec<u8>> {
+    let is_plain = name.contains('.') && !name.ends_with(".local") && !name.ends_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if UPSTREAM_ANSWERS.load(Ordering::Relaxed) || !is_plain || ![A, AAAA].contains(&qtype) {
+        return None;
+    }
+    tokio::time::sleep(DNS_LATE).await;
+    let mut said = String::new();
+    BufReader::new(mac::call(&format!("look-up {name}")).await?.take(4096)).read_line(&mut said).await.ok()?;
+    let all: Vec<IpAddr> = said.split_whitespace().filter_map(|a| a.parse().ok()).collect();
+    // What it doesn't find may be there all the same, and the DNS server knows for sure.
+    (!all.is_empty()).then(|| addresses(query, end, qtype, &all))
+}
+
+async fn look_up(query: &[u8], name: &str, end: usize, qtype: u16) -> Vec<u8> {
+    let up = upstream_dns();
+    let first = async {
+        tokio::select! {
+            Some(r) = async { ask_upstream(up.as_deref()?, query).await } => Some(r),
+            Some(r) = ask_mac(query, name, end, qtype) => Some(r),
+            else => None,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), first).await.ok().flatten().unwrap_or_else(|| servfail(query))
 }
 
 async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
@@ -706,7 +765,7 @@ async fn resolve(query: &[u8]) -> Option<Vec<u8>> {
     let vm = address::current()?;
     Some(match local_answer(&name, vm) {
         Some(a) => dns::answer(query, end, qtype, a.octets()),
-        None => resolve_udp(query).await,
+        None => look_up(query, &name, end, qtype).await,
     })
 }
 
@@ -895,4 +954,48 @@ fn main() {
     // Machines reset this for their own processes, so a memory hog can't take the VM down.
     let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
     tokio::runtime::Builder::new_multi_thread().worker_threads(WORKERS).enable_all().build().expect("tokio runtime").block_on(agent());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QUESTION: &[u8] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x07example\x03com\x00\x00\x1c\x00\x01extra";
+
+    #[test]
+    fn what_the_mac_found_is_a_whole_answer() {
+        let (name, end, _) = dns::question(QUESTION).unwrap();
+        assert_eq!(name, "example.com");
+        let all: Vec<IpAddr> = ["1.2.3.4", "2001:db8::7", "5.6.7.8"].map(|a| a.parse().unwrap()).into();
+        let four = addresses(QUESTION, end, A, &all);
+        assert_eq!((four[2] & 0x80, four[3] & 15, four[7], &four[end + 12..end + 16], &four[four.len() - 4..]), (0x80, 0, 2, &[1, 2, 3, 4][..], &[5, 6, 7, 8][..]));
+        let six = addresses(QUESTION, end, AAAA, &all);
+        assert_eq!((six[7], six[end + 3], six.len()), (1, 28, end + 28));
+        // It exists, but has none of this kind. With "no such name" some programs would drop the other kind as well.
+        let none = addresses(QUESTION, end, AAAA, &all[..1]);
+        assert_eq!((none[3] & 15, none[7], none.len()), (0, 0, end));
+    }
+
+    #[tokio::test]
+    async fn a_question_without_an_answer_is_asked_again() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let up = server.local_addr().unwrap().to_string();
+        let asked = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            for n in 1.. {
+                let (len, from) = server.recv_from(&mut buf).await.unwrap();
+                // The first two got lost, and one answer is meant for someone else.
+                if n == 3 {
+                    server.send_to(b"\x99\x99wrong", from).await.unwrap();
+                    server.send_to(&buf[..len], from).await.unwrap();
+                    return n;
+                }
+            }
+            0
+        });
+        let begin = Instant::now();
+        assert_eq!(ask_upstream(&up, QUESTION).await.as_deref(), Some(QUESTION));
+        assert_eq!(asked.await.unwrap(), 3);
+        assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+    }
 }

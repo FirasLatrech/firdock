@@ -104,6 +104,12 @@ async fn answer(mut link: Link, what: String, mut certificates: Certificates) ->
             link.read_line(&mut String::new()).await.ok().map(drop)
         }
         ("proxy", url) => lend_proxy(link, url.to_string()).await,
+        ("look-up", name) => {
+            // The dot at the end keeps macOS from trying the name below its search domains.
+            let found = tokio::time::timeout(CONNECT, tokio::net::lookup_host((format!("{name}."), 0))).await.ok()?.ok()?;
+            let all: Vec<String> = found.map(|a| a.ip().to_string()).collect();
+            link.write_all(format!("{}\n", all.join(" ")).as_bytes()).await.ok()
+        }
         _ => None,
     }
 }

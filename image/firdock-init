@@ -36,7 +36,8 @@ own=$(sed -n 's/.*firdock\.net=\([0-9.]*\).*/\1/p' /proc/cmdline)
 if [ -n "$own" ]; then
     ip addr add "$own/30" dev eth0
     ip route add default via "${own%.*}.1" dev eth0
-    echo "nameserver ${own%.*}.1" > /run/resolv.conf
+    # The agent answers there, and asks macOS (crates/agent/src/main.rs).
+    echo "nameserver 198.19.249.1" > /run/resolv.conf
     echo 0 > /proc/sys/net/ipv4/neigh/eth0/proxy_delay
     echo 1 > /proc/sys/net/ipv4/conf/eth0/proxy_arp
 else
