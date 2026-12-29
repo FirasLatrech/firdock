@@ -2,6 +2,7 @@
 //! them. Only the rows in view are made, so a thousand images scroll like ten.
 use super::*;
 use crate::menu::At;
+use std::collections::BTreeMap;
 
 /// Every row is this tall, with the gap to the next one.
 const TALL: f32 = 49.;
@@ -50,26 +51,53 @@ impl Root {
         self.matches(&c.name) || self.matches(&c.image) || c.project.as_ref().is_some_and(|p| self.matches(p))
     }
 
+    /// Keep each Compose project together. Its running count includes services hidden by the filter.
+    fn container_rows(&self) -> Vec<Row> {
+        #[derive(Default)]
+        struct Project<'a> {
+            running: bool,
+            visible: Vec<&'a Container>,
+        }
+
+        // The Docker list already arrives in name order. Partition it only for this sidebar.
+        let mut projects = BTreeMap::<&str, Project>::new();
+        let mut standalone = Vec::new();
+        for c in &self.containers {
+            if let Some(name) = c.project.as_deref() {
+                let project = projects.entry(name).or_default();
+                project.running |= c.running();
+                if self.shows(c) {
+                    project.visible.push(c);
+                }
+            } else if self.shows(c) {
+                standalone.push(c);
+            }
+        }
+
+        let mut rows = Vec::new();
+        for running in [true, false] {
+            for (&name, project) in &projects {
+                if project.running != running || project.visible.is_empty() {
+                    continue;
+                }
+                rows.push(Row::Project(name.to_string()));
+                // A search temporarily unfolds projects without changing the saved folds.
+                if !self.collapsed.contains(name) || !self.search.is_empty() {
+                    for up in [true, false] {
+                        rows.extend(project.visible.iter().filter(|c| c.running() == up).map(|c| Row::Container(c.id.clone(), true)));
+                    }
+                }
+            }
+            rows.extend(standalone.iter().filter(|c| c.running() == running).map(|c| Row::Container(c.id.clone(), false)));
+        }
+        rows.extend(self.projects_down().into_iter().filter(|p| self.matches(p)).map(Row::Project));
+        rows
+    }
+
     /// The rows of the section, top to bottom, as far as the filter lets them through.
     pub(super) fn rows(&self, cx: &App) -> Vec<Row> {
         match self.section {
-            Section::Containers => {
-                let shown: Vec<&Container> = self.containers.iter().filter(|c| self.shows(c)).collect();
-                let mut projects: Vec<&String> = shown.iter().filter_map(|c| c.project.as_ref()).collect();
-                projects.sort();
-                projects.dedup();
-                let mut rows = Vec::new();
-                for p in projects {
-                    rows.push(Row::Project(p.clone()));
-                    // Who filters wants to see what's found, folded or not.
-                    if !self.collapsed.contains(p) || !self.search.is_empty() {
-                        rows.extend(shown.iter().filter(|c| c.project.as_ref() == Some(p)).map(|c| Row::Container(c.id.clone(), true)));
-                    }
-                }
-                rows.extend(shown.iter().filter(|c| c.project.is_none()).map(|c| Row::Container(c.id.clone(), false)));
-                rows.extend(self.projects_down().into_iter().filter(|p| self.matches(p)).map(Row::Project));
-                rows
-            }
+            Section::Containers => self.container_rows(),
             Section::CleanUp => Vec::new(),
             Section::Images => self.pulls(cx).into_iter().chain(self.images.iter().filter(|i| self.matches(&i.name) || i.tags.iter().any(|t| self.matches(t))).map(|i| Row::Image(i.id.clone()))).collect(),
             Section::Volumes => self.volumes.iter().filter(|v| self.matches(&v.name)).map(|v| Row::Volume(v.name.clone())).collect(),
@@ -530,5 +558,82 @@ impl Root {
             tint: None,
             actions,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_containers(check: impl FnOnce(&mut Root, &App)) {
+        let mut app = TestAppContext::single();
+        let (root, cx) = app.add_window_view(|window, cx| Root::new(window, cx));
+        cx.run_until_parked();
+        let container = |name: &str, project: Option<&str>, state: &str| {
+            json!({"Id": name, "Names": [format!("/{name}")], "Ports": [], "State": state,
+                   "Image": if state == "exited" { "batch" } else { "server" },
+                   "Labels": {"com.docker.compose.project": project}})
+        };
+        let list = json!([
+            container("web", Some("store"), "running"),
+            container("worker", Some("blog"), "exited"),
+            container("tools", None, "running"),
+            container("backup", Some("store"), "exited"),
+            container("cache", None, "paused"),
+            container("api", Some("store"), "running"),
+            container("sandbox", None, "running"),
+            container("db", Some("docs"), "running"),
+        ]);
+        root.update(cx, |t, cx| {
+            t.section = Section::Containers;
+            t.containers = data::parse_containers(&list).unwrap().0;
+            t.actions.known = Default::default();
+            t.collapsed.clear();
+            t.search.clear();
+            check(t, cx);
+        });
+    }
+
+    fn names(t: &Root, cx: &App) -> Vec<String> {
+        t.rows(cx).iter().map(|row| row.key().to_string()).collect()
+    }
+
+    #[::core::prelude::v1::test]
+    fn running_projects_services_and_standalones_come_first() {
+        with_containers(|t, cx| {
+            assert_eq!(names(t, cx), ["docs", "db", "store", "api", "web", "backup", "sandbox", "tools", "blog", "worker", "cache"]);
+            t.collapsed.extend(["store".into(), "docs".into(), "blog".into()]);
+            assert_eq!(names(t, cx), ["docs", "store", "sandbox", "tools", "blog", "cache"]);
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn search_shows_matching_children_but_ranks_the_whole_project() {
+        with_containers(|t, cx| {
+            t.collapsed.insert("store".into());
+            t.search = "BATCH".into();
+            // The matching backup is stopped, but other services in its project are running.
+            assert_eq!(names(t, cx), ["store", "backup", "blog", "worker"]);
+            t.search = "backup".into();
+            assert_eq!(names(t, cx), ["store", "backup"]);
+            t.search.clear();
+            assert_eq!(names(t, cx), ["docs", "db", "store", "sandbox", "tools", "blog", "worker", "cache"]);
+        });
+    }
+
+    #[::core::prelude::v1::test]
+    fn status_changes_move_the_group_without_changing_selection() {
+        with_containers(|t, cx| {
+            t.selected = Some("api".into());
+            for c in &mut t.containers {
+                if c.project.as_deref() == Some("store") {
+                    c.state = "exited".into();
+                }
+            }
+            assert_eq!(names(t, cx), ["docs", "db", "sandbox", "tools", "blog", "worker", "store", "api", "backup", "web", "cache"]);
+            t.containers.iter_mut().find(|c| c.id == "web").unwrap().state = "running".into();
+            assert_eq!(names(t, cx), ["docs", "db", "store", "web", "api", "backup", "sandbox", "tools", "blog", "worker", "cache"]);
+            assert_eq!(t.current(), Some(Row::Container("api".into(), true)));
+        });
     }
 }
