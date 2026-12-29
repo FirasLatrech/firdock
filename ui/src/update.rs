@@ -60,9 +60,15 @@ pub fn feed() -> String {
 }
 
 /// "0.4.10" → (0, 4, 10), for comparing.
-fn semver(v: &str) -> (u32, u32, u32) {
-    let mut it = v.trim().trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+fn semver(v: &str) -> Option<(u32, u32, u32)> {
+    let mut it = v.split('.').map(|part| {
+        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.starts_with('0') && part.len() > 1) {
+            return None;
+        }
+        part.parse().ok()
+    });
+    let version = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(version)
 }
 
 fn fetch(url: &str, max_secs: u32) -> Option<Vec<u8>> {
@@ -73,10 +79,29 @@ fn fetch(url: &str, max_secs: u32) -> Option<Vec<u8>> {
 /// The release on the feed, if it is newer than this build.
 pub fn check() -> Result<Option<Release>, String> {
     let body = fetch(&format!("{}/stable.json", feed()), 15).ok_or("Couldn't reach the update feed.")?;
-    let v: Value = serde_json::from_slice(&body).map_err(|_| "The update feed is unreadable.".to_string())?;
+    parse_feed(&body, current())
+}
+
+/// Only a complete feed can tell the user they're up to date.
+fn parse_feed(body: &[u8], installed: &str) -> Result<Option<Release>, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "The update feed is unreadable.".to_string())?;
+    let invalid = "The update feed is incomplete or invalid. Try again later.";
+    let version = v["version"].as_str().ok_or(invalid)?.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let latest = semver(version).ok_or(invalid)?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let r = Release { version: s("version"), notes: s("notes"), critical: v["critical"].as_bool() == Some(true), file: s("file"), sha256: s("sha256"), signature: s("signature") };
-    Ok(Some(r).filter(|r| semver(&r.version) > semver(current())))
+    let r = Release { version: version.into(), notes: s("notes"), critical: v["critical"].as_bool() == Some(true), file: s("file"), sha256: s("sha256"), signature: s("signature") };
+    if v.get("channel").is_some_and(|c| c != "stable")
+        || v.get("critical").is_some_and(|c| !c.is_boolean())
+        || !r.file.ends_with(".zip")
+        || !r.file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || r.sha256.len() != 64
+        || !r.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || r.signature.trim().is_empty()
+    {
+        return Err(invalid.into());
+    }
+    Ok((latest > semver(installed).ok_or("Unknown installed version.")?).then_some(r))
 }
 
 /// The running Firdock.app, if this is the daily app. Firdock Dev and `cargo run` never update themselves.
@@ -246,4 +271,42 @@ pub fn take_whats_new() -> Option<(String, String)> {
     }
     let _ = std::fs::remove_file(&path);
     Some((v.to_string(), notes.trim().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn feed() -> Value {
+        json!({"version":"0.1.10", "file":"Firdock-0.1.10.zip", "channel":"stable",
+               "sha256":"c".repeat(64), "signature":"placeholder", "notes":"Fixes", "critical":true})
+    }
+
+    #[test]
+    fn only_a_complete_feed_reports_current_or_newer() {
+        let body = feed().to_string();
+        for installed in ["0.1.10", "0.2.0"] {
+            assert_eq!(parse_feed(body.as_bytes(), installed), Ok(None));
+        }
+        let release = parse_feed(body.as_bytes(), "0.1.9").unwrap().unwrap();
+        assert_eq!(release.version, "0.1.10");
+        assert!(release.critical);
+        assert_eq!(release.notes, "Fixes");
+    }
+
+    #[test]
+    fn a_bad_feed_never_says_up_to_date() {
+        for body in ["", "{", "{}", "null", "[]", r#"{"version":"0.1.0"}"#] {
+            assert!(parse_feed(body.as_bytes(), "0.1.10").is_err());
+        }
+        for (key, value) in [
+            ("version", "1.2"), ("version", "1.x.1"), ("version", "1.2.3.4"), ("version", "0.01.0"),
+            ("file", "../bad.zip"), ("file", ""), ("channel", "beta"), ("sha256", "abc"), ("signature", ""), ("critical", "true"),
+        ] {
+            let mut bad = feed();
+            bad[key] = json!(value);
+            assert!(parse_feed(bad.to_string().as_bytes(), "0.1.10").is_err(), "{key}={value}");
+        }
+    }
 }
