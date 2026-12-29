@@ -26,7 +26,7 @@ pub struct Setting {
 pub const ALL: [Setting; 7] = [
     Setting { name: "memory_gib", about: "The most memory the VM may take, in GiB", kind: Kind::Number(1, memory, || (memory() / 2).clamp(1, 8)) },
     Setting { name: "cpus", about: "How many processors it may use", kind: Kind::Number(1, processors, processors) },
-    Setting { name: "idle_secs", about: "After how many seconds with nothing running it sleeps, 0 for never", kind: Kind::Number(0, || 604_800, || 90) },
+    Setting { name: "idle_secs", about: "Idle seconds before sleep, 0 for never. By default 10 at 1 GiB or more, otherwise 90", kind: Kind::Number(0, || 604_800, || 90) },
     Setting { name: "disk_gib", about: "How big its disk may get, in GiB. It can be made bigger later, but not smaller", kind: Kind::Number(8, || 16_384, || 128) },
     Setting { name: "disk_sync", about: "full keeps every write through a power cut, fsync is faster and may lose the last ones", kind: Kind::Choice(&["full", "fsync"]) },
     Setting { name: "network", about: "The VM's network: auto for one of its own, addresses like 192.168.77.0 to choose them, or shared for the one of all VMs. An older macOS than 26 only has that one", kind: Kind::Network },

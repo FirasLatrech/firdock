@@ -371,23 +371,36 @@ impl Root {
             self.limit_row(&c, "cpus", "CPU limit", cpu, |v| if v == 1 { "1 core".into() } else { format!("{v} cores") }, used(cpu.map(|u| if u < 0.05 { "Next to nothing used now.".into() } else { format!("{u:.1} in use now.") })), cx),
         ];
         let sleep = c.number("idle_secs");
-        let mut times: Vec<(u64, String)> = [90, 300, 900, 3600, 0].into_iter().map(|s| (s, in_time(s))).collect();
-        if !times.iter().any(|(s, _)| *s == sleep) {
-            times.insert(0, (sleep, in_time(sleep)));
+        let source = c.get("idle_secs").and_then(|s| s.source.as_deref());
+        let mut times = vec![(Value::Null, "Auto".to_string())];
+        let fixed = [90, 300, 900, 3600, 0];
+        if !fixed.contains(&sleep) {
+            times.push((json!(sleep), in_time(sleep)));
         }
+        times.extend(fixed.map(|s| (json!(s), in_time(s))));
         let picked = |now: &Value, all: Vec<(Value, String)>, name: &'static str, cx: &mut Context<Self>| {
             let mut group = div().flex().flex_wrap().justify_end().gap(px(2.)).p(px(2.)).rounded_lg().bg(white(0.04));
             for (value, label) in all {
                 let word = setup_word(&value);
-                group = group.child(choice(format!("{name}-{word}"), &label, *now == value).on_click(cx.listener(move |t, _, _, cx| t.save_setting(name, word.clone(), cx))));
+                group = group.child(choice(format!("{name}-{word}"), &label, *now == value).on_click(cx.listener(move |t, _, _, cx| {
+                    if value.is_null() {
+                        t.with_config(None, cx, move |_| setup::set(name, None));
+                    } else {
+                        t.save_setting(name, word.clone(), cx);
+                    }
+                })));
             }
             group
         };
-        let sleeping = setting_row(
-            "Sleep when nothing runs",
-            vec![Line::Says(if sleep == 0 { "The VM stays on, and keeps its memory.".into() } else { format!("The VM turns off after {}, and gives its memory back. It wakes up by itself.", in_time(sleep)) })],
-            picked(&json!(sleep), times.into_iter().map(|(s, l)| (json!(s), l)).collect(), "idle_secs", cx),
-        );
+        let mut delay = vec![Line::Says(match source {
+            None => "At 1 GiB or more, the VM sleeps after 10 idle seconds. Otherwise it waits 90 seconds.".into(),
+            Some(_) if sleep == 0 => "The VM stays on and keeps its memory.".into(),
+            Some(_) => format!("The VM releases its memory after {} with nothing running.", in_time(sleep)),
+        })];
+        if let Some(var) = source.filter(|v| v.starts_with("FIRDOCK_")) {
+            delay.push(Line::Problem(format!("{var} overrides this setting.")));
+        }
+        let sleeping = setting_row("Sleep when nothing runs", delay, picked(&json!(source.map(|_| sleep)), times, "idle_secs", cx));
         let sync = c.get("disk_sync").map(|s| s.value.clone()).unwrap_or_default();
         let writes = setting_row(
             "Writing to the disk",

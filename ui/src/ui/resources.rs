@@ -106,7 +106,7 @@ impl Root {
             )
             .child(div().h(px(1.)).w_full().bg(white(0.06)))
             .child(body)
-            .child(div().text_xs().text_color(muted()).child("Your Mac gets it back 90 seconds after the last container has stopped."));
+            .child(div().text_xs().text_color(muted()).child("The VM releases its memory when it sleeps. You can change the delay in Settings."));
         // Absolute children are placed against their direct parent, so the wrapper must cover the window.
         Some(div().absolute().inset_0().child(backdrop).child(popover).into_any_element())
     }

@@ -90,8 +90,12 @@ They're in the app (⌘,), or `firdock config`. A `FIRDOCK_*` variable wins over
 | `memory_gib` (maximum) | `FIRDOCK_MEMORY_GIB` | Half of RAM, up to 8 |
 | `disk_gib` (sparse, can be made bigger later) | `FIRDOCK_DISK_GIB` | 128 |
 | `disk_sync` (`full` or `fsync`, see [Speed](performance.md#speed)) | `FIRDOCK_DISK_SYNC` | `full` |
-| `idle_secs` (0 never sleeps) | `FIRDOCK_IDLE_SECS` | 90 |
+| `idle_secs` (0 never sleeps) | `FIRDOCK_IDLE_SECS` | Auto, 10 seconds at or above 1 GiB of VM memory, otherwise 90 seconds |
 | `network` (`auto`, addresses like `192.168.77.0`, or `shared`, see [Domains](#domains)) | `FIRDOCK_NETWORK` | `auto` |
+
+An explicit sleep time always takes priority. Choose **Auto** or run `firdock config reset idle_secs` to return to automatic timing. The timer starts once the VM is idle. It leaves running containers, machines and builds alone.
+
+While Docker sleeps you can browse the saved lists and Compose services. **Wake Docker** loads logs or details that need the engine. Docker also wakes for commands that need it. With [Docker's restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/), `restart: always` starts a service again on the next engine startup, even after a manual stop. Use `restart: unless-stopped` for services that should stay stopped until you start them again.
 
 Docker's own settings replace the built-in `image/daemon.json`. The app and `firdock config docker` check them before they count, and restart only Docker.
 

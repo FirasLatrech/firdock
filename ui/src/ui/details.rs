@@ -91,11 +91,15 @@ impl Root {
 
     /// Whether the details of this container are what the user looks at.
     fn sees_details(&self, id: &str) -> bool {
-        self.actions.active && self.section == Section::Containers && self.tab == Tab::Info && self.selected.as_deref() == Some(id)
+        !self.asleep && self.section == Section::Containers && self.tab == Tab::Info && self.selected.as_deref() == Some(id)
     }
 
     pub(super) fn load_details(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.actions.details.as_ref().map(|d| d.id.clone()) else { return };
+        // Window activation also comes through here, even after switching to another page.
+        if !self.sees_details(&id) {
+            return;
+        }
         let ask = id.clone();
         cx.spawn(async move |this, cx| {
             let answer = cx.background_spawn(async move { crate::docker::call("GET", &format!("/containers/{ask}/json"), None) }).await;
@@ -131,7 +135,7 @@ impl Root {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 let _ = this.update(cx, |t, cx| {
-                    if t.sees_details(&id) && t.actions.details.as_ref().is_some_and(|d| d.id == id) {
+                    if t.actions.active && t.sees_details(&id) && t.actions.details.as_ref().is_some_and(|d| d.id == id) {
                         t.load_details(cx);
                     }
                 });
@@ -160,7 +164,13 @@ impl Root {
     }
 
     pub(super) fn render_info(&mut self, c: &Container, cx: &mut Context<Self>) -> AnyElement {
-        self.sync_details(c, cx);
+        if self.asleep {
+            if !self.actions.details.as_ref().is_some_and(|d| d.id == c.id && d.status.0 == c.state && d.status.1 == c.name && d.inspect.is_some()) {
+                return self.sleeping_docker("Wake Docker to see details", cx);
+            }
+        } else {
+            self.sync_details(c, cx);
+        }
         let Some(d) = self.actions.details.as_ref() else { return div().into_any_element() };
         let raw = d.raw;
         let root = cx.entity();

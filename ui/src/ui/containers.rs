@@ -7,6 +7,14 @@ fn log_name(c: &Container) -> SharedString {
 }
 
 impl Root {
+    /// Reading logs or inspecting a container starts Docker, which can start other services too.
+    pub(super) fn sleeping_docker(&self, title: &str, cx: &mut Context<Self>) -> AnyElement {
+        let wake = button("wake-docker", "Wake Docker", false).on_click(cx.listener(|t, _, _, cx| t.set_engine(true, cx)));
+        empty_state("box", title, "Containers set to “Always” may start again.")
+            .child(div().mt_3().child(wake))
+            .into_any_element()
+    }
+
     pub(super) fn render_container(&mut self, c: Container, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let running = c.running();
         let on = running || c.state == "paused";
@@ -49,7 +57,7 @@ impl Root {
         }
         // Asked once for each time it ends.
         let key = format!("{}{}", c.id, c.exit_code().unwrap_or(0));
-        if !c.running() && !self.ends.contains_key(&key) {
+        if !self.asleep && !c.running() && !self.ends.contains_key(&key) {
             self.ends.insert(key.clone(), String::new());
             let (id, key) = (c.id.clone(), key.clone());
             cx.spawn(async move |this, cx| {
@@ -96,7 +104,13 @@ impl Root {
     /// The log of these containers. While the list is walked through nothing is asked of Docker.
     pub(super) fn render_logs(&mut self, of: &[&Container], cx: &mut Context<Self>) -> AnyElement {
         let of: Vec<(String, SharedString, bool)> = of.iter().map(|c| (c.id.clone(), log_name(c), c.running())).collect();
-        if !self.walking {
+        if self.asleep {
+            // Leave a log that's already on screen readable without opening a new stream.
+            self.logs.update(cx, |l, _| l.pause());
+            if !self.logs.read(cx).is_of(&of) {
+                return self.sleeping_docker("Wake Docker to see logs", cx);
+            }
+        } else if !self.walking {
             self.logs.update(cx, |l, cx| l.show(&of, cx));
         } else if !self.logs.read(cx).is_of(&of) {
             return div().flex_1().into_any_element();

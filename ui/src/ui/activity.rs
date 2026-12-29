@@ -401,7 +401,7 @@ impl Root {
                     }))
                     .map(|d| if found { d.child(table).child(scroll_bar("activity-bar", self.list_scroll.0.borrow().base_handle.clone())) } else { d.child(no_matches()) }),
             )
-            .when(nothing && self.search.is_empty(), |d| d.child(div().flex_none().pb_4().text_center().text_xs().text_color(muted()).child("Containers and machines show up here while they run.")));
+            .when(nothing && self.search.is_empty(), |d| d.child(div().flex_none().px_3().pb_4().text_center().text_xs().text_color(muted()).child("The VM can keep memory from earlier work until it sleeps.")));
         // It has room below it for a list, which a bar hasn't.
         let search = div().flex_none().w(px(190.)).mt_2().child(self.search_box(cx)).into_any_element();
         pane(body.into_any_element(), Some(search))
@@ -506,7 +506,7 @@ impl Root {
             }
             Who::Brief => (mark("hammer").into_any_element(), None, Some("Steps of builds, and containers that ended before they could be listed")),
             Who::Engine => (mark("box").into_any_element(), None, Some("Docker itself: what pulls images, builds them and looks after your containers")),
-            _ => (mark("monitor").into_any_element(), None, Some("The rest of the VM, with the Mac's side of its files, disk and network")),
+            _ => (mark("monitor").into_any_element(), None, Some("VM memory outside Docker and your workloads, including file caches and memory Linux has freed but macOS still counts.")),
         };
         let fold = match &row.who {
             Who::Project(p) => Some((p.clone(), self.collapsed.contains(p) && self.search.is_empty())),

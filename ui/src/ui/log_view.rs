@@ -48,6 +48,7 @@ pub(super) struct LogView {
     /// The first line there was before earlier ones were asked for, to go on reading there.
     reading: Option<(i64, String)>,
     slow: bool,
+    paused: bool,
 }
 
 impl LogView {
@@ -63,7 +64,7 @@ impl LogView {
         .detach();
         let this = cx.weak_entity();
         pane.update(cx, |p, _| p.extra_items(move |pane, line, _, _| extra_items(&this, pane, line)));
-        LogView { pane, filter, keep: Keep::All, sources: Vec::new(), tail: TAIL, round: 0, tx: None, first: None, reading: None, slow: false }
+        LogView { pane, filter, keep: Keep::All, sources: Vec::new(), tail: TAIL, round: 0, tx: None, first: None, reading: None, slow: false, paused: false }
     }
 
     /// How the lines were shown last time.
@@ -76,6 +77,7 @@ impl LogView {
 
     /// Shows the log of these containers: ID, name, and whether it runs. Does nothing if it's what it shows.
     pub(super) fn show(&mut self, of: &[(String, SharedString, bool)], cx: &mut Context<Self>) {
+        self.paused = false;
         if !self.is_of(of) {
             self.sources = of.iter().map(|(id, name, running)| Source { id: id.clone(), name: name.clone(), running: *running, stream: None, last: None, refused: None, caught_up: false }).collect();
             self.tail = TAIL;
@@ -102,8 +104,9 @@ impl LogView {
         self.sources.len() == of.len() && self.sources.iter().zip(of).all(|(s, o)| s.id == o.0)
     }
 
-    /// Nobody is looking: what's written meanwhile can wait.
+    /// The view is hidden or Docker is asleep. Keep the lines but don't reconnect or fetch more.
     pub(super) fn pause(&mut self) {
+        self.paused = true;
         for s in self.sources.iter_mut().filter(|s| s.stream.is_some()) {
             s.stream = None;
             s.caught_up = false;
@@ -184,9 +187,11 @@ impl LogView {
                         cx.background_executor().timer(Duration::from_secs(1)).await;
                         let _ = this.update(cx, |t, _| {
                             if t.round == round {
-                                match t.sources.get(source).is_some_and(|s| s.running) {
-                                    true => t.resume(source, last),
-                                    false => t.sources[source].last = Some(last),
+                                let Some(s) = t.sources.get_mut(source) else { return };
+                                if !t.paused && s.running {
+                                    t.resume(source, last);
+                                } else {
+                                    s.last = Some(last);
                                 }
                             }
                         });
@@ -229,6 +234,9 @@ impl LogView {
 
     /// The first line is in view: asks for the ones before it, if there are any.
     fn earlier(&mut self, cx: &mut Context<Self>) {
+        if self.paused {
+            return;
+        }
         let lines = self.pane.read(cx).lines();
         if self.first.is_some() || self.tail >= MOST || lines.dropped == 0 && lines.len() < self.tail * self.sources.len() / 2 || lines.len() == 0 {
             return;

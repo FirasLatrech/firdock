@@ -34,9 +34,12 @@ const POLL_BOOT: Duration = Duration::from_millis(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_VM: Duration = Duration::from_secs(30);
 const MAX_OPEN_FILES: u64 = 65536;
-// Memory the VM has touched only goes back to macOS when it stops, so an engine that has sat empty
-// for `idle_secs` does. The next request starts it again.
+// Recheck even when a guest event is missed.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
+// After a spike, macOS still charges the VM for memory Linux has freed. Give a following command
+// a short chance to reuse the VM, then give the memory back while nothing is running.
+const LARGE_VM: u64 = 1 << 30;
+const LARGE_VM_IDLE: Duration = Duration::from_secs(10);
 
 // The VM's own network address. A new one is no loss, so whatever isn't one gets replaced.
 fn load_mac(path: &str) -> std::io::Result<String> {
@@ -123,7 +126,7 @@ struct Engine {
     k8s_port: AtomicBool,
     /// What this VM was started with.
     settings: std::sync::OnceLock<Value>,
-    idle_secs: watch::Sender<u64>,
+    idle: watch::Sender<IdlePolicy>,
     problems: Problems,
     pulse: Pulse,
     ports: Ports,
@@ -167,6 +170,7 @@ struct Activity {
     working: AtomicUsize,
     worked: AtomicBool,
     last: Mutex<Instant>,
+    finished: tokio::sync::Notify,
 }
 
 /// One connection. Reads, like an app's polling and event stream, aren't work. Anything else is.
@@ -200,8 +204,12 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         *self.activity.last.lock().unwrap() = Instant::now();
-        self.activity.working.fetch_sub(usize::from(self.working), Ordering::SeqCst);
-        self.activity.open.fetch_sub(usize::from(!self.passive), Ordering::SeqCst);
+        let disconnected = !self.passive && self.activity.open.fetch_sub(1, Ordering::SeqCst) == 1;
+        let finished = self.working && self.activity.working.fetch_sub(1, Ordering::SeqCst) == 1;
+        // The last Docker command can finish after the guest reports its last container gone.
+        if disconnected || finished {
+            self.activity.finished.notify_one();
+        }
     }
 }
 
@@ -213,44 +221,95 @@ enum Rest {
     Restart,
 }
 
-// Returns when nothing has run or been asked for during `idle_secs`. 0 means never.
-async fn idle_engine(vm: &Vm, guest: &Guest, activity: &Activity, mut idle_secs: watch::Receiver<u64>) -> Rest {
-    let mut since = Instant::now();
+#[derive(Clone, Copy, Default)]
+struct IdlePolicy {
+    after: Duration,
+    automatic: bool,
+}
+
+impl IdlePolicy {
+    fn from_settings(settings: &Settings) -> Self {
+        Self { after: Duration::from_secs(settings.number("idle_secs")), automatic: settings.chosen("idle_secs").is_none() }
+    }
+
+    fn delay(self, rest: Rest, footprint: Option<u64>) -> Duration {
+        // A read connection may still be transferring data. Never shorten its grace period.
+        if self.automatic && rest == Rest::Sleep && footprint.is_some_and(|bytes| bytes >= LARGE_VM) {
+            self.after.min(LARGE_VM_IDLE)
+        } else {
+            self.after
+        }
+    }
+}
+
+// The same charge Activity shows, including compressed memory. The configured VM size and RSS
+// would both give the wrong answer here.
+fn vm_footprint(pid: i32) -> Option<u64> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) };
+    (ok == 0).then_some(info.ri_phys_footprint)
+}
+
+fn has_work(g: &Value) -> bool {
+    // Before the guest has said anything, nothing is known to be idle.
+    !is_empty(&g["containers"]) || g["machines"].as_array().into_iter().flatten().any(|m| m["state"] == "running")
+}
+
+async fn idle_engine(vm: &Vm, mut guest: Guest, activity: &Activity, engine: &Engine) -> Rest {
+    let mut policy = engine.idle.subscribe();
+    let mut since = None;
+    let mut check_in = Duration::ZERO;
     loop {
-        let patience = Duration::from_secs(*idle_secs.borrow_and_update());
-        if patience.is_zero() {
-            if idle_secs.changed().await.is_err() {
+        // Start the clock when the last container or machine exits, even between periodic checks.
+        tokio::select! {
+            _ = tokio::time::sleep(check_in) => {},
+            _ = activity.finished.notified() => {},
+            Ok(()) = guest.changed() => {},
+            Ok(()) = policy.changed() => {},
+        }
+        let setting = *policy.borrow_and_update();
+        if setting.after.is_zero() {
+            if policy.changed().await.is_err() {
                 std::future::pending().await
             }
-            since = Instant::now();
+            since = None;
+            check_in = Duration::ZERO;
             continue;
         }
-        tokio::time::sleep(IDLE_CHECK).await;
-        let g = guest.borrow().clone();
-        let machine_running = g["machines"].as_array().into_iter().flatten().any(|m| m["state"] == "running");
-        // Before the guest has said anything, nothing is known to be idle.
-        if !is_empty(&g["containers"]) || machine_running || activity.working.load(Ordering::SeqCst) > 0 {
-            since = Instant::now();
+        check_in = IDLE_CHECK;
+        let g = guest.borrow_and_update().clone();
+        if has_work(&g) {
+            since = None;
             continue;
         }
-        let quiet = since.elapsed().min(activity.last.lock().unwrap().elapsed());
+        let empty = *since.get_or_insert_with(Instant::now);
+        if activity.working.load(Ordering::SeqCst) > 0 {
+            continue;
+        }
         let rest = match activity.open.load(Ordering::SeqCst) {
             0 => Rest::Sleep,
             // A VM where nothing has been done is already small.
             _ if activity.worked.load(Ordering::SeqCst) => Rest::Restart,
             _ => continue,
         };
-        if quiet < patience {
+        let footprint = if setting.automatic { engine.vm_pid.get().copied().and_then(vm_footprint) } else { None };
+        let patience = setting.delay(rest, footprint);
+        let last = empty.max(*activity.last.lock().unwrap());
+        let remaining = patience.saturating_sub(last.elapsed());
+        if !remaining.is_zero() {
+            check_in = remaining.min(IDLE_CHECK);
             continue;
         }
         // Stopping would kill anything running, so ask Docker itself before believing it's idle.
         let idle = control_call(vm, "machines").await.as_deref() == Ok("0")
             && control_call(vm, "k8s").await.as_deref() == Ok("0")
             && (g["docker"] != true || docker_get(vm, "/containers/json").await.is_some_and(|c| is_empty(&c)));
-        if idle {
+        // A command or a settings change could have arrived during those checks.
+        if idle && !policy.has_changed().unwrap_or(true) && !has_work(&guest.borrow())
+            && activity.working.load(Ordering::SeqCst) == 0 && *activity.last.lock().unwrap() <= last {
             return rest;
         }
-        since = Instant::now();
+        since = None;
     }
 }
 
@@ -331,13 +390,37 @@ fn request_path(head: &[u8]) -> Option<&str> {
     }
 }
 
-/// "GET /containers" for the log: enough to find out who keeps the VM awake, without anyone's names.
+/// Identify the operation that woke Docker without logging container names or query strings.
 fn kind_of(head: &[u8]) -> String {
     let line = String::from_utf8_lossy(head.split(|b| *b == b'\r').next().unwrap_or_default()).into_owned();
     let mut words = line.split(' ');
     let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
     let part = path.split(['/', '?']).find(|p| !p.is_empty() && !p.starts_with("v1.")).unwrap_or_default();
-    format!("{method} /{part}")
+    let operation = match request_path(head).and_then(|p| p.split('?').next()?.strip_prefix("/containers/")) {
+        Some("json") => " (list)",
+        Some(p) => match p.split_once('/') {
+            Some((_, "json")) => " (inspect)",
+            Some((_, "logs")) => " (logs)",
+            Some((_, "stats")) => " (stats)",
+            _ => "",
+        },
+        None => "",
+    };
+    format!("{method} /{part}{operation}")
+}
+
+/// Recognize common clients without putting arbitrary process names, paths or arguments in reports.
+fn wake_client(c: &UnixStream) -> &'static str {
+    let Some(pid) = c.peer_cred().ok().and_then(|cred| cred.pid()) else { return "unknown client" };
+    let mut name = [0u8; 64];
+    let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    match name.get(..n.max(0) as usize).unwrap_or_default() {
+        b"Firdock" => "Firdock",
+        b"docker" => "Docker CLI",
+        b"docker-compose" => "Compose",
+        b"docker-buildx" => "Buildx",
+        _ => "other client",
+    }
 }
 
 // Decides what a request does to a sleeping VM. Tools ask what's running all day long, and while the VM
@@ -360,7 +443,7 @@ async fn wake_for(engine: &Engine, lists: &Lists, c: &UnixStream) -> bool {
         return true;
     }
     let Some(reply) = lists.answer(path, head.starts_with(b"HEAD ")).await else {
-        eprintln!("woken by {}", kind_of(&head[..n]));
+        eprintln!("woken by {} from {}", kind_of(&head[..n]), wake_client(c));
         return true;
     };
     let _ = c.try_read(&mut head[..n]);
@@ -924,10 +1007,13 @@ async fn serve_control(engine: Arc<Engine>, l: Arc<UnixListener>, guest: Guest, 
                 }
                 // `firdock config` has changed something. The rest counts when the VM next starts.
                 "settings" => {
-                    engine.idle_secs.send_replace(Settings::load(&crate::channel::home()).number("idle_secs"));
+                    engine.idle.send_replace(IdlePolicy::from_settings(&Settings::load(&crate::channel::home())));
                     let _ = wr.write_all(b"ok\n").await;
                 }
                 "wake" => {
+                    if engine.asleep.load(Ordering::SeqCst) {
+                        eprintln!("woken by explicit start");
+                    }
                     engine.ready().await;
                     let _ = wr.write_all(format!("{}\n", engine.status()).as_bytes()).await;
                 }
@@ -1042,11 +1128,11 @@ pub async fn run(p: Paths) -> Result<(), String> {
     let asleep = std::env::var_os(ASLEEP).is_some();
     let (tell, told) = tokio::sync::mpsc::unbounded_channel();
     let watches = Arc::new(Watches::new(&format!("{}/run/markers", p.home), tell));
-    let engine = Arc::new(Engine { vm: watch::Sender::new(None), k8s_port: false.into(), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches, settings: Default::default(), idle_secs: watch::Sender::new(0), problems: Default::default(), pulse: Pulse::new().map_err(e)?, ports: Default::default() });
+    let engine = Arc::new(Engine { vm: watch::Sender::new(None), k8s_port: false.into(), ip: watch::Sender::new(None), wanted: Default::default(), docker_wanted: false.into(), asleep: asleep.into(), vm_pid: Default::default(), watches, settings: Default::default(), idle: watch::Sender::new(IdlePolicy::default()), problems: Default::default(), pulse: Pulse::new().map_err(e)?, ports: Default::default() });
     if let Some(text) = comeback::news(&p.console_log) {
         engine.problems.found("crash", text);
     }
-    let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into() });
+    let activity = Arc::new(Activity { open: 0.into(), working: 0.into(), worked: false.into(), last: Instant::now().into(), finished: Default::default() });
     let lists = Arc::new(Lists::load(format!("{}/run/lists.json", p.home)));
     let (state, guest) = watch::channel(Arc::new(serde_json::json!({"machines": lists.last("machines").await, "k8s": lists.last("k8s").await, "boot": 0})));
     tokio::spawn(crate::ssh::follow(p.home.clone(), guest.clone()));
@@ -1119,7 +1205,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
     };
     settings.problems.iter().for_each(|p| eprintln!("settings: {p}"));
     let _ = engine.settings.set(settings.of_vm());
-    engine.idle_secs.send_replace(settings.number("idle_secs"));
+    engine.idle.send_replace(IdlePolicy::from_settings(&settings));
     eprintln!("VM started in {} ms", begin.elapsed().as_millis());
     let booting = Instant::now();
 
@@ -1182,7 +1268,7 @@ pub async fn run(p: Paths) -> Result<(), String> {
 
     let why = loop {
         let rest = tokio::select! {
-            r = idle_engine(&vm, &guest, &activity, engine.idle_secs.subscribe()) => r,
+            r = idle_engine(&vm, guest.clone(), &activity, &engine) => r,
             _ = &mut serving => break None,
             _ = watch_vm(&vm) => break Some("the old one stopped by itself"),
             ended = engine.pulse.follow(&p, &engine.problems, || guest.borrow()["cuts"].as_u64().unwrap_or(0), |line| control_call(&vm, line)) => break Some(match ended {
@@ -1317,13 +1403,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_large_vms_on_automatic_sleep_get_the_short_wait() {
+        let normal = Duration::from_secs(90);
+        let auto = IdlePolicy { after: normal, automatic: true };
+        assert_eq!(auto.delay(Rest::Sleep, None), normal);
+        assert_eq!(auto.delay(Rest::Sleep, Some((1 << 30) - 1)), normal);
+        assert_eq!(auto.delay(Rest::Sleep, Some(1 << 30)), Duration::from_secs(10));
+        assert_eq!(auto.delay(Rest::Restart, Some(8 << 30)), normal);
+        for seconds in [0, 5, 90, 300] {
+            let after = Duration::from_secs(seconds);
+            assert_eq!(IdlePolicy { after, automatic: false }.delay(Rest::Sleep, Some(8 << 30)), after);
+        }
+    }
+
+    #[test]
+    fn only_an_empty_guest_can_start_the_idle_timer() {
+        use serde_json::json;
+        assert!(has_work(&Value::Null));
+        assert!(has_work(&json!({"containers": [{"State": "paused"}]})));
+        assert!(has_work(&json!({"containers": [], "machines": [{"state": "running"}]})));
+        assert!(!has_work(&json!({"containers": [], "machines": [{"state": "stopped"}]})));
+    }
+
+    #[test]
     fn request_paths_lose_their_version() {
         assert_eq!(request_path(b"GET /v1.47/containers/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"), Some("/containers/json?all=1"));
         assert_eq!(request_path(b"HEAD /_ping HTTP/1.1\r\n"), Some("/_ping"));
         assert_eq!(request_path(b"GET /v1.x/info HTTP/1.1\r\n"), Some("/v1.x/info"));
         assert_eq!(request_path(b"POST /v1.47/containers/create HTTP/1.1\r\n"), None);
         assert_eq!(request_path(b"\xff\xfe"), None);
-        assert_eq!(kind_of(b"GET /v1.47/containers/secret-name/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"), "GET /containers");
+        assert_eq!(kind_of(b"GET /v1.47/containers/secret-name/json?all=1 HTTP/1.1\r\nHost: x\r\n\r\n"), "GET /containers (inspect)");
+        assert_eq!(kind_of(b"GET /containers/secret-name/logs?stdout=1 HTTP/1.0\r\n"), "GET /containers (logs)");
+        assert_eq!(kind_of(b"GET /containers/json?filters=private HTTP/1.0\r\n"), "GET /containers (list)");
+        assert_eq!(kind_of(b"GET /containers/private/custom?token=private HTTP/1.0\r\n"), "GET /containers");
         assert_eq!(kind_of(b"\xff"), "\u{fffd} /");
         assert_eq!(request_path(b"GET"), None);
     }
