@@ -74,6 +74,9 @@ behind = 0
 for (name, now, _), new in zip(PARTS, newest):
     if isinstance(new, Exception):
         said = f"couldn't be looked up: {new}"
+    elif name == "OpenSSH" and (now, new) == ("10.7p1", "10.7p2"):
+        # Identical tarballs and tags. See https://www.openssh.org/releasenotes.html#10.7
+        said = "current (10.7p2 is the same release)"
     elif order(new) > order(now):
         said, behind = f"behind: {new} is out", behind + 1
     else:
