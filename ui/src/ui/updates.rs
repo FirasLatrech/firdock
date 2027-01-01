@@ -76,7 +76,7 @@ impl Root {
             // The new version opens as this one quits, also when its window was closed meanwhile. The engine keeps
             // running.
             idle(cx).await;
-            let _ = cx.update(|cx| cx.quit());
+            let _ = cx.update(|cx| { cx.set_global(super::actions::Relaunch); cx.quit(); });
         })
         .detach();
     }
@@ -93,7 +93,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             idle(cx).await;
             let _ = match update::roll_back() {
-                Ok(()) => cx.update(|cx| cx.quit()),
+                Ok(()) => cx.update(|cx| { cx.set_global(super::actions::Relaunch); cx.quit(); }),
                 Err(e) => this.update(cx, |t, cx| t.show_error(e, cx)),
             };
         })

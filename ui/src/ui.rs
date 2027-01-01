@@ -52,7 +52,7 @@ mod updates;
 mod volume_actions;
 mod volumes;
 mod welcome;
-pub use actions::{asked_to_quit, quit, report_problem};
+pub use actions::{asked_to_quit, quit, report_problem, watch_close};
 use log_view::{LogEvent, LogView};
 use parts::*;
 use rows::Row;

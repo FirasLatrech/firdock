@@ -15,6 +15,10 @@ docker --context firdock run --rm -p 8080:80 nginx:alpine
 
 `firdock status` says how it is, what's wrong and what to do. `firdock stop` shuts down cleanly, `firdock restart` starts again, and `firdock repair` repairs a damaged Docker disk and keeps the old one. `firdock version` shows which app, data folder and VM image are used.
 
+### Stop on close
+
+Turn on **Settings → General → Stop on close** or run `firdock config set stop_on_close on`. Closing the last window waits for app jobs to finish, then shuts down the VM and all its containers. Quitting also shuts them down. Minimize or hide the window to leave them running. Updates keep the engine running. This setting is off by default. Use `firdock start` to start the engine again.
+
 ## When something goes wrong
 
 If something goes wrong, `firdock report` writes what helps to find out why into one text file: how Firdock is, its settings and the end of its logs, without your name, passwords and addresses. Nothing is sent anywhere. `firdock uninstall` takes Firdock off your Mac and puts back everything the setup has changed, and with `--keep-data` your containers wait for the next time.

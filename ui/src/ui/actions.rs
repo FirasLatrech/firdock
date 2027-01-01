@@ -80,6 +80,39 @@ pub fn report_problem(cx: &mut App) {
     .detach();
 }
 
+/// Updating and rolling back replace the UI while the engine stays available.
+pub(super) struct Relaunch;
+impl Global for Relaunch {}
+
+pub fn watch_close(cx: &mut App) {
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.spawn(async |cx| {
+                // Let pulls, builds and other app jobs finish. Reopening cancels a pending stop.
+                idle(cx).await;
+                if cx.update(|cx| cx.windows().is_empty() && !cx.has_global::<Relaunch>()).unwrap_or(false) {
+                    if let Err(error) = cx.background_spawn(async { crate::setup::engine(&["__app_closed"]) }).await {
+                        eprintln!("Firdock could not stop on close: {error}");
+                    }
+                }
+            })
+            .detach();
+        }
+    })
+    .detach();
+    cx.on_app_quit(|cx| {
+        // GPUI gives quit handlers only 100 ms. The bundled CLI must outlive the UI.
+        if !cx.has_global::<Relaunch>() && !cfg!(test) {
+            use std::process::{Command, Stdio};
+            if let Err(error) = Command::new(data::cli()).arg("__app_closed").stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
+                eprintln!("Firdock could not stop on quit: {error}");
+            }
+        }
+        async {}
+    })
+    .detach();
+}
+
 /// Quits the app, or asks first while something is running, which that would cut off. Every way to quit leads here,
 /// except for those of `asked_to_quit`.
 pub fn quit(cx: &mut App) {
@@ -156,7 +189,7 @@ impl Root {
         self.ask(
             Ask {
                 title: format!("Quit {} now?", crate::channel::name()),
-                words: "This is still running. It's stopped first, so it won't be finished. Containers keep running.".into(),
+                words: "This is still running. Quitting cancels this work. If Stop on close is on, the VM and its containers will also stop.".into(),
                 lists: vec![(String::new(), running, false)],
                 extra: None,
                 go: "Stop and quit".into(),

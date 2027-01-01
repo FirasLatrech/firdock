@@ -13,7 +13,7 @@ enum Kind {
     Number(u64, fn() -> u64, fn() -> u64),
     /// The first one is the default, and the one that's safe.
     Choice(&'static [&'static str]),
-    Switch,
+    Switch(bool),
     Network,
 }
 
@@ -23,14 +23,15 @@ pub struct Setting {
     kind: Kind,
 }
 
-pub const ALL: [Setting; 7] = [
+pub const ALL: [Setting; 8] = [
     Setting { name: "memory_gib", about: "The most memory the VM may take, in GiB", kind: Kind::Number(1, memory, || (memory() / 2).clamp(1, 8)) },
     Setting { name: "cpus", about: "How many processors it may use", kind: Kind::Number(1, processors, processors) },
     Setting { name: "idle_secs", about: "Idle seconds before sleep, 0 for never. By default 10 at 1 GiB or more, otherwise 90", kind: Kind::Number(0, || 604_800, || 90) },
     Setting { name: "disk_gib", about: "How big its disk may get, in GiB. It can be made bigger later, but not smaller", kind: Kind::Number(8, || 16_384, || 128) },
     Setting { name: "disk_sync", about: "full keeps every write through a power cut, fsync is faster and may lose the last ones", kind: Kind::Choice(&["full", "fsync"]) },
     Setting { name: "network", about: "The VM's network: auto for one of its own, addresses like 192.168.77.0 to choose them, or shared for the one of all VMs. An older macOS than 26 only has that one", kind: Kind::Network },
-    Setting { name: "check_updates", about: "Whether the app looks for updates by itself", kind: Kind::Switch },
+    Setting { name: "check_updates", about: "Whether the app looks for updates by itself", kind: Kind::Switch(true) },
+    Setting { name: "stop_on_close", about: "Stop the VM and its containers when the last window closes or the app quits", kind: Kind::Switch(false) },
 ];
 
 fn memory() -> u64 {
@@ -56,7 +57,7 @@ impl Setting {
         match self.kind {
             Kind::Number(_, _, default) => json!(default()),
             Kind::Choice(all) => json!(all[0]),
-            Kind::Switch => json!(true),
+            Kind::Switch(default) => json!(default),
             Kind::Network => json!("auto"),
         }
     }
@@ -65,7 +66,7 @@ impl Setting {
         match self.kind {
             Kind::Number(least, most, _) => format!("a whole number from {least} to {}", most()),
             Kind::Choice(all) => all.join(" or "),
-            Kind::Switch => "on or off".into(),
+            Kind::Switch(_) => "on or off".into(),
             Kind::Network => "auto, shared, or a private network that ends in .0, like 192.168.77.0".into(),
         }
     }
@@ -76,7 +77,7 @@ impl Setting {
         self.check(&match self.kind {
             Kind::Number(..) => json!(text.parse::<u64>().ok()?),
             Kind::Choice(_) | Kind::Network => json!(text.trim_end_matches("/24")),
-            Kind::Switch => json!(match text {
+            Kind::Switch(_) => json!(match text {
                 "on" | "true" | "yes" | "1" => true,
                 "off" | "false" | "no" | "0" => false,
                 _ => return None,
@@ -88,7 +89,7 @@ impl Setting {
         let fine = match self.kind {
             Kind::Number(least, most, _) => v.as_u64().is_some_and(|n| (least..=most()).contains(&n)),
             Kind::Choice(all) => v.as_str().is_some_and(|c| all.contains(&c)),
-            Kind::Switch => v.is_boolean(),
+            Kind::Switch(_) => v.is_boolean(),
             Kind::Network => v.as_str().is_some_and(|n| matches!(n, "auto" | "shared") || n.parse().is_ok_and(|n: Ipv4Addr| n.is_private() && n.octets()[3] == 0)),
         };
         fine.then(|| v.clone())
@@ -99,7 +100,7 @@ impl Setting {
         match self.kind {
             Kind::Number(least, most, _) => (v["least"], v["most"]) = (json!(least), json!(most())),
             Kind::Choice(all) => v["choices"] = json!(all),
-            Kind::Switch | Kind::Network => {}
+            Kind::Switch(_) | Kind::Network => {}
         }
         v
     }
@@ -320,6 +321,16 @@ mod tests {
         save(&home, "cpus", None).unwrap();
         assert!(!file.exists());
         std::fs::remove_dir(home).unwrap();
+    }
+
+    #[test]
+    fn stop_on_close_requires_an_explicit_opt_in() {
+        let enabled = |file: &str| Settings::from(Some(file.into()), |_| None).get("stop_on_close") == true;
+        assert!(!enabled("{}"));
+        assert!(!enabled(r#"{"stop_on_close":"yes"}"#));
+        assert!(!enabled(r#"{"stop_on_close":false}"#));
+        assert!(enabled(r#"{"stop_on_close":true}"#));
+        assert_eq!(find("check_updates").unwrap().default(), true);
     }
 
     #[test]

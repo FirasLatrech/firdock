@@ -121,6 +121,7 @@ fn main() {
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/fonts/CalSans-Regular.ttf").as_slice())]);
         commands::install(cx);
         status::install(cx);
+        ui::watch_close(cx);
         // Nobody asked for a window just by logging in. What they want is that docker answers.
         if mac::opened_at_login() {
             cx.background_spawn(async { setup::engine(&["start"]) }).detach();

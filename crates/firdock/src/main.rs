@@ -346,6 +346,10 @@ fn main() {
         Some("start") => start(&p),
         Some("repair") => repair(&p),
         Some("stop") => stop(&p),
+        // The UI can exit immediately. This process stays until the VM shuts down.
+        Some("__app_closed") => {
+            if settings::Settings::load(&p.home).get("stop_on_close") == true { stop(&p) } else { Ok(()) }
+        }
         Some("restart") => stop(&p).and_then(|_| start(&p)),
         Some("status") => {
             status(&p);

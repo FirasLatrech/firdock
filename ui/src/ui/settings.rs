@@ -335,7 +335,18 @@ impl Root {
             self.setup_row("domains", "Domains for containers", "This adds a file in /etc/resolver, and macOS asks for an administrator's password.", cx),
             self.setup_row("https", "Trusted HTTPS", "macOS asks for your password, and then trusts Firdock's certificate, for these names only.", cx),
         ];
-        let login = vec![self.setup_row("login", "Start on login", "Turned on, it waits in the menu bar without opening a window.", cx)];
+        let stop = self.setup.config.as_ref().is_some_and(|c| c.is("stop_on_close", &json!(true)));
+        let close = setting_row(
+            "Stop on close",
+            vec![Line::Says("Closing the last window or quitting stops the VM and all containers. Minimize the window to keep them running.".into())],
+            switch("set-stop-on-close", stop, self.setup.config.is_none() || self.setup.working.is_some()).on_click(cx.listener(move |t, _, _, cx| {
+                t.with_config(Some("Saving…"), cx, move |_| setup::set("stop_on_close", Some(if stop { "off" } else { "on" })));
+            })),
+        );
+        let login = vec![
+            self.setup_row("login", "Start on login", "Turned on, it waits in the menu bar without opening a window.", cx),
+            close.into_any_element(),
+        ];
         let import = setting_row(
             "Copy from another engine",
             vec![Line::Says("Containers, images and volumes from OrbStack or Docker Desktop. Nothing changes there.".into())],
@@ -353,7 +364,7 @@ impl Root {
             .child(rows(terminal))
             .child(section_label("Browser"))
             .child(rows(browser))
-            .child(section_label("Start"))
+            .child(section_label("Start and stop"))
             .child(rows(login))
             .child(section_label("More"))
             .child(rows(vec![import.into_any_element(), again.into_any_element()]))
